@@ -15,6 +15,7 @@ pub(crate) mod gate;
 mod inference;
 #[cfg(test)]
 mod int_tests;
+mod inventory;
 mod languages;
 mod provision;
 mod register;
@@ -145,6 +146,17 @@ pub(crate) struct NewRepository {
 pub(crate) struct KindChange {
     pub(crate) item_id: String,
     pub(crate) kind: String,
+    /// Set when a detail flow turns out to be several: it becomes an overview of this kind
+    /// and these are the detail flows under it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) processes: Vec<SplitProcess>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SplitProcess {
+    pub(crate) id: String,
+    pub(crate) name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
