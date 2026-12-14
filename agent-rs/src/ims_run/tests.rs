@@ -3303,6 +3303,11 @@ pub(crate) mod agent_loop {
             vec![inventory()],
             vec![("ims_source_read", json!({"sourceId": "it", "offset": 8000}))],
             vec![inventory()],
+            vec![inventory()],
+            vec![(
+                "ims_flow_inventory",
+                json!({"sourceId": "it", "noFlows": "a template"}),
+            )],
             vec![("ims_block", json!({"reason": "slut"}))],
         ]);
         let backend = NamingRepository(Default::default());
@@ -3339,7 +3344,12 @@ pub(crate) mod agent_loop {
             2,
             "the next document starts from a brief"
         );
-        assert_eq!(store.inventory(&run).unwrap()[0].name, "IT-Practice.docx");
+        assert!(requests[5].len() > 2, "saved again: the context is kept");
+        assert!(requests[5].join("\n").contains("already saved exactly so"));
+        assert!(requests[6].len() > requests[5].len(), "also when changed");
+        let saved = store.inventory(&run).unwrap();
+        assert_eq!(saved[0].name, "IT-Practice.docx");
+        assert_eq!(saved[0].no_flows, "a template", "the change is saved");
     }
 
     /// Keeps the arguments of each review and answers as modelM8 does: the declared names it

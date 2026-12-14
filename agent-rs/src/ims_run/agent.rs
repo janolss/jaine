@@ -197,7 +197,7 @@ fn run_tool_definitions() -> Vec<Value> {
         ),
         f(
             "ims_flow_inventory",
-            "Record the detail flows one source document describes, before the structure is decided. Read the whole document first. A detail flow has its own start and end and a sequence of steps; a section with its own steps, roles or result is its own flow, so one document often holds several. A practice that says in running text how something is done holds a flow too: the work it describes are the steps. For a document that describes no work (requirements or policy statements, a register) give noFlows instead. Leave archived or superseded documents and templates alone unless the register will cite them. Each call gives you a fresh context for the next document.",
+            "Record the detail flows one source document describes, before the structure is decided. Read the whole document first. A detail flow has its own start and end and a sequence of steps; a section with its own steps, roles or result is its own flow, so one document often holds several. A practice that says in running text how something is done holds a flow too: the work it describes are the steps. For a document that describes no work (requirements or policy statements, a register) give noFlows instead. Leave archived or superseded documents and templates alone unless the register will cite them. The first inventory of a document gives you a fresh context for the next one.",
             json!({"sourceId": {"type": "string"},
                    "flows": {"type": "array", "items": {"type": "object", "properties": {
                        "id": {"type": "string", "description": "Short and unique in the run."}, "name": {"type": "string"},
@@ -2513,20 +2513,29 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .collect();
             let (flows, no_flows) = super::inventory::parse(&Value::Object(args.clone()), &taken)?;
             let count = flows.len();
-            store
-                .save_inventory(
-                    run_id,
-                    &super::inventory::Inventoried {
-                        source_id: source_id.to_owned(),
-                        name: name.unwrap_or_else(|| source_id.to_owned()),
-                        flows,
-                        no_flows,
-                    },
-                )
-                .map_err(err)?;
+            let source = super::inventory::Inventoried {
+                source_id: source_id.to_owned(),
+                name: name.unwrap_or_else(|| source_id.to_owned()),
+                flows,
+                no_flows,
+            };
+            // Only a document not inventoried before gives a fresh context. When one is done
+            // again, as after a message from the user, the other documents read for it would
+            // be lost with the context, and the same one would be taken up over and over.
+            let before = store
+                .inventory(run_id)
+                .map_err(err)?
+                .into_iter()
+                .find(|earlier| earlier.source_id == source_id);
+            if before.as_ref() == Some(&source) {
+                return Ok(json!({"ok": true, "flows": count, "unchanged": true,
+                    "next": "This source is already saved exactly so. Go on with another one."})
+                .to_string());
+            }
+            store.save_inventory(run_id, &source).map_err(err)?;
             let sources = store.inventory(run_id).map_err(err)?;
             let _ = store.activity(run_id, epoch, "inventory.saved", "Flöden i ett dokument noterade", json!({"sourceId": source_id, "flows": count, "sources": sources.len(), "flowsTotal": sources.iter().map(|s| s.flows.len()).sum::<usize>()}));
-            Ok(json!({"ok": true, "flows": count, "contextRestart": true}).to_string())
+            Ok(json!({"ok": true, "flows": count, "contextRestart": before.is_none()}).to_string())
         }
         "ims_work_item" => {
             let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
