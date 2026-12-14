@@ -1793,7 +1793,19 @@ async fn session_project_no_store(
 }
 
 fn router(config: config::Config) -> Router {
-    router_with_project_data(config, paths::user_directories().data)
+    router_with_project_data(config, default_project_data())
+}
+
+#[cfg(not(test))]
+fn default_project_data() -> Option<std::path::PathBuf> {
+    paths::user_directories().data
+}
+
+/// Tests never get the user's data folder: a server that opens it takes itself to have just
+/// restarted and stops the runs that are going there. A test that needs one gives its own.
+#[cfg(test)]
+fn default_project_data() -> Option<std::path::PathBuf> {
+    None
 }
 
 fn router_with_project_data(
