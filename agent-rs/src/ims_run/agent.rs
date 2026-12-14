@@ -676,15 +676,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         // Still too large: the tool schemas of tools not used lately go (a call loads one
         // again), and then older results of any size.
         if does_not_fit(&messages, &schemas) {
-            let pruned = if round <= TOOL_KEPT_ROUNDS {
-                0
-            } else {
-                tools.prune(|tool| {
+            // Tools loaded ahead of need are the first to go.
+            let mut pruned =
+                tools.prune(|tool| !toolset::loaded_ahead(tool) || used_at.contains_key(tool));
+            if round > TOOL_KEPT_ROUNDS && does_not_fit(&messages, &tools.schemas().to_string()) {
+                pruned += tools.prune(|tool| {
                     used_at
                         .get(tool)
                         .is_some_and(|at| round - at <= TOOL_KEPT_ROUNDS)
-                })
-            };
+                });
+            }
             if pruned > 0 {
                 tool_schemas = tools.schemas();
                 schemas = tool_schemas.to_string();
@@ -1204,6 +1205,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     let _ = store.block(run_id, epoch, &why, json!({}));
                     return End::Settled;
                 }
+                if name == "review_process_model" {
+                    with_proper_names(store, run_id, &mut args);
+                }
                 let execute = handle.execute_traced(&name, args, has_repo, Some(tool_trace));
                 let outcome = if class == Some(ToolClass::Read) {
                     tokio::select! {
@@ -1344,7 +1348,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             Some(model) => tokio::select! {
                                 biased;
                                 () = d.job.cancel.cancelled() => return End::Cancelled,
-                                review = review_of(&d, &handle, &view, model, &[]) => review.map(|review| (model.to_owned(), result, review)),
+                                review = review_of(&d, &handle, &view, model) => review.map(|review| (model.to_owned(), result, review)),
                             },
                             None => None,
                         }
@@ -1372,7 +1376,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         reads_since_write.push_str(&review.to_string());
                         clip(&written_and_reviewed(written, &review), MAX_TOOL_TEXT)
                     }
-                    None => clip(&outcome.for_model(&name), MAX_TOOL_TEXT),
+                    None => match &outcome {
+                        Outcome::Done { result, .. } if name == "review_process_model" => {
+                            clip(&review_for_model(result).to_string(), MAX_TOOL_TEXT)
+                        }
+                        _ => clip(&outcome.for_model(&name), MAX_TOOL_TEXT),
+                    },
                 }
             };
             let mut text = text;
@@ -2048,8 +2057,8 @@ fn correction_tools(review: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Reviews the pilot after changes made since its last review, with the proper names declared
-/// then, so that what JAIne knows about the pilot is current.
+/// Reviews the pilot after changes made since its last review, so that what JAIne knows about
+/// the pilot is current.
 async fn review_pilot_again<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>,
     mode: Mode,
@@ -2072,7 +2081,7 @@ async fn review_pilot_again<P: LlmProvider, B: Backend>(
         epoch,
         call_timeout: d.call_timeout,
     };
-    if let Some(review) = review_of(d, &handle, &view, &pilot.model, &pilot.unchanged).await {
+    if let Some(review) = review_of(d, &handle, &view, &pilot.model).await {
         record_review(store, &view, mode, epoch, &review, Some(&pilot.model))?;
     }
     Ok(())
@@ -2084,7 +2093,6 @@ async fn review_of<P: LlmProvider, B: Backend>(
     handle: &RunHandle<'_, B>,
     view: &RunView,
     model: &str,
-    unchanged: &[String],
 ) -> Option<Value> {
     let offered = d.modelm8_tools.as_array().is_some_and(|tools| {
         tools
@@ -2092,20 +2100,66 @@ async fn review_of<P: LlmProvider, B: Backend>(
             .any(|tool| tool["function"]["name"] == "review_process_model")
     });
     let repository = view.repository_id.as_deref().filter(|_| offered)?;
-    let mut args = json!({"repositoryId": repository, "modelId": model});
-    if !unchanged.is_empty() {
-        args["unchangedTitles"] = json!(unchanged);
-    }
-    match handle
-        .execute("review_process_model", args.as_object().cloned()?, true)
-        .await
-    {
+    let mut args = json!({"repositoryId": repository, "modelId": model})
+        .as_object()
+        .cloned()?;
+    with_proper_names(handle.store, handle.run_id, &mut args);
+    match handle.execute("review_process_model", args, true).await {
         Outcome::Done { result, .. } => match result {
             Value::String(text) => serde_json::from_str(&text).ok(),
             result => Some(result),
         },
         _ => None,
     }
+}
+
+/// Adds to a review the titles already declared proper names on the same model, so that the
+/// agent does not have to repeat them each time the model is reviewed again. A name is not
+/// carried to other models: there the same word may still need translating.
+fn with_proper_names(store: &Store, run_id: &str, args: &mut Map<String, Value>) {
+    let Some(model) = args.get("modelId").and_then(Value::as_str) else {
+        return;
+    };
+    let mut names = match args.get("unchangedTitles") {
+        Some(Value::Array(names)) => names.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        // Left as it is, for modelM8 to say what is wrong with it.
+        Some(_) => return,
+    };
+    for name in store.proper_names(run_id, model) {
+        let name = Value::String(name);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        args.insert("unchangedTitles".into(), Value::Array(names));
+    }
+}
+
+/// A review as the agent reads it. Left out are the general advice and the lists of every
+/// symbol and title, which JAIne keeps and which filled most of the history.
+fn review_for_model(review: &Value) -> Value {
+    let mut review = match review {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(review) => review,
+            Err(_) => return Value::String(text.clone()),
+        },
+        review => review.clone(),
+    };
+    if let Some(review) = review.as_object_mut() {
+        for advice in ["methodologyNotes", "nextSuggestedTools"] {
+            review.remove(advice);
+        }
+        if let Some(check) = review
+            .get_mut("translations")
+            .and_then(Value::as_object_mut)
+        {
+            check.remove("symbolIds");
+            check.remove("forms");
+        }
+    }
+    review
 }
 
 /// The write's result and its review in one answer, without the general advice both carry.
@@ -2119,12 +2173,7 @@ fn written_and_reviewed(written: &Value, review: &Value) -> String {
         .as_object_mut()
         .and_then(|data| data.remove("placed"))
         .unwrap_or(Value::Null);
-    let mut review = review.clone();
-    if let Some(review) = review.as_object_mut() {
-        for advice in ["methodologyNotes", "nextSuggestedTools"] {
-            review.remove(advice);
-        }
-    }
+    let review = review_for_model(review);
     format!(
         "{{\"data\":{data},\n\"review\":{review},\n\"placed\":{placed}}}\nJAIne has run review_process_model on the result above; run it again only after you change the model."
     )

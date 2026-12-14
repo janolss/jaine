@@ -740,6 +740,23 @@ impl Store {
         .unwrap()
     }
 
+    /// The titles the latest review of a model found declared as proper names.
+    pub(crate) fn proper_names(&self, run_id: &str, model_id: &str) -> Vec<String> {
+        self.tx(|tx| {
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT unchanged FROM translation_reviews WHERE run_id=?1 AND model_id=?2",
+                    params![run_id, model_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(stored
+                .and_then(|names| serde_json::from_str(&names).ok())
+                .unwrap_or_default())
+        })
+        .unwrap_or_default()
+    }
+
     /// Whether the latest review of a model found titles missing or identical across languages.
     pub(crate) fn translations_open(&self, run_id: &str, model_id: &str) -> bool {
         self.tx(|tx| Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM translation_reviews WHERE run_id=?1 AND model_id=?2 AND passed=0)", params![run_id, model_id], |r| r.get(0))?)).unwrap_or(false)
