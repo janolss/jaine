@@ -169,6 +169,20 @@ fn run_tool_definitions() -> Vec<Value> {
             &["action"],
         ),
         f(
+            "ims_flow_inventory",
+            "Record the detail flows one source document describes, before the structure is decided. Read the whole document first. A detail flow has its own start and end and a sequence of steps; a section with its own steps, roles or result is its own flow, so one document often holds several. For a document that describes no work (a register, directive or template) give noFlows instead. Each call gives you a fresh context for the next document.",
+            json!({"sourceId": {"type": "string"},
+                   "flows": {"type": "array", "items": {"type": "object", "properties": {
+                       "id": {"type": "string", "description": "Short and unique in the run."}, "name": {"type": "string"},
+                       "start": {"type": "string"}, "end": {"type": "string"},
+                       "steps": {"type": "array", "items": {"type": "string"}},
+                       "roles": {"type": "array", "items": {"type": "string"}},
+                       "section": {"type": "string", "description": "Where in the document."}},
+                       "required": ["id", "name", "start", "end", "steps"]}},
+                   "noFlows": {"type": "string", "description": "Why the document describes no flow."}}),
+            &["sourceId"],
+        ),
+        f(
             "ims_work_item",
             "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and its latest review has no errors. list shows every item. Work on the active item only.",
             json!({"action": {"type": "string", "enum": ["next", "finish", "list"]},
@@ -203,8 +217,9 @@ fn run_tool_definitions() -> Vec<Value> {
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
                    "repositoryId": {"type": "string"}, "area": {"type": "string"},
                    "languages": {"type": "array", "items": {"type": "string"}, "description": "All repository languages as codes like sv_SE, the default first. Required for preparation_review and whenever a target repository is named; binding once approved."},
-                   "kindChange": {"type": "object", "description": "Ask to change an overview on the work list between flow and grouping when the sources do not support its kind. JAIne changes it when the user approves. A decision of its own: send no purpose, repositoryId or classes. The write mandate stays.",
-                       "properties": {"itemId": {"type": "string"}, "kind": {"type": "string", "enum": ["flow", "grouping"]}}, "required": ["itemId", "kind"]},
+                   "kindChange": {"type": "object", "description": "Ask to change an overview on the work list between flow and grouping when the sources do not support its kind. Also how a level 1 detail flow that turns out to be several is split: kind is what it becomes and processes are the detail flows under it; ask before you create its model. JAIne changes the list when the user approves. A decision of its own: send no purpose, repositoryId or classes. The write mandate stays.",
+                       "properties": {"itemId": {"type": "string"}, "kind": {"type": "string", "enum": ["flow", "grouping"]},
+                           "processes": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}, "required": ["id", "name"]}}}, "required": ["itemId", "kind"]},
                    "newRepository": {"type": "object", "description": "Ask JAIne to create the target repository when it does not exist yet. JAIne creates it after approval. Send no repositoryId or classes; it may be part of the preparation_review.",
                        "properties": {"name": {"type": "string"}, "primaryLocale": {"type": "string", "description": "like sv_SE"}, "secondaryLocale": {"type": "string"}}, "required": ["name", "primaryLocale"]},
                    "classes": {"type": "array", "items": {"type": "string", "enum": ["create", "modify"]}}}),
@@ -907,6 +922,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         } else {
             0
         };
+        // The call that asks for a fresh context, and what every other call of the answer got.
+        let mut restart: Option<(String, String)> = None;
+        let mut others: Vec<String> = Vec::new();
         for call in calls {
             // A call that was sent is always awaited; only between calls may the run end.
             if d.job.cancel.is_cancelled() {
@@ -1129,7 +1147,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         Ok(Ok(Ok(text))) => clip(&text, MAX_TOOL_TEXT),
                         Ok(Ok(Err(why))) => json!({"error": why}).to_string(),
                         Ok(Err(_)) => json!({"error": "the source read failed"}).to_string(),
-                        Err(_) => json!({"error": "the source read timed out"}).to_string(),
+                        Err(_) => json!({"error": READ_TIMED_OUT}).to_string(),
                     },
                 }
             } else if name.starts_with("ims_") {
@@ -1423,6 +1441,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     matches.len() as i64,
                 );
             }
+            if name == "ims_source_read"
+                && note_progress(store, run_id, &call.arguments().unwrap_or_default(), &text)
+                    .is_err()
+            {
+                return End::Failed("Hur långt källan lästs kunde inte noteras.".into());
+            }
             if !failed
                 && name == "ims_source_read"
                 && let Ok(read) = serde_json::from_str::<Value>(&text)
@@ -1438,33 +1462,45 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     json!({"runId": run_id, "epoch": epoch, "iteration": round, "tool": &name, "text": &text}),
                 );
             }
-            let restart = name == "ims_work_item"
-                && serde_json::from_str::<Value>(&text).is_ok_and(|v| v["contextRestart"] == true);
+            // A new work item, and the next document of the inventory, start from a short brief
+            // of their own. It is applied when every call of this answer has had its result.
+            if (name == "ims_work_item" || name == "ims_flow_inventory")
+                && serde_json::from_str::<Value>(&text).is_ok_and(|v| v["contextRestart"] == true)
+            {
+                if let Some((earlier, said)) = restart.replace((name.clone(), text.clone())) {
+                    others.push(format!("{earlier}: {said}"));
+                }
+            } else {
+                others.push(format!("{name}: {text}"));
+            }
             let mut message = Message::new("tool", text);
             message.tool_name = Some(name);
             messages.push(message);
-            // A new item starts from a short brief of its own, not from everything before it.
-            if restart && let Ok(Some(fresh)) = store.view(run_id) {
-                let started = messages.pop().map(|m| m.content).unwrap_or_default();
-                let brief = context::brief(store, &fresh, &ctx, mode, &repository);
-                let system = messages[0].clone();
-                messages = vec![
-                    system,
-                    Message::new(
-                        "user",
-                        format!(
-                            "{}\n\nJAIne started this item: {started}",
-                            context::joined(&brief)
-                        ),
-                    ),
-                ];
-                state = context::State::of(&fresh).with_next(context::next_decision(store, &fresh));
-                reads_since_write.clear();
-            }
             if settled {
                 save_transcript(store, run_id, epoch, &prefix, &messages);
                 return End::Settled;
             }
+        }
+        if let Some((tool, said)) = restart
+            && let Ok(Some(fresh)) = store.view(run_id)
+        {
+            let brief = context::brief(store, &fresh, &ctx, mode, &repository);
+            let system = messages[0].clone();
+            let done = if tool == "ims_work_item" {
+                "JAIne started this item"
+            } else {
+                "JAIne saved the inventory of one source"
+            };
+            let mut text = format!("{}\n\n{done}: {said}", context::joined(&brief));
+            if !others.is_empty() {
+                text.push_str(&format!(
+                    "\n\nThe other calls of the same answer got:\n{}",
+                    others.join("\n")
+                ));
+            }
+            messages = vec![system, Message::new("user", text)];
+            state = context::State::of(&fresh).with_next(context::next_decision(store, &fresh));
+            reads_since_write.clear();
         }
         save_transcript(store, run_id, epoch, &prefix, &messages);
     }
@@ -1475,6 +1511,43 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         json!({}),
     );
     End::Settled
+}
+
+const READ_TIMED_OUT: &str = "the source read timed out";
+
+/// Keeps how far a source has been read from its start, so that an inventory of it is only
+/// taken once all of it has been read.
+fn note_progress(
+    store: &Store,
+    run_id: &str,
+    args: &Map<String, Value>,
+    answer: &str,
+) -> Result<(), super::StoreError> {
+    let Some(source) = args.get("sourceId").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let progress = store.source_progress(run_id, source)?;
+    let read = serde_json::from_str::<Value>(answer).unwrap_or_default();
+    let next = match read["offset"].as_u64() {
+        Some(offset) => progress.after(
+            offset,
+            read["nextOffset"]
+                .as_u64()
+                .filter(|_| read["hasMore"].as_bool() != Some(false)),
+        ),
+        // A source whose first page cannot be read cannot be asked to be read to its end. A
+        // call with bad arguments or one that ran out of time says nothing about the source.
+        None => super::inventory::Progress {
+            failed: progress.failed
+                || (progress.upto == 0
+                    && args.get("offset").and_then(Value::as_u64) == Some(0)
+                    && read["error"]
+                        .as_str()
+                        .is_some_and(|why| why != READ_TIMED_OUT)),
+            ..progress
+        },
+    };
+    store.set_source_progress(run_id, source, next)
 }
 
 /// What this request adds to the conversation already logged; from the first message that
@@ -2271,6 +2344,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             | "ims_request_decision"
             | "ims_record_model"
             | "ims_work_item"
+            | "ims_flow_inventory"
             | "ims_information_need"
             | "ims_save_checkpoint"
     ) && store.delivery_approved_current(run_id)
@@ -2379,6 +2453,49 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let text = Value::Array(store.decision_history(run_id).map_err(err)?).to_string();
             let (content, next) = page(&text, args)?;
             Ok(json!({"decisions": content, "nextOffset": next}).to_string())
+        }
+        "ims_flow_inventory" => {
+            let source_id = need("sourceId")?;
+            let name = store
+                .sources_read(run_id)
+                .map_err(err)?
+                .into_iter()
+                .find(|(id, _)| id == source_id)
+                .map(|(_, name)| name);
+            let progress = store.source_progress(run_id, source_id).map_err(err)?;
+            let no_flows_given = args
+                .get("flows")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            if !progress.complete && !(progress.failed && no_flows_given) {
+                return Err(format!(
+                    "read the whole source first: ims_source_read sourceId {source_id} offset {}",
+                    progress.upto
+                ));
+            }
+            let taken = store
+                .inventory(run_id)
+                .map_err(err)?
+                .iter()
+                .filter(|source| source.source_id != source_id)
+                .flat_map(|source| source.flows.iter().map(|flow| flow.id.clone()))
+                .collect();
+            let (flows, no_flows) = super::inventory::parse(&Value::Object(args.clone()), &taken)?;
+            let count = flows.len();
+            store
+                .save_inventory(
+                    run_id,
+                    &super::inventory::Inventoried {
+                        source_id: source_id.to_owned(),
+                        name: name.unwrap_or_else(|| source_id.to_owned()),
+                        flows,
+                        no_flows,
+                    },
+                )
+                .map_err(err)?;
+            let sources = store.inventory(run_id).map_err(err)?;
+            let _ = store.activity(run_id, epoch, "inventory.saved", "Flöden i ett dokument noterade", json!({"sourceId": source_id, "flows": count, "sources": sources.len(), "flowsTotal": sources.iter().map(|s| s.flows.len()).sum::<usize>()}));
+            Ok(json!({"ok": true, "flows": count, "contextRestart": true}).to_string())
         }
         "ims_work_item" => {
             let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
@@ -2529,6 +2646,16 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     .ok_or("register needs a nonempty processes list")?;
                 if let Some(problem) = super::register::new_register_error(processes) {
                     return Err(problem);
+                }
+                // The structure rests on the flows found in the sources. The user's approved
+                // register is not judged again.
+                if !context::pilot_approved(store, run_id) {
+                    let inventory = store.inventory(run_id).map_err(err)?;
+                    if let Some(problem) = super::inventory::register_error(&value, &inventory) {
+                        return Err(format!(
+                            "the register does not rest on the flow inventory: {problem}"
+                        ));
+                    }
                 }
                 let current = store.view(run_id).map_err(err)?.ok_or("run not found")?;
                 // A newer version of the artifact makes the recorded one stale, not open to replacement.

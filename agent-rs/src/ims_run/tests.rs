@@ -408,6 +408,7 @@ fn a_kind_change_is_applied_when_the_user_approves_and_keeps_the_write_mandate()
             Some(&super::KindChange {
                 item_id: item.into(),
                 kind: kind.into(),
+                processes: vec![],
             }),
         )
     };
@@ -3253,6 +3254,92 @@ pub(crate) mod agent_loop {
         for kind in ["model.reviewed", "model.recorded"] {
             assert!(events.iter().any(|e| e.kind == kind), "{kind}");
         }
+    }
+
+    /// A document of two pages.
+    struct PagedSources;
+    impl Sources for PagedSources {
+        fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
+            Ok(AgentContext {
+                mission_text: "Bygg ledningssystemet.".into(),
+                manifest_summary: "1 källa".into(),
+                tools: vec![
+                    json!({"type": "function", "function": {"name": "ims_source_read", "parameters": {}}}),
+                ],
+            })
+        }
+        fn call(
+            &self,
+            _: &std::path::Path,
+            _: &str,
+            _: &str,
+            _: &str,
+            args: Map<String, Value>,
+        ) -> Result<String, String> {
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let next = (offset == 0).then_some(8000);
+            Ok(json!({"sourceId":"it", "name":"IT-Practice.docx", "offset":offset, "text":"avsnitt", "nextOffset":next, "hasMore":next.is_some()}).to_string())
+        }
+        fn verify(&self, _: &std::path::Path, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_is_inventoried_when_read_to_its_end_and_the_next_one_starts_fresh() {
+        let store = store();
+        let (view, _) = store
+            .create_run("p", "inventory", "m1", "ims-plan-v3", &super::agent())
+            .unwrap();
+        let (run, epoch) = (view.run_id.clone(), store.claim(&view.run_id).unwrap());
+        let inventory = || {
+            (
+                "ims_flow_inventory",
+                json!({"sourceId": "it", "flows": [{"id": "inc", "name": "Hantera incident", "start": "Incident", "end": "Återställd drift", "steps": ["Registrera", "Lösa"]}]}),
+            )
+        };
+        let provider = Provider::new(vec![
+            vec![("ims_source_read", json!({"sourceId": "it"}))],
+            vec![inventory()],
+            vec![("ims_source_read", json!({"sourceId": "it", "offset": 8000}))],
+            vec![inventory()],
+            vec![("ims_block", json!({"reason": "slut"}))],
+        ]);
+        let backend = NamingRepository(Default::default());
+        let sources: Arc<dyn Sources> = Arc::new(PagedSources);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &json!([]),
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            requests[2]
+                .join("\n")
+                .contains("read the whole source first"),
+            "half a source is not inventoried"
+        );
+        let fresh = requests[4].join("\n");
+        assert!(
+            fresh.contains("# Flow inventory")
+                && fresh.contains("inc: Hantera incident (Incident -> Återställd drift, 2 steps)"),
+            "{fresh}"
+        );
+        assert_eq!(
+            requests[4].len(),
+            2,
+            "the next document starts from a brief"
+        );
+        assert_eq!(store.inventory(&run).unwrap()[0].name, "IT-Practice.docx");
     }
 
     /// Keeps the arguments of each review and answers as modelM8 does: the declared names it

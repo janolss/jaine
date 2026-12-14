@@ -81,9 +81,12 @@ pub(super) fn overview_to_change(
         .ok_or_else(|| {
             StoreError::Invalid(format!("no item {} on the work list", change.item_id))
         })?;
+    if !change.processes.is_empty() {
+        return split_to_change(tx, run_id, change, found);
+    }
     if !found.is_overview() || !matches!(change.kind.as_str(), "flow" | "grouping") {
         return Err(StoreError::Invalid(
-            "only an overview can change kind, between flow and grouping".into(),
+            "only an overview can change kind, between flow and grouping (a detail flow that is several is split: give its processes)".into(),
         ));
     }
     if found.form == change.kind {
@@ -97,6 +100,47 @@ pub(super) fn overview_to_change(
     Ok((found.name, from))
 }
 
+/// Whether a detail flow may become an overview of the given detail flows.
+fn split_to_change(
+    tx: &Transaction,
+    run_id: &str,
+    change: &KindChange,
+    found: WorkItem,
+) -> Result<(String, &'static str), StoreError> {
+    let refuse = |why: &str| Err(StoreError::Invalid(why.into()));
+    if found.is_overview() || !matches!(change.kind.as_str(), "flow" | "grouping") {
+        return refuse("only a detail flow can be split, into a flow map or a grouped overview");
+    }
+    if found.kind != "L1" {
+        return refuse("only a level 1 detail flow can be split; there is no level below 2");
+    }
+    if found.status == "done" {
+        return refuse("the flow is built already");
+    }
+    if change.processes.len() < 2 {
+        return refuse("a split needs at least two processes");
+    }
+    let mut ids = std::collections::HashSet::new();
+    for process in &change.processes {
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_items WHERE run_id=?1 AND item_id=?2)",
+            params![run_id, process.id],
+            |r| r.get(0),
+        )?;
+        if process.id.trim().is_empty()
+            || process.name.trim().is_empty()
+            || taken
+            || !ids.insert(process.id.as_str())
+        {
+            return refuse(
+                "every process of a split needs a name and an id not used on the work list",
+            );
+        }
+    }
+    let from = found.form_name();
+    Ok((found.name, from))
+}
+
 /// An overview that was built already needs work again, as the new kind.
 pub(super) fn apply_kind_change(
     tx: &Transaction,
@@ -104,6 +148,20 @@ pub(super) fn apply_kind_change(
     change: &KindChange,
 ) -> Result<(), StoreError> {
     overview_to_change(tx, run_id, change)?;
+    if !change.processes.is_empty() {
+        // The item waits for the detail flows now under it.
+        tx.execute(
+            "UPDATE work_items SET form=?3, status='todo' WHERE run_id=?1 AND item_id=?2",
+            params![run_id, change.item_id, change.kind],
+        )?;
+        for process in &change.processes {
+            tx.execute(
+                "INSERT INTO work_items (run_id, item_id, position, kind, name, parent, status, form) SELECT ?1, ?2, COALESCE(MAX(position),0)+1, 'L2', ?3, ?4, 'todo', 'detail' FROM work_items WHERE run_id=?1",
+                params![run_id, process.id, process.name, change.item_id],
+            )?;
+        }
+        return Ok(());
+    }
     tx.execute(
         "UPDATE work_items SET form=?3, status=CASE WHEN status='done' THEN 'update' ELSE status END WHERE run_id=?1 AND item_id=?2",
         params![run_id, change.item_id, change.kind],
@@ -216,6 +274,10 @@ impl Store {
             tx.execute("UPDATE work_items SET status='done', model_id=?3 WHERE run_id=?1 AND item_id=?2", params![run_id, item_id, model_id])?;
             if let Some(parent) = &found.parent {
                 tx.execute("UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'", params![run_id, parent])?;
+            }
+            // Also the overviews that show this flow without being its parent.
+            for overview in super::also_shown_in(tx, run_id, item_id)? {
+                tx.execute("UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'", params![run_id, overview])?;
             }
             Ok(WorkItem { status: "done".into(), model_id: Some(model_id.into()), ..found })
         })
@@ -458,6 +520,53 @@ mod tests {
                 form("stock").as_str()
             ),
             ("flow", "grouping", "detail")
+        );
+    }
+
+    #[test]
+    fn a_detail_flow_that_is_several_becomes_an_overview_with_the_flows_under_it() {
+        let store = Store::open_memory();
+        store
+            .seed_work_items("run", &register(), Some(("sales", "model-sales")))
+            .unwrap();
+        let split = |item: &str, ids: &[&str]| KindChange {
+            item_id: item.into(),
+            kind: "grouping".into(),
+            processes: ids
+                .iter()
+                .map(|id| crate::ims_run::SplitProcess {
+                    id: (*id).into(),
+                    name: id.to_uppercase(),
+                })
+                .collect(),
+        };
+        let check = |change: &KindChange| store.tx(|tx| overview_to_change(tx, "run", change));
+        assert!(
+            check(&split("sales", &["a", "b"])).is_err(),
+            "built already"
+        );
+        assert!(check(&split("it", &["a"])).is_err(), "one is no split");
+        assert!(check(&split("it", &["a", "delivery"])).is_err(), "id taken");
+
+        store.start_work_item("run", Some("it")).unwrap();
+        let change = split("it", &["identity", "support"]);
+        store
+            .tx(|tx| apply_kind_change(tx, "run", &change))
+            .unwrap();
+        assert!(store.active_work_item("run").unwrap().is_none());
+        let items = store.work_items("run").unwrap();
+        let it = items.iter().find(|i| i.id == "it").unwrap();
+        assert_eq!((it.form.as_str(), it.status.as_str()), ("grouping", "todo"));
+        let mut order = Vec::new();
+        while let Some(item) = store.start_work_item("run", None).unwrap() {
+            order.push(item.id.clone());
+            store.finish_work_item("run", &item.id, "m").unwrap();
+            assert!(order.len() < 10);
+        }
+        assert_eq!(
+            order,
+            ["delivery", "identity", "support", "it", "map"],
+            "the detail flows, then the new overview, then the map"
         );
     }
 

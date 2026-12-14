@@ -70,6 +70,22 @@ CREATE TABLE IF NOT EXISTS run_languages (
     run_id TEXT PRIMARY KEY,
     languages TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS source_progress (
+    run_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    upto INTEGER NOT NULL,
+    complete INTEGER NOT NULL,
+    failed INTEGER NOT NULL,
+    UNIQUE (run_id, source_id)
+);
+CREATE TABLE IF NOT EXISTS flow_inventory (
+    run_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    flows TEXT NOT NULL,
+    no_flows TEXT NOT NULL,
+    UNIQUE (run_id, source_id)
+);
 CREATE TABLE IF NOT EXISTS source_reads (
     run_id TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -1322,6 +1338,84 @@ impl Store {
         })
     }
 
+    pub(crate) fn source_progress(
+        &self,
+        run_id: &str,
+        source_id: &str,
+    ) -> Result<super::inventory::Progress, StoreError> {
+        self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT upto, complete, failed FROM source_progress WHERE run_id=?1 AND source_id=?2",
+                    params![run_id, source_id],
+                    |r| {
+                        Ok(super::inventory::Progress {
+                            upto: r.get::<_, i64>(0)?.max(0) as u64,
+                            complete: r.get(1)?,
+                            failed: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?
+                .unwrap_or_default())
+        })
+    }
+
+    pub(crate) fn set_source_progress(
+        &self,
+        run_id: &str,
+        source_id: &str,
+        progress: super::inventory::Progress,
+    ) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            tx.execute(
+                "INSERT INTO source_progress (run_id, source_id, upto, complete, failed) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(run_id, source_id) DO UPDATE SET upto=excluded.upto, complete=excluded.complete, failed=excluded.failed",
+                params![run_id, source_id, progress.upto as i64, progress.complete, progress.failed],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Keeps what a source holds; a new inventory of the same source replaces the old one.
+    pub(crate) fn save_inventory(
+        &self,
+        run_id: &str,
+        source: &super::inventory::Inventoried,
+    ) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            tx.execute(
+                "INSERT INTO flow_inventory (run_id, source_id, name, flows, no_flows) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(run_id, source_id) DO UPDATE SET name=excluded.name, flows=excluded.flows, no_flows=excluded.no_flows",
+                params![run_id, source.source_id, source.name, json_text(&source.flows), source.no_flows],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn inventory(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<super::inventory::Inventoried>, StoreError> {
+        self.tx(|tx| {
+            let mut query = tx.prepare(
+                "SELECT source_id, name, flows, no_flows FROM flow_inventory WHERE run_id=?1 ORDER BY rowid",
+            )?;
+            let rows: Vec<(String, String, String, String)> = query
+                .query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<_, _>>()?;
+            rows.into_iter()
+                .map(|(source_id, name, flows, no_flows)| {
+                    Ok(super::inventory::Inventoried {
+                        source_id,
+                        name,
+                        flows: serde_json::from_str(&flows)
+                            .map_err(|_| StoreError::Storage("invalid stored inventory".into()))?,
+                        no_flows,
+                    })
+                })
+                .collect()
+        })
+    }
+
     /// (source id, name) of every source the run has read, in the order first read.
     pub(crate) fn sources_read(&self, run_id: &str) -> Result<Vec<(String, String)>, StoreError> {
         self.tx(|tx| {
@@ -1803,6 +1897,10 @@ impl Store {
                 }
                 let (name, from) = work::overview_to_change(tx, &row.run_id, change)?;
                 summary.push_str(&format!("\n\n**Ändras när du godkänner**\n- {name}: {from} blir {}", work::form_name(&change.kind)));
+                if !change.processes.is_empty() {
+                    let names: Vec<&str> = change.processes.iter().map(|p| p.name.as_str()).collect();
+                    summary.push_str(&format!(" med detaljflödena {}", clip(&names.join(", "), 900)));
+                }
             }
             let decision = PendingDecision {
                 kind_change: kind_change.cloned(),
@@ -2935,20 +3033,44 @@ impl Store {
     }
 
     pub(crate) fn decision_history(&self, run_id: &str) -> Result<Vec<Value>, StoreError> {
-        self.tx(|tx| {
-            let mut query = tx.prepare(
-                "SELECT request, status, COALESCE(note, '') FROM decisions
-                 WHERE run_id = ?1 AND status != 'pending' ORDER BY resolved_at, rowid"
-            )?;
-            let rows = query.query_map([run_id], |row| {
-                let request: String = row.get(0)?;
-                let status: String = row.get(1)?;
-                let note: String = row.get(2)?;
-                Ok(json!({"decision": serde_json::from_str::<Value>(&request).unwrap_or(Value::Null), "status": status, "note": note}))
-            })?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        })
+        self.tx(|tx| decisions_of(tx, run_id))
     }
+}
+
+/// The overviews of the register that show a flow under another overview.
+fn also_shown_in(tx: &Transaction, run_id: &str, flow: &str) -> Result<Vec<String>, StoreError> {
+    let Some(row) = load(tx, run_id)? else {
+        return Ok(Vec::new());
+    };
+    let Ok(register) = plan_artifact_json(tx, &row, "register") else {
+        return Ok(Vec::new());
+    };
+    Ok(register["processes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["alsoShows"]
+                .as_array()
+                .is_some_and(|shown| shown.iter().any(|id| id == flow))
+        })
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// Every decided decision of a run, in the order decided.
+fn decisions_of(tx: &Transaction, run_id: &str) -> Result<Vec<Value>, StoreError> {
+    let mut query = tx.prepare(
+        "SELECT request, status, COALESCE(note, '') FROM decisions
+         WHERE run_id = ?1 AND status != 'pending' ORDER BY resolved_at, rowid",
+    )?;
+    let rows = query.query_map([run_id], |row| {
+        let request: String = row.get(0)?;
+        let status: String = row.get(1)?;
+        let note: String = row.get(2)?;
+        Ok(json!({"decision": serde_json::from_str::<Value>(&request).unwrap_or(Value::Null), "status": status, "note": note}))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 // ---- transaction helpers -----------------------------------------------------------
@@ -3801,13 +3923,20 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let expected = register
+    let registered = register
         .get("processes")
         .and_then(Value::as_array)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| StoreError::Invalid("register needs a nonempty processes list".into()))?;
+    // The flows of an approved split are processes of the delivery too.
+    let expected =
+        super::register::with_approved_changes(registered.clone(), &decisions_of(tx, &row.run_id)?);
+    let split: Vec<&str> = expected[registered.len()..]
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
     if expected.iter().any(|p| p.get("level").is_some())
-        && let Some(problem) = super::register::structure_error(expected)
+        && let Some(problem) = super::register::structure_error(&expected)
     {
         return Err(StoreError::Invalid(format!(
             "the register structure is wrong: {problem}"
@@ -3830,7 +3959,16 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             .push("coverage was run from another root than the current navigation root".to_owned());
     }
     if coverage_count != expected.len() as i64 {
-        coverage_problems.push(format!("coverage covers {coverage_count} rows but the register has {} entries (the overview and every level entry count)", expected.len()));
+        let added = if split.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", {} of them from approved splits ({})",
+                split.len(),
+                split.join(", ")
+            )
+        };
+        coverage_problems.push(format!("coverage covers {coverage_count} rows but the register has {} entries (the overview and every level entry count){added}", expected.len()));
     }
     if coverage_register != current_evidence(tx, row, "register")? {
         coverage_problems.push("coverage was run against an older register".to_owned());
@@ -3857,7 +3995,7 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
         .ok_or_else(|| StoreError::Invalid("pilot review decision missing".into()))?;
     let mut ids = std::collections::HashSet::new();
     let mut problems: Vec<String> = Vec::new();
-    for process in expected {
+    for process in &expected {
         let id = process
             .get("id")
             .and_then(Value::as_str)
@@ -4971,6 +5109,11 @@ fn fork(
         ],
     )?;
     tx.execute("INSERT INTO run_languages (run_id, languages) SELECT ?1, languages FROM run_languages WHERE run_id=?2", params![fresh.run_id, row.run_id])?;
+    // What was read and found holds for the same sources.
+    if manifest == row.source_manifest_id {
+        tx.execute("INSERT INTO source_progress (run_id, source_id, upto, complete, failed) SELECT ?1, source_id, upto, complete, failed FROM source_progress WHERE run_id=?2", params![fresh.run_id, row.run_id])?;
+        tx.execute("INSERT INTO flow_inventory (run_id, source_id, name, flows, no_flows) SELECT ?1, source_id, name, flows, no_flows FROM flow_inventory WHERE run_id=?2 ORDER BY rowid", params![fresh.run_id, row.run_id])?;
+    }
     // The checkpoint's own artifact versions are carried over, not later edits.
     let snapshot: String = tx.query_row(
         "SELECT snapshot FROM checkpoints WHERE checkpoint_id = ?1",

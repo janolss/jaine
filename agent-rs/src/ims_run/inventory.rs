@@ -1,0 +1,360 @@
+//! The inventory of detail flows: what each source holds at the level with activities, found
+//! before the structure is decided. The register is then built from it, from the bottom up.
+//!
+//! JAIne keeps the inventory and holds the register to it, so that a document nobody has read
+//! cannot become one box, and a flow that was found cannot silently disappear.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const MAX_FLOWS: usize = 60;
+const MAX_STEPS: usize = 60;
+const MAX_TEXT: usize = 200;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Flow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// What the flow starts from and what it ends with.
+    pub(crate) start: String,
+    pub(crate) end: String,
+    pub(crate) steps: Vec<String>,
+    #[serde(default)]
+    pub(crate) roles: Vec<String>,
+    /// Where in the source it is, for the one who builds it.
+    #[serde(default)]
+    pub(crate) section: String,
+}
+
+/// What one source holds.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Inventoried {
+    pub(crate) source_id: String,
+    pub(crate) name: String,
+    pub(crate) flows: Vec<Flow>,
+    /// Why the source holds no flow, when it holds none.
+    pub(crate) no_flows: String,
+}
+
+/// How far a source has been read from its start, without a gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Progress {
+    pub(crate) upto: u64,
+    pub(crate) complete: bool,
+    /// A read of it has failed, so it cannot be read further.
+    pub(crate) failed: bool,
+}
+
+impl Progress {
+    /// The progress after a page from `offset`, up to `next` when there is more.
+    pub(crate) fn after(self, offset: u64, next: Option<u64>) -> Self {
+        if offset > self.upto {
+            return self;
+        }
+        Self {
+            // It could be read after all.
+            failed: false,
+            upto: next.map_or(self.upto, |next| next.max(self.upto)),
+            complete: self.complete || next.is_none(),
+        }
+    }
+}
+
+fn short(text: &str) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(MAX_TEXT) {
+        Some((end, _)) => text[..end].to_owned(),
+        None => text.to_owned(),
+    }
+}
+
+/// Reads the flows of one inventory call, or says what is wrong with them.
+/// `taken` holds the flow ids used by other sources.
+pub(crate) fn parse(args: &Value, taken: &HashSet<String>) -> Result<(Vec<Flow>, String), String> {
+    let given: Vec<Flow> = match args.get("flows") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(flows) => serde_json::from_value(flows.clone()).map_err(|error| {
+            format!(
+                "flows must be a list of {{id, name, start, end, steps, roles, section}}: {error}"
+            )
+        })?,
+    };
+    let no_flows = short(args["noFlows"].as_str().unwrap_or_default());
+    if given.is_empty() {
+        if no_flows.is_empty() {
+            return Err("give the flows the source describes, or noFlows saying why it describes none (a register, a directive or a template)".into());
+        }
+        return Ok((Vec::new(), no_flows));
+    }
+    if given.len() > MAX_FLOWS {
+        return Err(format!("at most {MAX_FLOWS} flows for one source"));
+    }
+    let mut seen = HashSet::new();
+    let mut flows = Vec::new();
+    for flow in given {
+        let steps: Vec<String> = flow
+            .steps
+            .iter()
+            .map(|step| short(step))
+            .filter(|step| !step.is_empty())
+            .take(MAX_STEPS)
+            .collect();
+        let flow = Flow {
+            id: short(&flow.id),
+            name: short(&flow.name),
+            start: short(&flow.start),
+            end: short(&flow.end),
+            roles: flow.roles.iter().map(|role| short(role)).collect(),
+            section: short(&flow.section),
+            steps,
+        };
+        if [&flow.id, &flow.name, &flow.start, &flow.end]
+            .iter()
+            .any(|field| field.is_empty())
+        {
+            return Err("every flow needs id, name, start and end".into());
+        }
+        if flow.steps.len() < 2 {
+            return Err(format!(
+                "flow {} needs at least two steps; a single step is a step of another flow",
+                flow.id
+            ));
+        }
+        if taken.contains(&flow.id) || !seen.insert(flow.id.clone()) {
+            return Err(format!("the flow id {} is already used", flow.id));
+        }
+        flows.push(flow);
+    }
+    Ok((flows, String::new()))
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn list<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// What keeps a register from resting on the inventory, all of it at once.
+pub(crate) fn register_error(register: &Value, inventory: &[Inventoried]) -> Option<String> {
+    let flows: BTreeMap<&str, (&Inventoried, &Flow)> = inventory
+        .iter()
+        .flat_map(|source| {
+            source
+                .flows
+                .iter()
+                .map(move |flow| (flow.id.as_str(), (source, flow)))
+        })
+        .collect();
+    let mut problems = Vec::new();
+
+    let mut unread: Vec<&str> = list(register, "processes")
+        .flat_map(|process| list(process, "sourceIds"))
+        .filter_map(Value::as_str)
+        .filter(|id| !inventory.iter().any(|source| source.source_id == *id))
+        .collect();
+    unread.sort_unstable();
+    unread.dedup();
+    if !unread.is_empty() {
+        problems.push(format!(
+            "these sources are not inventoried (read each to its end, then call ims_flow_inventory): {}",
+            unread.join(", ")
+        ));
+    }
+
+    let mut used = HashSet::new();
+    for process in list(register, "processes").filter(|p| text(p, "kind") == Some("detail")) {
+        let id = text(process, "id").unwrap_or("?");
+        let Some(flow) = text(process, "flowId") else {
+            problems.push(format!(
+                "detail flow {id} needs flowId, the inventoried flow it is"
+            ));
+            continue;
+        };
+        let Some((source, _)) = flows.get(flow) else {
+            problems.push(format!(
+                "detail flow {id}: no inventoried flow has the id {flow}"
+            ));
+            continue;
+        };
+        if !used.insert(flow) {
+            problems.push(format!(
+                "the flow {flow} is used by more than one detail flow"
+            ));
+        }
+        if !list(process, "sourceIds").any(|v| v.as_str() == Some(source.source_id.as_str())) {
+            problems.push(format!(
+                "detail flow {id} needs {} ({}) among its sourceIds, where the flow {flow} is",
+                source.source_id, source.name
+            ));
+        }
+    }
+
+    for excluded in list(register, "excludedFlows") {
+        match (text(excluded, "flowId"), text(excluded, "reason")) {
+            (Some(flow), Some(_)) if flows.contains_key(flow) => {
+                used.insert(flow);
+            }
+            _ => problems.push(format!(
+                "excludedFlows entries need the flowId of an inventoried flow and a reason: {excluded}"
+            )),
+        }
+    }
+    let left: Vec<String> = flows
+        .iter()
+        .filter(|(id, _)| !used.contains(*id))
+        .map(|(id, (_, flow))| format!("{id} ({})", flow.name))
+        .collect();
+    if !left.is_empty() {
+        problems.push(format!(
+            "these inventoried flows are neither a detail flow in the register nor in excludedFlows [{{flowId, reason}}]: {}",
+            left.join(", ")
+        ));
+    }
+
+    let details: HashSet<&str> = list(register, "processes")
+        .filter(|p| text(p, "kind") == Some("detail"))
+        .filter_map(|p| text(p, "id"))
+        .collect();
+    for process in list(register, "processes") {
+        for shown in list(process, "alsoShows") {
+            if !shown.as_str().is_some_and(|id| details.contains(id)) {
+                problems.push(format!(
+                    "alsoShows of {} must name detail flows of the register, not {shown}",
+                    text(process, "id").unwrap_or("?")
+                ));
+            }
+        }
+    }
+
+    (!problems.is_empty()).then(|| problems.join("; "))
+}
+
+/// The inventory as the agent's brief shows it.
+pub(crate) fn summary(inventory: &[Inventoried]) -> Option<String> {
+    if inventory.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "# Flow inventory (kept by JAIne): {} sources done\n",
+        inventory.len()
+    );
+    for source in inventory {
+        out.push_str(&format!(
+            "- {} (sourceId {})",
+            json!(source.name),
+            source.source_id
+        ));
+        if source.flows.is_empty() {
+            out.push_str(&format!(": no flows ({})\n", source.no_flows));
+            continue;
+        }
+        out.push('\n');
+        for flow in &source.flows {
+            out.push_str(&format!(
+                "  - {}: {} ({} -> {}, {} steps)\n",
+                flow.id,
+                flow.name,
+                flow.start,
+                flow.end,
+                flow.steps.len()
+            ));
+        }
+    }
+    out.push_str("Go on with the process documents not listed here. When all are done, group the flows into overviews and save the register.\n");
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flow(id: &str) -> Value {
+        json!({"id": id, "name": "Hantera incident", "start": "Incident", "end": "Återställd drift", "steps": ["Registrera", "Lösa"]})
+    }
+
+    fn inventory() -> Vec<Inventoried> {
+        let (flows, _) = parse(
+            &json!({"flows": [flow("inc"), flow("supp")]}),
+            &HashSet::new(),
+        )
+        .unwrap();
+        vec![Inventoried {
+            source_id: "it".into(),
+            name: "IT-Practice.docx".into(),
+            flows,
+            no_flows: String::new(),
+        }]
+    }
+
+    #[test]
+    fn a_source_is_read_only_without_gaps() {
+        let start = Progress::default();
+        assert_eq!(start.after(8000, None), start, "the last page alone");
+        let first = start.after(0, Some(8000));
+        assert_eq!((first.upto, first.complete), (8000, false));
+        assert_eq!(first.after(16_000, None), first, "a page was skipped");
+        assert!(first.after(8000, None).complete);
+        assert!(start.after(0, None).complete, "a source of one page");
+    }
+
+    #[test]
+    fn a_source_that_could_be_read_after_all_is_no_longer_failed() {
+        let failed = Progress {
+            failed: true,
+            ..Progress::default()
+        };
+        assert!(!failed.after(0, Some(8000)).failed);
+    }
+
+    #[test]
+    fn an_inventory_needs_whole_flows_or_a_reason_for_none() {
+        let none = HashSet::new();
+        assert!(parse(&json!({}), &none).is_err());
+        assert!(parse(&json!({"noFlows": "a template"}), &none).is_ok());
+        let mut one_step = flow("a");
+        one_step["steps"] = json!(["Registrera"]);
+        assert!(parse(&json!({"flows": [one_step]}), &none).is_err());
+        assert!(parse(&json!({"flows": [flow("a"), flow("a")]}), &none).is_err());
+        let taken = HashSet::from(["a".to_owned()]);
+        assert!(parse(&json!({"flows": [flow("a")]}), &taken).is_err());
+    }
+
+    #[test]
+    fn the_register_rests_on_the_inventory() {
+        let detail = |id: &str, flow: &str| json!({"id": id, "kind": "detail", "flowId": flow, "sourceIds": ["it"]});
+        let good = json!({"processes": [
+            {"id": "map", "kind": "grouping", "sourceIds": ["it"], "alsoShows": ["inc"]},
+            detail("inc", "inc"), detail("supp", "supp")
+        ]});
+        assert_eq!(register_error(&good, &inventory()), None);
+
+        let one_box =
+            json!({"processes": [{"id": "it", "kind": "detail", "sourceIds": ["it", "unread"]}]});
+        let said = register_error(&one_box, &inventory()).unwrap();
+        for part in [
+            "not inventoried",
+            "unread",
+            "needs flowId",
+            "inc (Hantera incident)",
+            "supp",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+
+        let left_out = json!({"processes": [detail("inc", "inc")], "excludedFlows": [{"flowId": "supp", "reason": "same as inc"}]});
+        assert_eq!(register_error(&left_out, &inventory()), None);
+    }
+}
