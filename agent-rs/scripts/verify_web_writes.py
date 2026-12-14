@@ -353,7 +353,7 @@ def verify(distribution):
 
 
 # Classified ahead of the lock: in the next modelM8 release, not in the pinned one.
-UPCOMING_TOOLS = {"describe_model", "list_repository_items"}
+UPCOMING_TOOLS = set()
 
 
 def verify_tool_policy(offered):

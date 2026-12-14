@@ -6591,7 +6591,7 @@ async fn source_role_uses_selected_symbol_and_renders_evidence() {
         state.tools[1]["arguments"]["symbolId"],
         "11111111-1111-1111-1111-111111111111"
     );
-    assert_eq!(state.tools[1]["arguments"]["maxModels"], 200);
+    assert_eq!(state.tools[1]["arguments"]["maxModels"], 300);
     drop(state);
     crate::sessions::clear_session("source-role").unwrap();
 }
