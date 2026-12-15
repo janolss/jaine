@@ -733,6 +733,7 @@ fn vertex_symbols(value: &Value, found: &mut Vec<(String, String)>) {
 async fn readable_names(
     config: &Config,
     repository_id: &str,
+    tool: &str,
     args: &Map<String, Value>,
 ) -> Map<String, Value> {
     let mut ids = Vec::new();
@@ -791,6 +792,20 @@ async fn readable_names(
                 }
             }
         }
+        // Language ids in a symbol's titles are shown by the languages' names.
+        let mut languages: std::collections::HashMap<String, String> = Default::default();
+        if !symbols.is_empty()
+            && let Some(found) =
+                call("list_languages", json!({"repositoryId": repository_id})).await
+        {
+            for language in found["data"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(name)) =
+                    (language["uuid"].as_str(), language["name"].as_str())
+                {
+                    languages.insert(id.to_lowercase(), name.to_string());
+                }
+            }
+        }
         for chunk in symbols.chunks(50) {
             if let Some(found) = call(
                 "resolve_symbols",
@@ -799,17 +814,66 @@ async fn readable_names(
             .await
             {
                 for symbol in found["symbols"].as_array().into_iter().flatten() {
-                    if let (Some(id), Some(title)) =
-                        (symbol["uuid"].as_str(), symbol["title"].as_str())
-                    {
-                        names.insert(id.to_lowercase(), json!(title));
+                    let Some(id) = symbol["uuid"].as_str() else {
+                        continue;
+                    };
+                    let titles: Map<String, Value> = symbol["titles"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(language, value)| {
+                            let title = value["title"].as_str().filter(|t| !t.trim().is_empty())?;
+                            let name = languages
+                                .get(&language.to_lowercase())
+                                .cloned()
+                                .unwrap_or_else(|| "okänt språk".into());
+                            Some((name, json!(title)))
+                        })
+                        .collect();
+                    let title = symbol["title"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| titles.values().find_map(|t| t.as_str().map(str::to_owned)));
+                    if let Some(title) = title {
+                        names.insert(
+                            id.to_lowercase(),
+                            json!({"title": title, "type": symbol["objectType"], "titles": titles}),
+                        );
                     }
                 }
             }
         }
+        // Where a merge's objects are used: the number of models that show each one.
+        if tool == "merge_duplicate_objects" {
+            let kept: Vec<String> = symbols
+                .iter()
+                .filter(|id| names.contains_key(id.as_str()))
+                .cloned()
+                .collect();
+            for id in kept {
+                if let Some(usage) = call(
+                    "find_symbol_usage",
+                    json!({"repositoryId": repository_id, "symbolId": id}),
+                )
+                .await
+                    && let Some(count) = usage["usageCount"].as_u64()
+                    && let Some(entry) = names.get_mut(&id).and_then(Value::as_object_mut)
+                {
+                    entry.insert("models".into(), json!(count));
+                    entry.insert(
+                        "modelsComplete".into(),
+                        json!(usage["truncated"] == json!(false)),
+                    );
+                }
+            }
+        }
         for (vertex, symbol) in &shown {
-            if let Some(title) = names.get(symbol).cloned() {
-                names.insert(vertex.clone(), title);
+            if let Some(title) = names
+                .get(symbol)
+                .and_then(|entry| entry["title"].as_str())
+                .map(str::to_owned)
+            {
+                names.insert(vertex.clone(), json!(title));
             }
         }
         let documents: Vec<String> = wanted(Named::Document).collect();
@@ -830,9 +894,16 @@ async fn readable_names(
         }
         names
     };
-    tokio::time::timeout(std::time::Duration::from_secs(8), work)
-        .await
-        .unwrap_or_default()
+    tokio::time::timeout(
+        std::time::Duration::from_secs(if tool == "merge_duplicate_objects" {
+            60
+        } else {
+            8
+        }),
+        work,
+    )
+    .await
+    .unwrap_or_default()
 }
 
 /// Decides whether a call may run. `Ok` carries the approval of a changing call,
@@ -865,7 +936,7 @@ async fn confirm_tool_call(
         }
         Some(approver) => {
             let model_title = model_title(config, &request.context.repository_id, args).await;
-            let names = readable_names(config, &request.context.repository_id, args).await;
+            let names = readable_names(config, &request.context.repository_id, name, args).await;
             let (approval, decision) = approver
                 .ask_about(
                     &request.context.repository_id,

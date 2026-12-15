@@ -1192,6 +1192,9 @@ const CALL_VERBS = {
   check_relation_script: "Kontrollera ett relationsskript",
 };
 
+// A name entry is a text, or for a symbol an object with its title, type and titles per language.
+const nameOf = entry => (typeof entry === "string" ? entry : entry?.title);
+
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // The names of everything the call's arguments point at, in the order they appear.
@@ -1200,7 +1203,7 @@ function namedTargets(approval) {
   const found = [];
   const walk = value => {
     if (typeof value === "string") {
-      const name = names[value.toLowerCase()];
+      const name = nameOf(names[value.toLowerCase()]);
       if (name && !found.includes(name)) found.push(name);
     } else if (Array.isArray(value)) value.forEach(walk);
     else if (value && typeof value === "object") Object.values(value).forEach(walk);
@@ -1213,7 +1216,7 @@ function namedTargets(approval) {
 function readableArguments(approval) {
   const names = approval.names || {};
   const replace = value => {
-    if (typeof value === "string" && UUID_TEXT.test(value)) return names[value.toLowerCase()] || "(okänd post)";
+    if (typeof value === "string" && UUID_TEXT.test(value)) return nameOf(names[value.toLowerCase()]) || "(okänd post)";
     if (Array.isArray(value)) return value.map(replace);
     if (value && typeof value === "object") {
       return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replace(item)]));
@@ -1244,16 +1247,50 @@ function describeCall(approval) {
   return repo ? `${what}${listed} i repot "${repo}"` : `${what}${listed}`;
 }
 
+const TYPE_NAMES = { role: "roll", application: "applikation", core_document: "dokument",
+  business_object: "affärsobjekt", activity: "aktivitet", process: "process", position: "befattning",
+  organization: "organisation", decision: "vägval" };
+const SYMBOL_ROLES = { keepsymbolid: "Behåll", duplicatesymbolids: "Ersätt", newsymbolid: "Nytt objekt" };
+
+// One line for each symbol the call points at: what it does with it, the type and the title in each language.
+function symbolLines(approval) {
+  const names = approval.names || {};
+  const lines = [];
+  const seen = new Set();
+  const add = (label, id) => {
+    const entry = typeof id === "string" ? names[id.toLowerCase()] : null;
+    if (!entry || typeof entry !== "object" || seen.has(id.toLowerCase())) return;
+    seen.add(id.toLowerCase());
+    const type = TYPE_NAMES[String(entry.type || "").toLowerCase()] || entry.type;
+    const titles = Object.entries(entry.titles || {}).map(([language, title]) => `${language}: ${title}`).join(", ");
+    const models = typeof entry.models === "number"
+      ? ` — används i ${entry.models}${entry.modelsComplete === false ? "+" : ""} ${entry.models === 1 ? "modell" : "modeller"}` : "";
+    lines.push(`${label}: ${entry.title}${type ? ` (${type})` : ""}${titles ? ` — ${titles}` : ""}${models}`);
+  };
+  const walk = (value, key) => {
+    if (Array.isArray(value)) value.forEach(item => walk(item, key));
+    else if (value && typeof value === "object") Object.entries(value).forEach(([k, v]) => walk(v, k));
+    else if (/symbol/i.test(key)) add(SYMBOL_ROLES[key.toLowerCase()] || "Berör", value);
+  };
+  walk(approval.arguments, "");
+  return lines;
+}
+
 // What is shown of a call's arguments: ids mean nothing to the user, so a call with nothing else shows none.
+// Symbols that have a line of their own need not be repeated in the arguments.
+const shownAsLine = (key, value, names) => /symbol/i.test(key)
+  && (Array.isArray(value) ? value : [value]).every(item => typeof item === "string"
+    && typeof names[item.toLowerCase()] === "object");
+
 function visibleArguments(approval) {
   const args = readableArguments(approval) || {};
   const names = approval.names || {};
   const raw = approval.arguments || {};
   // An id the user cannot read is left out, unless its name is known.
   const unreadable = value => (Array.isArray(value) ? value.every(unreadable) : typeof value === "string"
-    && UUID_TEXT.test(value) && !names[value.toLowerCase()]);
+    && UUID_TEXT.test(value) && !nameOf(names[value.toLowerCase()]));
   const shown = Object.fromEntries(Object.entries(args)
-    .filter(([key]) => key !== "repositoryId" && !unreadable(raw[key])));
+    .filter(([key]) => key !== "repositoryId" && !unreadable(raw[key]) && !shownAsLine(key, raw[key], names)));
   return Object.keys(shown).length ? shown : null;
 }
 
@@ -1307,7 +1344,13 @@ function askApproval(approval) {
     deny.addEventListener("click", () => decide(false));
     approveAll.addEventListener("click", () => decide("session"));
     const choices = approval.sessionApprovable === true ? [approve, approveAll, deny] : [approve, deny];
-    card.append(title, summary, ...(shown ? [details] : []), ...choices);
+    const lines = symbolLines(approval).map(text => {
+      const line = document.createElement("div");
+      line.className = "approval-line";
+      line.textContent = text;
+      return line;
+    });
+    card.append(title, summary, ...lines, ...(shown ? [details] : []), ...choices);
     $("conversation").append(card);
     card.scrollIntoView({ block: "nearest" });
   });

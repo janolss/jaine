@@ -851,6 +851,32 @@ test("a card names what the call points at and shows no ids", async () => {
   await pending;
 });
 
+test("a merge card tells which object stays, which is replaced, their types, languages and use", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc12";
+  const keep = "dddddddd-dddd-4ddd-8ddd-dddddddddd11";
+  const drop = "dddddddd-dddd-4ddd-8ddd-dddddddddd12";
+  const { elements } = await localChat({
+    "/v1/chat": [{ sessionId: "session", reply: "", error: null, approval: { id, tool: "merge_duplicate_objects",
+      arguments: { repositoryId: "repo", keepSymbolId: keep, duplicateSymbolIds: [drop] },
+      names: {
+        [keep]: { title: "Grant Thornton", type: "role", titles: { Svenska: "Grant Thornton", English: "Grant Thornton" }, models: 4, modelsComplete: true },
+        [drop]: { title: "Grant Thornton Payroll Service", type: "role", titles: { Svenska: "Grant Thornton Payroll Service", English: "GT Payroll" }, models: 1 },
+      }, destructive: false, sessionApprovable: false, expiresInSeconds: 600 } }],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const [card] = cards(elements);
+  const lines = card.children.filter(item => item.className === "approval-line").map(item => item.textContent);
+  assert.deepEqual(lines, [
+    "Behåll: Grant Thornton (roll) — Svenska: Grant Thornton, English: Grant Thornton — används i 4 modeller",
+    "Ersätt: Grant Thornton Payroll Service (roll) — Svenska: Grant Thornton Payroll Service, English: GT Payroll — används i 1 modell",
+  ]);
+  assert.ok(!card.children.some(item => item.tagName === "PRE"));
+  card.children.at(-1).emit("click");
+  await pending;
+});
+
 test("each change waits for the user's approval or denial", async () => {
   const [first, second] = ["cccccccc-cccc-4ccc-8ccc-cccccccccc01", "cccccccc-cccc-4ccc-8ccc-cccccccccc02"];
   const { elements, calls } = await localChat({
