@@ -3038,6 +3038,43 @@ impl Store {
         })
     }
 
+    /// Totals and times for a run, summed from its events and decisions.
+    pub(crate) fn statistics(&self, run_id: &str) -> Result<Value, StoreError> {
+        self.tx(|tx| {
+            load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            let events: Vec<super::statistics::Mark> = tx
+                .prepare(
+                    "SELECT at, kind, data FROM events WHERE run_id = ?1
+                       AND kind IN ('provider.finished','tool.started','tool.completed',
+                                    'stop.confirmed','run.failed','resume.requested','run.started','run.created','run.completed')
+                     ORDER BY seq",
+                )?
+                .query_map(params![run_id], |r| {
+                    let data: String = r.get(2)?;
+                    Ok(super::statistics::Mark {
+                        at: r.get(0)?,
+                        kind: r.get(1)?,
+                        data: serde_json::from_str(&data).unwrap_or(Value::Null),
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            let waits: Vec<super::statistics::Wait> = tx
+                .prepare(
+                    "SELECT json_extract(request,'$.purpose'), requested_at, resolved_at
+                       FROM decisions WHERE run_id = ?1",
+                )?
+                .query_map(params![run_id], |r| {
+                    Ok(super::statistics::Wait {
+                        purpose: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        from: r.get(1)?,
+                        to: r.get(2)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(super::statistics::compute(&events, &waits))
+        })
+    }
+
     pub(crate) fn decision_history(&self, run_id: &str) -> Result<Vec<Value>, StoreError> {
         self.tx(|tx| decisions_of(tx, run_id))
     }

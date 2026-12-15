@@ -59,6 +59,11 @@ impl ChatTurnStats {
                 .zip(sample.cost)
                 .map(|(a, b)| a + b)
                 .filter(|v| v.is_finite());
+            sample.nano_aiu = prev
+                .nano_aiu
+                .zip(sample.nano_aiu)
+                .map(|(a, b)| a + b)
+                .filter(|v| v.is_finite());
             sample.first_token_ms = prev.first_token_ms.or(sample.first_token_ms);
         }
         self.model_calls += 1;

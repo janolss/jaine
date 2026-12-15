@@ -263,6 +263,69 @@ function showPhases() {
   }));
 }
 
+// Totals for a finished run: what the model did and where the time went.
+let statisticsFor = null;
+const swedish = new Intl.NumberFormat("sv-SE");
+function duration(ms) {
+  if (!Number.isFinite(ms)) return "–";
+  const minutes = Math.round(ms / 60000);
+  if (minutes < 1) return `${Math.round(ms / 1000)} s`;
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, "0")} min`;
+}
+const STATISTICS_COLUMNS = [["totals", "Totalt"], ["prepare", "Förberedelse"], ["pilot", "Pilot"], ["build", "Bygge"]];
+const STATISTICS_ROWS = [
+  ["Modellanrop", s => `${swedish.format(s.modelCalls)}${s.failedCalls ? ` (${s.failedCalls} misslyckade)` : ""}`],
+  ["Tokens in", s => swedish.format(s.tokensIn)],
+  ["  varav från cache", s => swedish.format(s.tokensCached)],
+  ["Tokens ut", s => swedish.format(s.tokensOut)],
+  ["Snittid per anrop", s => (s.averageCallSeconds === null ? "–" : `${String(s.averageCallSeconds).replace(".", ",")} s`)],
+  ["Tokens/sek, läsa in", s => (s.prefillTokensPerSecond === null ? "–" : swedish.format(s.prefillTokensPerSecond))],
+  ["Tokens/sek, generera", s => (s.generationTokensPerSecond === null ? "–" : swedish.format(s.generationTokensPerSecond))],
+  ["Verktygsanrop", s => swedish.format(s.toolCalls)],
+  ["AI-credits (Copilot)", s => (s.aiCredits === null || s.aiCredits === undefined ? "–" : swedish.format(s.aiCredits))],
+  ["Modellfaktor (Copilot)", s => (s.modelFactor === null || s.modelFactor === undefined ? "–" : swedish.format(s.modelFactor))],
+  ["Aktiv tid: modellen", s => duration(s.modelMs)],
+  ["Aktiv tid: verktyg", s => duration(s.toolMs)],
+  ["Väntat på ditt beslut", s => duration(s.userWaitMs)],
+  ["Stopp eller fel", s => duration(s.stoppedMs)],
+  ["Summa tid", s => duration(s.elapsedMs)],
+];
+function showStatistics(stats) {
+  const cell = (tag, text) => {
+    const item = document.createElement(tag);
+    item.textContent = text;
+    return item;
+  };
+  const row = (label, values) => {
+    const tr = document.createElement("tr");
+    tr.append(cell("th", label), ...values.map(value => cell("td", value)));
+    return tr;
+  };
+  const rows = [row("", STATISTICS_COLUMNS.map(([, name]) => name))];
+  for (const [label, format] of STATISTICS_ROWS) {
+    rows.push(row(label, STATISTICS_COLUMNS.map(([key]) => {
+      const sums = key === "totals" ? stats.totals : stats.phases?.[key];
+      return sums ? format(sums) : "–";
+    })));
+  }
+  rows.push(row("Klocktid, första till sista händelsen", [duration(stats.totals.clockMs), "", "", ""]));
+  rows.push(row("Övrig tid (egen bearbetning, glapp)", [duration(stats.totals.otherMs), "", "", ""]));
+  $("statistics-table").replaceChildren(...rows);
+  $("statistics-note").textContent = "Aktiv tid är modellens anrop och verktygen. Väntan är tiden från att ett beslut begärs till att du svarar. Faserna följer vilken fas varje modellanrop gjordes i.";
+  $("statistics").hidden = false;
+}
+async function loadStatistics() {
+  if (!run || run.state !== "completed" || statisticsFor === run.runId) return;
+  const wanted = run.runId;
+  statisticsFor = wanted;
+  try {
+    const stats = await request(`/v1/ims/runs/${encodeURIComponent(wanted)}/statistics`);
+    if (run?.runId === wanted) showStatistics(stats);
+  } catch {
+    // The numbers are an extra; the finished run does not depend on them.
+    if (statisticsFor === wanted) statisticsFor = null;
+  }
+}
 function render(snapshot) {
   if (!snapshot || !Number.isSafeInteger(snapshot.revision) || !Number.isSafeInteger(snapshot.eventSeq)) {
     throw new Error("Ogiltig körningsbild från servern");
@@ -277,6 +340,8 @@ function render(snapshot) {
   if (run.agent) $("state").title = [run.agent.provider, run.agent.model, run.agent.reasoningEffort].filter(Boolean).join(" · ");
   showRunReasoning();
   showPhases();
+  if (run.state !== "completed") $("statistics").hidden = true;
+  loadStatistics();
   $("step").textContent = fieldText(run.step) || "Förbereder nästa steg";
   showWork();
   const active = ["queued", "running", "stopping", "reconciling"].includes(run.state);

@@ -56,7 +56,10 @@ pub struct InferenceUsage {
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
+    /// The model multiplier the provider bills by.
     pub cost: Option<f64>,
+    /// Copilot's own amount for the request, in nano AI units (one AI credit is 1e9).
+    pub nano_aiu: Option<f64>,
     pub output_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub first_token_ms: Option<f64>,

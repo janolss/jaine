@@ -4,6 +4,13 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
+const sums = (calls, extra = {}) => ({ modelCalls: calls, failedCalls: 0, tokensIn: 1000 * calls, tokensCached: 800 * calls,
+  tokensOut: 50 * calls, averageCallSeconds: calls ? 30.6 : null, prefillTokensPerSecond: calls ? 798.3 : null,
+  generationTokensPerSecond: calls ? 45.5 : null, toolCalls: calls, modelMs: 3_600_000 * calls, toolMs: 60_000 * calls,
+  activeMs: 3_660_000 * calls, userWaitMs: 0, stoppedMs: 0, elapsedMs: 3_660_000 * calls, ...extra });
+const statisticsBody = { totals: { ...sums(3, { userWaitMs: 7_200_000, elapsedMs: 18_180_000 }), clockMs: 18_300_000, otherMs: 120_000 },
+  phases: { prepare: sums(1), pilot: sums(0), build: sums(2) } };
+
 function harness(responses, search = "?projectId=p&runId=r") {
   const nodes = new Map();
   function node(id) {
@@ -32,6 +39,8 @@ function harness(responses, search = "?projectId=p&runId=r") {
       calls.push({ url, options });
       // The project info of the left panel is not part of what a test scripts.
       if (String(url).startsWith("/v1/projects/")) return { ok: true, status: 200, json: async () => ({ id: "p", definition: { name: "Projekt P", description: "Bygg ett ledningssystem." } }) };
+      // The totals of a finished run are fetched on their own; a test scripts them only when it looks at them.
+      if (String(url).endsWith("/statistics")) return { ok: true, status: 200, json: async () => statisticsBody };
       const answer = responses.shift();
       assert.ok(answer, `unexpected request: ${url}`);
       return { ok: !answer.status || answer.status < 400, status: answer.status || 200, json: async () => answer.body };
@@ -689,4 +698,32 @@ test("a heading that is no longer reported shows what the run is doing", async (
   h.timers.shift()();
   await flush();
   assert.equal(h.node("step-now").hidden, true, "reported again");
+});
+
+test("a finished run shows totals and a column for each phase", async () => {
+  const h = harness([
+    response(view(2, 3, "completed")),
+    response({ events: [event(3, "run.completed")], gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("statistics").hidden, false);
+  const rows = h.node("statistics-table").children;
+  const text = row => row.children.map(cell => cell.textContent);
+  assert.deepEqual(text(rows[0]), ["", "Totalt", "Förberedelse", "Pilot", "Bygge"]);
+  assert.deepEqual(text(rows[1]), ["Modellanrop", "3", "1", "0", "2"]);
+  const waited = rows.find(row => text(row)[0] === "Väntat på ditt beslut");
+  assert.deepEqual(text(waited), ["Väntat på ditt beslut", "2 h 00 min", "0 s", "0 s", "0 s"]);
+  const clock = rows.find(row => text(row)[0].startsWith("Klocktid"));
+  assert.equal(text(clock)[1], "5 h 05 min");
+  assert.ok(h.calls.some(call => call.url === "/v1/ims/runs/r/statistics"));
+});
+
+test("a run that is not finished shows no totals", async () => {
+  const h = harness([
+    response(view(2, 3, "running")),
+    response({ events: [event(3, "step.changed")], gap: false }),
+  ]);
+  await flush();
+  assert.ok(!h.calls.some(call => call.url.endsWith("/statistics")));
+  assert.equal(h.node("statistics").hidden, true);
 });

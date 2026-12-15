@@ -57,3 +57,9 @@
 #decision-detail .rich p { margin: .5rem 0; }
 #decision-detail .rich ul, #decision-detail .rich ol { margin: .25rem 0 .75rem; padding-left: 1.25rem; }
 #decision-detail button, #decision-detail > span { margin: .15rem .35rem .15rem 0; }
+
+#statistics-table { border-collapse: collapse; width: 100%; font-size: 14px; }
+#statistics-table th { text-align: left; font-weight: normal; padding: 4px 12px 4px 0; white-space: pre; }
+#statistics-table td { text-align: right; padding: 4px 0 4px 12px; white-space: nowrap; }
+#statistics-table tr:first-child td { font-weight: 600; }
+#statistics-table tr + tr { border-top: 1px solid var(--line, #ddd); }

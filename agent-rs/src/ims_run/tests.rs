@@ -2358,6 +2358,17 @@ fn events_follow_a_cursor_and_report_a_gap() {
 }
 
 #[test]
+fn statistics_are_read_from_the_events_of_a_run() {
+    let store = store();
+    let (run, _) = running(&store, REPO);
+    let stats = store.statistics(&run).unwrap();
+    assert_eq!(stats["totals"]["modelCalls"], 0);
+    assert!(stats["totals"]["averageCallSeconds"].is_null());
+    assert_eq!(stats["phases"]["build"]["tokensOut"], 0);
+    assert!(store.statistics("no-such-run").is_err());
+}
+
+#[test]
 fn a_replaced_worker_cannot_report() {
     let store = store();
     let (run, epoch) = running(&store, REPO);

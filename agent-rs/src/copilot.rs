@@ -1489,6 +1489,9 @@ fn chat_usage(data: &serde_json::Value) -> crate::provider::InferenceUsage {
         first_token_ms: data["timeToFirstTokenMs"].as_f64().filter(|ms| *ms >= 0.0),
         request_body_bytes: data["requestBodyBytes"].as_u64(),
         cost: data["cost"].as_f64().filter(|v| *v >= 0.0),
+        nano_aiu: data["copilotUsage"]["totalNanoAiu"]
+            .as_f64()
+            .filter(|v| *v >= 0.0),
         ..Default::default()
     }
 }

@@ -21,6 +21,7 @@ mod provision;
 mod register;
 pub(crate) mod routes;
 pub(crate) mod sources_adapter;
+mod statistics;
 pub(crate) mod store;
 #[cfg(test)]
 pub(crate) mod tests;

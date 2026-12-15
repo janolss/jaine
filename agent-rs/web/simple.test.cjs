@@ -1542,10 +1542,11 @@ test("context thresholds, unknown limits and missing provider metrics", async ()
   context.updateContext({ usedTokens: 42 });
   assert.match(elements["context-meter"].getAttribute("aria-label"), /Maxstorlek saknas/);
   const rows = context.answerMetrics({ provider: "copilot", model: "m", usage: {
-    cacheWriteTokens: 0, cost: 0.00005, outputTokens: 100, decodeNs: 0, inputTokens: null,
+    cacheWriteTokens: 0, cost: 0.00005, nanoAiu: 2_500_000_000, outputTokens: 100, decodeNs: 0, inputTokens: null,
   } });
   assert.ok(rows.some(([key, value]) => key === "Skrivna till cache" && value === "0"));
-  assert.ok(rows.some(([key, value]) => key === "Kostnad (provider)" && value === "0,00005"));
+  assert.ok(rows.some(([key, value]) => key === "Modellfaktor (Copilot)" && value === "0,00005"));
+  assert.ok(rows.some(([key, value]) => key === "AI-credits (Copilot)" && value === "2,5"));
   assert.ok(!rows.some(([key]) => ["Tokens in", "Genereringshastighet"].includes(key)));
 });
 

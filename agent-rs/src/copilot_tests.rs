@@ -2551,6 +2551,13 @@ fn usage_is_logged_as_numbers_only() {
     assert_eq!(sample.reasoning_tokens, Some(9));
     assert_eq!(sample.cost, Some(0.012));
     assert_eq!(sample.request_body_bytes, Some(199));
+    // Copilot's own amount for the request is nested, in nano AI units.
+    let sample = chat_usage(
+        &serde_json::json!({"cost":0.33,"copilotUsage":{"model":"m","totalNanoAiu":1_500_000_000.0}}),
+    );
+    assert_eq!(sample.nano_aiu, Some(1_500_000_000.0));
+    assert_eq!(sample.cost, Some(0.33));
+    assert_eq!(chat_usage(&serde_json::json!({"cost":0.33})).nano_aiu, None);
 }
 
 #[tokio::test]

@@ -1908,6 +1908,10 @@ fn router_with_project_data(
             post(ims_run::routes::reasoning),
         )
         .route(
+            "/v1/ims/runs/{run_id}/statistics",
+            get(ims_run::routes::statistics),
+        )
+        .route(
             "/v1/ims/runs/{run_id}/delivery-check",
             get(ims_run::routes::delivery_check),
         )

@@ -937,7 +937,8 @@ function answerMetrics(stats) {
   if (available(u.decodeNs)) time("Generering", u.decodeNs / 1e6);
   speed("Prefillhastighet", u.inputTokens, u.prefillNs);
   speed("Genereringshastighet", u.outputTokens, u.decodeNs);
-  if (available(u.cost)) rows.push(["Kostnad (provider)", u.cost.toLocaleString("sv-SE", { maximumSignificantDigits: 8 })]);
+  if (available(u.nanoAiu)) rows.push(["AI-credits (Copilot)", (u.nanoAiu / 1e9).toLocaleString("sv-SE", { maximumSignificantDigits: 6 })]);
+  if (available(u.cost)) rows.push(["Modellfaktor (Copilot)", u.cost.toLocaleString("sv-SE", { maximumSignificantDigits: 8 })]);
   add("Förfrågningsstorlek", u.requestBodyBytes, " byte");
   add("Modellanrop", stats.modelCalls);
   add("Verktygsanrop", stats.toolCalls);
