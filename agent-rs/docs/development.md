@@ -177,13 +177,13 @@ pass the JAR:
 ```bash
 ./plugin/scripts/build.sh
 python3 agent-rs/scripts/build_distribution.py /absolute/path/to/new-jaine-directory \
-  --plugin-jar plugin/target/jaine-0.6.0.jar
+  --plugin-jar plugin/target/jaine-0.7.0.jar
 ```
 
 ```powershell
 .\plugin\scripts\build.ps1
 python agent-rs\scripts\build_distribution.py C:\path\to\new-jaine-directory `
-  --plugin-jar plugin\target\jaine-0.6.0.jar
+  --plugin-jar plugin\target\jaine-0.7.0.jar
 ```
 
 The JAR must be built by `plugin/scripts/build.sh` (`build.ps1` on Windows) with
