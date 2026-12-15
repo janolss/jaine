@@ -46,8 +46,8 @@ pub enum Written<'a> {
 }
 
 /// Optional measurements at the provider's transport boundary.
-#[derive(Default, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InferenceUsage {
     pub total_ns: Option<u64>,
     pub load_ns: Option<u64>,
@@ -55,6 +55,8 @@ pub struct InferenceUsage {
     pub decode_ns: Option<u64>,
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub cost: Option<f64>,
     pub output_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub first_token_ms: Option<f64>,

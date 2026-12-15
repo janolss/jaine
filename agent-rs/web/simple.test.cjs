@@ -14,6 +14,7 @@ class Element {
     this.checked = false;
     this.files = [];
     this.dataset = {};
+    this.style = {};
     this.children = [];
     this.selectedOptions = [{ textContent: "Testrepo" }];
     this.className = "";
@@ -30,6 +31,8 @@ class Element {
   }
   addEventListener(event, handler) { this.handlers[event] = handler; }
   setAttribute(name, value) { (this.attributes ??= {})[name] = value; }
+  removeAttribute(name) { if (this.attributes) delete this.attributes[name]; }
+  getBoundingClientRect() { return { left: 80, top: 400, bottom: 430, width: 30 }; }
   getAttribute(name) { return this.attributes?.[name] ?? null; }
   click() { return this.emit("click"); }
   emit(event) {
@@ -93,6 +96,7 @@ function harness(modelReplies, extraReplies = {}, search = "") {
         if (!element.id) element.id = id;
         return element;
       }),
+      createElementNS: () => new Element(),
       createTextNode: text => ({ textContent: text, nodeText: true }),
       createElement: () => {
         const element = new Element();
@@ -809,6 +813,44 @@ test("the card says what is changed, and the answer is written below it", async 
   assert.ok(elements.conversation.children.indexOf(note) === elements.conversation.children.indexOf(card) + 1);
 });
 
+test("an unlock card names the repository and shows no ids", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc10";
+  const repo = "repo";
+  const { elements } = await localChat({
+    "/v1/chat": [{ sessionId: "session", reply: "", error: null, approval: { id, tool: "lock_write_repository",
+      arguments: { repositoryId: repo }, destructive: true, sessionApprovable: true, expiresInSeconds: 600 } }],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const [card] = cards(elements);
+  assert.match(card.children[1].textContent, /^Låsa upp repot "Testrepo" för skrivning\./);
+  assert.ok(!card.children.some(item => item.tagName === "PRE" || /[0-9a-f]{8}-[0-9a-f]{4}/.test(item.textContent || "")));
+  card.children.at(-1).emit("click");
+  await pending;
+});
+
+test("a card names what the call points at and shows no ids", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc11";
+  const symbol = "dddddddd-dddd-4ddd-8ddd-dddddddddd01";
+  const unknown = "dddddddd-dddd-4ddd-8ddd-dddddddddd02";
+  const { elements } = await localChat({
+    "/v1/chat": [{ sessionId: "session", reply: "", error: null, approval: { id, tool: "delete_symbol",
+      arguments: { repositoryId: "repo", symbolIds: [symbol], note: "städa", other: unknown },
+      names: { [symbol]: "Kundtjänst" }, destructive: true, sessionApprovable: false, expiresInSeconds: 600 } }],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const [card] = cards(elements);
+  assert.match(card.children[1].textContent, /^Ta bort symboler: "Kundtjänst" i repot "Testrepo"\./);
+  const text = card.children.map(item => item.textContent || "").join(" ");
+  assert.ok(!/[0-9a-f]{8}-[0-9a-f]{4}-/.test(text), text);
+  assert.match(text, /städa/);
+  card.children.at(-1).emit("click");
+  await pending;
+});
+
 test("each change waits for the user's approval or denial", async () => {
   const [first, second] = ["cccccccc-cccc-4ccc-8ccc-cccccccccc01", "cccccccc-cccc-4ccc-8ccc-cccccccccc02"];
   const { elements, calls } = await localChat({
@@ -958,7 +1000,7 @@ test("a failed stop leaves the open question and the button usable", async () =>
   assert.equal(elements.stop.disabled, false);
   assert.match(elements["chat-status"].textContent, /inget pågående/);
   assert.equal(calls.filter(call => call.url === `/v1/approvals/${id}`).length, 0);
-  cards(elements)[0].children[4].emit("click");
+  cards(elements)[0].children[3].emit("click");
   await pending;
 });
 
@@ -1016,7 +1058,7 @@ test("a change can be approved for the whole session and revoked again", async (
   });
   const pending = elements["chat-form"].emit("submit");
   await settled();
-  const [, summary, , approve, all, deny] = cards(elements)[0].children;
+  const [, summary, approve, all, deny] = cards(elements)[0].children;
   assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
     ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
   assert.match(summary.textContent, /inte om (några )?fler/);
@@ -1057,7 +1099,7 @@ test("leaving a chat ends its approval for the session", async () => {
   });
   const pending = elements["chat-form"].emit("submit");
   await settled();
-  cards(elements)[0].children[4].emit("click");
+  cards(elements)[0].children[3].emit("click");
   await pending;
   await elements.start.emit("click");
   assert.equal(elements["session-approval"].hidden, true);
@@ -1081,7 +1123,7 @@ test("a failed turn warns that automatically approved changes may have run", asy
     });
     const pending = elements["chat-form"].emit("submit");
     await settled();
-    cards(elements)[0].children[4].emit("click");
+    cards(elements)[0].children[3].emit("click");
     await pending;
     assert.match(elements.conversation.children.at(-1).children[1].textContent, expected);
   }
@@ -1136,7 +1178,7 @@ test("a chat left while its approval fails to arrive still revokes it", async ()
   });
   const pending = elements["chat-form"].emit("submit");
   await settled();
-  cards(elements)[0].children[4].emit("click");
+  cards(elements)[0].children[3].emit("click");
   await settled();
   await elements.start.emit("click");
   fail({ error: "Modellen svarade inte", status: 503 });
@@ -1430,4 +1472,67 @@ test("the conversation stays at its end when its box gets lower, unless the read
   Object.assign(chat, { scrollTop: 100, clientHeight: 30 });
   resized();
   assert.equal(chat.scrollTop, 100);
+});
+
+test("the chat copies the source Markdown and shows local times and answer-specific usage", async () => {
+  const reply = "**Hej**\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```\nx\n```";
+  const createdAt = new Date(2026, 11, 15, 23, 4, 17).getTime();
+  const stats = { provider: "local", model: "m", usedTokens: 74, windowTokens: 258,
+    modelCalls: 2, toolCalls: 1, estimated: true, usage: { outputTokens: 40, decodeNs: 500000000, finishReason: "length" } };
+  const { elements, context, windowHandlers } = await localChat({ "/v1/chat": [{ reply, createdAt, stats }] });
+  let copied;
+  context.navigator = { clipboard: { writeText: async text => { copied = text; } } };
+  await elements["chat-form"].emit("submit");
+  const [user, answer] = elements.conversation.children;
+  assert.equal(user.children[2].children.length, 1);
+  assert.match(user.children[2].children[0].textContent, /^\d\d:\d\d$/);
+  const [copy, info, time] = answer.children[2].children;
+  assert.equal(time.textContent, "23:04");
+  assert.match(time.title, /23:04:17/);
+  await copy.click();
+  assert.equal(copied, reply);
+  const meter = elements["context-meter"];
+  assert.match(meter.getAttribute("aria-label"), /≈ 29 % använt \(71 % kvar\)/);
+  meter.click();
+  const popup = elements["chat-metrics"];
+  assert.equal(popup.children[0].textContent, "Kontextfönster");
+  info.click();
+  assert.equal(popup.children[0].textContent, "Svarsstatistik");
+  assert.ok(popup.children.some(row => row.children[1]?.textContent === "80 tok/s"));
+  assert.ok(popup.children.some(row => row.className === "metric-warning"));
+  windowHandlers.keydown({ key: "Escape" });
+  assert.equal(popup.hidden, true);
+  assert.equal(info.getAttribute("aria-expanded"), "false");
+  await elements["new-chat"].click();
+  assert.equal(meter.dataset.level, "unknown");
+});
+
+test("context thresholds, unknown limits and missing provider metrics", async () => {
+  const { context, elements } = harness([]);
+  for (const [usedTokens, level] of [[0,"normal"],[69,"normal"],[70,"medium"],[90,"high"],[null,"unknown"]]) {
+    context.updateContext({ usedTokens, windowTokens: 100 });
+    assert.equal(elements["context-meter"].dataset.level, level);
+  }
+  context.updateContext({ usedTokens: 42 });
+  assert.match(elements["context-meter"].getAttribute("aria-label"), /Maxstorlek saknas/);
+  const rows = context.answerMetrics({ provider: "copilot", model: "m", usage: {
+    cacheWriteTokens: 0, cost: 0.00005, outputTokens: 100, decodeNs: 0, inputTokens: null,
+  } });
+  assert.ok(rows.some(([key, value]) => key === "Skrivna till cache" && value === "0"));
+  assert.ok(rows.some(([key, value]) => key === "Kostnad (provider)" && value === "0,00005"));
+  assert.ok(!rows.some(([key]) => ["Tokens in", "Genereringshastighet"].includes(key)));
+});
+
+test("old messages have no invented time, notices have no controls and denied clipboard access is reported", async () => {
+  const { context, elements } = harness([]);
+  context.showMessage("JAIne", "Gammalt svar");
+  context.showMessage("Bekräftelser", "Godkänt");
+  const [answer, notice] = elements.conversation.children;
+  assert.equal(notice.children.length, 2);
+  assert.equal(answer.children[2].children.length, 2);
+  const [copy, info] = answer.children[2].children;
+  info.click();
+  assert.match(elements["chat-metrics"].children[1].children[0].textContent, /Ingen statistik/);
+  await copy.click();
+  assert.match(elements["app-feedback-text"].textContent, /Kunde inte kopiera/);
 });

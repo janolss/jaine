@@ -141,12 +141,26 @@ Other features:
 - While an answer is produced, the chat shows the current step, how long it has
   taken and which tools have run. With Ollama the answer text appears while the
   model writes it.
+- Each message shows its local time in 24-hour format. Hover over the time
+  for the date. **Kopiera svar** copies the answer including Markdown.
+- Hover over, focus or tap the **i** beside an answer for its provider, model,
+  calls, token counts, timing and other available measurements. Press Escape
+  to close. Totals cover the model calls behind that answer. JAIne measures
+  model time separately from tools and time spent waiting for approval.
+  Ollama speeds use its reported prefill and generation times. Copilot cost
+  uses the provider's units. Missing measurements are omitted.
+- The ring beside the send button shows context use for the latest model
+  request. An **≈** marks an estimate from input and output tokens. A grey
+  empty ring means usage or capacity is unknown. A new session or model
+  resets the ring. It does not show your subscription quota.
 - The model a chat was started with is preselected next time for the same
   provider, also after a restart.
 - **Spara chattar på den här datorn** (save chats on this computer) in the
   settings keeps chats after a restart, in plain text, at most 50 chats. Saved
   chats are listed in the sidebar; **Öppna** continues one in a new session and
-  **Ta bort** deletes it.
+  **Ta bort** deletes it. New messages retain timestamps and available
+  response statistics. Older messages may lack these details.
+
 Ollama is reached at `http://127.0.0.1:11434`. The web mode reads no `.env`, but
 the environment variables `OLLAMA_BASE_URL`, `OLLAMA_MODEL` and the operator's
 `TWO_C8_WRITE_*` settings apply if they are set at start. A changed Ollama

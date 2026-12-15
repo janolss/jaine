@@ -2103,6 +2103,8 @@ mod tests {
                 legacy,
                 || {
                     vec![sessions::ChatTurn {
+                        created_at: None,
+                        stats: None,
                         role: sessions::TurnRole::User,
                         content: "Äldre chatt".into(),
                     }]

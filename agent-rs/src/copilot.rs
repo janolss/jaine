@@ -1479,6 +1479,20 @@ fn close_later(runtime: Runtime) {
 }
 
 /// The numbers of one model request that tell what it cost and how fast it was.
+fn chat_usage(data: &serde_json::Value) -> crate::provider::InferenceUsage {
+    crate::provider::InferenceUsage {
+        input_tokens: data["inputTokens"].as_u64(),
+        cached_input_tokens: data["cacheReadTokens"].as_u64(),
+        cache_write_tokens: data["cacheWriteTokens"].as_u64(),
+        output_tokens: data["outputTokens"].as_u64(),
+        reasoning_tokens: data["reasoningTokens"].as_u64(),
+        first_token_ms: data["timeToFirstTokenMs"].as_f64().filter(|ms| *ms >= 0.0),
+        request_body_bytes: data["requestBodyBytes"].as_u64(),
+        cost: data["cost"].as_f64().filter(|v| *v >= 0.0),
+        ..Default::default()
+    }
+}
+
 fn usage_summary(data: &serde_json::Value) -> String {
     [
         ("input", "inputTokens"),
@@ -1585,7 +1599,10 @@ async fn exchange(
         )
         .await;
         let failure = match asked {
-            Ok(Ok((reply, session))) => {
+            Ok(Ok((reply, session, metrics, events))) => {
+                if crate::chat_stats::active() {
+                    metrics.finish(events).await;
+                }
                 match keeper {
                     // The reply is in hand, so closing has its own time limit.
                     Some((pool, key)) => {
@@ -1791,6 +1808,63 @@ enum AskFailure {
     Quota,
 }
 
+// SDK notifications and the request completion travel through different queues.
+#[derive(Default)]
+struct ChatMeasurements {
+    calls: Vec<(Option<String>, crate::provider::InferenceUsage)>,
+    used: Option<u64>,
+    window: Option<u64>,
+    elapsed: Duration,
+    idle: bool,
+}
+
+impl ChatMeasurements {
+    fn event(&mut self, kind: &str, data: &serde_json::Value) {
+        match kind {
+            "assistant.usage" => {
+                // A later snapshot of the same completion supersedes its earlier counts.
+                let key = data["apiCallId"].as_str();
+                let usage = chat_usage(data);
+                if let Some((_, sample)) =
+                    self.calls.iter_mut().find(|(id, _)| id.as_deref() == key)
+                {
+                    *sample = usage;
+                } else {
+                    self.calls.push((key.map(str::to_owned), usage));
+                }
+            }
+            "session.usage_info" => {
+                self.window = data["tokenLimit"].as_u64();
+                if data["isInitial"] != true {
+                    self.used = data["currentTokens"].as_u64();
+                }
+            }
+            "session.idle" => self.idle = true,
+            _ => {}
+        }
+    }
+
+    async fn finish(mut self, mut events: copilot_sdk::EventSubscription) {
+        // Drain late notifications outside the reply deadline. An absent idle
+        // event must never delay the response indefinitely or fail a chat.
+        let _ = tokio::time::timeout(Duration::from_millis(25), async {
+            while !self.idle {
+                let Ok(event) = events.recv().await else {
+                    break;
+                };
+                self.event(&event.event_type, &event.data);
+            }
+        })
+        .await;
+        // The SDK exposes one wall-clock interval for the entire send.
+        let (_, last) = self.calls.pop().unwrap_or_default();
+        for (_, usage) in self.calls {
+            crate::chat_stats::record(Duration::ZERO, usage, None, None);
+        }
+        crate::chat_stats::record(self.elapsed, last, self.used, self.window);
+    }
+}
+
 /// Asks one question in a new runtime session and returns the reply with that
 /// session, which the caller closes.
 #[allow(clippy::too_many_arguments)] // one request's separate inputs
@@ -1803,7 +1877,15 @@ async fn ask(
     prepare_by: tokio::time::Instant,
     timing: &mut crate::timing::Timing,
     observe: Option<&crate::provider::InferenceObserver<'_>>,
-) -> Result<(String, Session), AskFailure> {
+) -> Result<
+    (
+        String,
+        Session,
+        ChatMeasurements,
+        copilot_sdk::EventSubscription,
+    ),
+    AskFailure,
+> {
     let options = CreateSessionOptions::default()
         .with_model(&config.model)
         .with_working_directory(dir)
@@ -1897,6 +1979,8 @@ async fn ask(
     }
 
     timing.mark("sending");
+    let sent = std::time::Instant::now();
+    let mut metrics = ChatMeasurements::default();
     // Notes when the runtime reports each kind of event while it works.
     let mut events = session.subscribe();
     let mut out_of_quota = false;
@@ -1917,17 +2001,11 @@ async fn ask(
                         if event.event_type == "assistant.usage" {
                             log_usage(&event.data);
                             if let Some(observe) = observe {
-                                let data = &event.data;
-                                observe(crate::provider::InferenceEvent::Usage(crate::provider::InferenceUsage {
-                                    input_tokens: data["inputTokens"].as_u64(),
-                                    cached_input_tokens: data["cacheReadTokens"].as_u64(),
-                                    output_tokens: data["outputTokens"].as_u64(),
-                                    reasoning_tokens: data["reasoningTokens"].as_u64(),
-                                    first_token_ms: data["timeToFirstTokenMs"].as_f64().filter(|ms| *ms >= 0.0),
-                                    request_body_bytes: data["requestBodyBytes"].as_u64(),
-                                    ..Default::default()
-                                }));
+                                observe(crate::provider::InferenceEvent::Usage(chat_usage(&event.data)));
                             }
+                        }
+                        if crate::chat_stats::active() {
+                            metrics.event(&event.event_type, &event.data);
                         }
                         out_of_quota |= event.event_type == "session.error"
                             && event.data["errorType"] == "quota";
@@ -1955,7 +2033,8 @@ async fn ask(
     if let Some(observe) = observe {
         observe(crate::provider::InferenceEvent::ResponseData);
     }
-    Ok((reply, session))
+    metrics.elapsed = sent.elapsed();
+    Ok((reply, session, metrics, events))
 }
 
 #[cfg(test)]

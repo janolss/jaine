@@ -189,6 +189,9 @@ pub(crate) struct PendingCall {
     /// The title of the model the call changes, when it names one and the title is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_title: Option<String>,
+    /// Plain names for the ids in the arguments (id → name), for the ones that could be looked up.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub names: Map<String, Value>,
 }
 
 fn hyphenated<S: serde::Serializer>(id: &Uuid, serializer: S) -> Result<S::Ok, S::Error> {
@@ -465,7 +468,7 @@ impl Approver {
         tool: &str,
         arguments: Value,
     ) -> (Uuid, Decision) {
-        self.ask_about(repository_id, tool, arguments, None, true)
+        self.ask_about(repository_id, tool, arguments, None, Map::new(), true)
             .await
     }
 
@@ -476,6 +479,7 @@ impl Approver {
         tool: &str,
         arguments: Value,
         model_title: Option<String>,
+        names: Map<String, Value>,
         allow_session: bool,
     ) -> (Uuid, Decision) {
         let id = Uuid::new_v4();
@@ -508,7 +512,14 @@ impl Approver {
             None if covered.is_some() => (Decision::Approved, false, Some("used")),
             None => {
                 let (decision, grant) = self
-                    .wait_for_answer(id, tool, arguments.clone(), model_title, session_approvable)
+                    .wait_for_answer(
+                        id,
+                        tool,
+                        arguments.clone(),
+                        model_title,
+                        names,
+                        session_approvable,
+                    )
                     .await;
                 grant_from = grant;
                 let session = grant.map(|_| "granted");
@@ -612,6 +623,7 @@ impl Approver {
         tool: &str,
         arguments: Value,
         model_title: Option<String>,
+        names: Map<String, Value>,
         session_approvable: bool,
     ) -> (Decision, Option<u64>) {
         let (answer, answered) = oneshot::channel();
@@ -625,6 +637,7 @@ impl Approver {
                 session_approvable,
                 expires_in_seconds: self.timeout.as_secs(),
                 model_title,
+                names,
             },
             answer,
         };
@@ -1326,7 +1339,14 @@ mod tests {
             Journal::discard(),
             |approver| async move {
                 approver
-                    .ask_about("repository", "create_process_model", json!({}), None, false)
+                    .ask_about(
+                        "repository",
+                        "create_process_model",
+                        json!({}),
+                        None,
+                        Map::new(),
+                        false,
+                    )
                     .await
                     .1
             },

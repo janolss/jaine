@@ -372,6 +372,24 @@ fn main() {
             "session.delete" => json!({"success":true}),
             "session.sendAndWait" => {
                 let prompt = params["prompt"].as_str().unwrap().to_string();
+                if prompt == "fixture-measure" {
+                    for (i,(kind, data)) in [
+                        (
+                            "session.usage_info",
+                            json!({"currentTokens":456,"tokenLimit":32000,"isInitial":false,"messagesLength":2}),
+                        ),
+                        ("assistant.usage",json!({"apiCallId":"a","inputTokens":10,"outputTokens":2,"cacheWriteTokens":0})),
+                        ("assistant.usage",json!({"apiCallId":"b","inputTokens":40,"outputTokens":3,"cacheWriteTokens":1})),
+                        (
+                            "assistant.usage",
+                            json!({"apiCallId":"b","inputTokens":420,"outputTokens":24,"cacheWriteTokens":7,"timeToFirstTokenMs":6.25,"cost":0.5}),
+                        ),
+                    ].into_iter().enumerate() {
+                        send(&json!({"jsonrpc":"2.0","method":"session.event","params":{
+                            "sessionId":params["sessionId"],"event":{"id":format!("e{i}"),"timestamp":"2026-01-01T00:00:00Z","type":kind,"data":data}
+                        }}));
+                    }
+                }
                 if prompt == "cleanup-abort" || prompt == "cleanup-normal" {
                     let _ = std::fs::write(
                         "synthetic-pat-marker",
