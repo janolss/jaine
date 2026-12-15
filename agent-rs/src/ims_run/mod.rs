@@ -130,6 +130,20 @@ pub(crate) struct DecisionRequest {
     /// The repository languages as locale codes, the default first.
     #[serde(default)]
     pub(crate) languages: Vec<String>,
+    /// What the user can choose between when the question is a choice. The first one is what
+    /// the permissions asked for are for; any other is answered as a decision to do that
+    /// instead.
+    #[serde(default)]
+    pub(crate) options: Vec<DecisionOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DecisionOption {
+    pub(crate) label: String,
+    /// What happens if the user chooses it, in one sentence.
+    #[serde(default)]
+    pub(crate) consequence: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +190,8 @@ pub(crate) struct PendingDecision {
     pub(crate) pilot_title: Option<String>,
     pub(crate) title: String,
     pub(crate) summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) options: Vec<DecisionOption>,
     pub(crate) evidence: Vec<String>,
     pub(crate) evidence_revision: i64,
     pub(crate) repository_id: Option<String>,

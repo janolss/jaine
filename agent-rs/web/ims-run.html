@@ -86,6 +86,7 @@
             </div>
           </div>
           <h2 id="step">Förbereder</h2>
+          <p id="step-now" hidden></p>
           <p id="progress"><span class="ims-spinner" aria-hidden="true"></span><span id="progress-detail"></span></p>
           <p id="stop-detail"></p>
           <div id="block-detail" role="status" hidden>
@@ -102,11 +103,17 @@
             <h2>Nästa beslut</h2>
             <div id="decision-detail"></div>
             <p id="decision-policy"></p>
-            <label for="decision-note">Kommentar vid riktad ändring</label>
-            <textarea id="decision-note" rows="3"></textarea>
+            <div id="decision-options"></div>
+            <div id="yes-no">
             <div class="ims-actions">
-              <button id="approve" type="button" class="primary">Godkänn</button>
-              <button id="request-changes" type="button" class="quiet">Begär riktad ändring</button>
+              <button id="approve" type="button" class="primary">Ja</button>
+            </div>
+            <p id="approve-meaning" class="ims-muted"></p>
+            </div>
+            <label id="decision-note-label" for="decision-note">Om svaret är nej: vad ska göras annorlunda?</label>
+            <textarea id="decision-note" rows="3" placeholder="Skriv vad du vill ha i stället. Körningen läser det och frågar igen."></textarea>
+            <div class="ims-actions">
+              <button id="request-changes" type="button" class="quiet">Nej, gör så här i stället</button>
             </div>
           </section>
         </article>
