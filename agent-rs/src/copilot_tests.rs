@@ -804,6 +804,8 @@ async fn runtime_is_verified_again_before_each_use() {
 async fn synthetic_runtime_receives_only_chat_and_cleans_up() {
     let config = fixture();
     let history = vec![sessions::ChatTurn {
+        created_at: None,
+        stats: None,
         role: TurnRole::User,
         content: "same-session-history".into(),
     }];
@@ -1247,7 +1249,7 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     let id = result["sessionId"].as_str().unwrap();
     assert_eq!(result["model"], "different-synthetic-model");
-    let body = serde_json::json!({"sessionId": id, "message": "synthetic", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
+    let body = serde_json::json!({"sessionId": id, "message": "fixture-measure", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
     let missing = uuid::Uuid::new_v4().to_string();
     let missing_body = serde_json::json!({"sessionId": missing, "message": "synthetic", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
     let response = crate::chat_handler(
@@ -1284,6 +1286,11 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
     assert_eq!(response.status(), StatusCode::OK);
     let result: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(result["stats"]["modelCalls"], 2);
+    assert_eq!(result["stats"]["usage"]["inputTokens"], 430);
+    assert_eq!(result["stats"]["usage"]["cacheWriteTokens"], 7);
+    assert_eq!(result["stats"]["usedTokens"], 456);
+    assert_eq!(result["stats"]["windowTokens"], 32000);
     assert_eq!(result["reply"], "synthetic answer");
     assert_eq!(result["toolsUsed"], serde_json::json!([]));
     let receipt = std::fs::read_to_string(copilot.state.join("receipt.json")).unwrap();
@@ -2534,6 +2541,23 @@ fn usage_is_logged_as_numbers_only() {
         "input=100 cached=40 first_token_ms=13"
     );
     assert_eq!(usage_summary(&serde_json::json!({})), "");
+    let sample = chat_usage(&data);
+    assert_eq!(sample.output_tokens, None);
+    assert_eq!(sample.first_token_ms, Some(12.5));
+    let sample = chat_usage(
+        &serde_json::json!({"cacheWriteTokens":34,"reasoningTokens":9,"cost":0.012,"requestBodyBytes":199}),
+    );
+    assert_eq!(sample.cache_write_tokens, Some(34));
+    assert_eq!(sample.reasoning_tokens, Some(9));
+    assert_eq!(sample.cost, Some(0.012));
+    assert_eq!(sample.request_body_bytes, Some(199));
+    // Copilot's own amount for the request is nested, in nano AI units.
+    let sample = chat_usage(
+        &serde_json::json!({"cost":0.33,"copilotUsage":{"model":"m","totalNanoAiu":1_500_000_000.0}}),
+    );
+    assert_eq!(sample.nano_aiu, Some(1_500_000_000.0));
+    assert_eq!(sample.cost, Some(0.33));
+    assert_eq!(chat_usage(&serde_json::json!({"cost":0.33})).nano_aiu, None);
 }
 
 #[tokio::test]

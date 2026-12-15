@@ -80,8 +80,8 @@ impl SavedChat {
             self.title = title_of(&content);
         }
         self.turns.push(ChatTurn {
-            role: turn.role.clone(),
             content,
+            ..turn.clone()
         });
         if self.turns.len() > MAX_TURNS {
             self.turns.remove(0);
@@ -449,6 +449,8 @@ mod tests {
 
     fn user(content: &str) -> ChatTurn {
         ChatTurn {
+            created_at: None,
+            stats: None,
             role: TurnRole::User,
             content: content.into(),
         }
@@ -602,6 +604,30 @@ mod tests {
         store.delete_all().unwrap();
         assert!(store.list("other", "b").is_empty());
         assert!(store.enabled());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn chat_measurements_survive_reopening_and_old_turns_are_still_readable() {
+        let data = directory("metrics");
+        let store = Store::new(&data);
+        store.set_enabled(true).unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let saved = chat("r", "b");
+        let id = saved.id.clone();
+        let old: ChatTurn = serde_json::from_str(r#"{"role":"User","content":"Hej"}"#).unwrap();
+        assert_eq!(old.created_at, None);
+        let answer = ChatTurn {
+            role: TurnRole::Assistant,
+            content: "Hej!".into(),
+            created_at: Some(123),
+            stats: Some(Default::default()),
+        };
+        let turns = vec![old, answer];
+        store
+            .track(&session, saved, || turns.clone(), nothing_secret())
+            .unwrap();
+        assert_eq!(Store::new(&data).read(&id).unwrap().turns, turns);
         std::fs::remove_dir_all(data).unwrap();
     }
 

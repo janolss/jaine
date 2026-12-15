@@ -4,6 +4,13 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
+const sums = (calls, extra = {}) => ({ modelCalls: calls, failedCalls: 0, tokensIn: 1000 * calls, tokensCached: 800 * calls,
+  tokensOut: 50 * calls, averageCallSeconds: calls ? 30.6 : null, prefillTokensPerSecond: calls ? 798.3 : null,
+  generationTokensPerSecond: calls ? 45.5 : null, toolCalls: calls, modelMs: 3_600_000 * calls, toolMs: 60_000 * calls,
+  activeMs: 3_660_000 * calls, userWaitMs: 0, stoppedMs: 0, elapsedMs: 3_660_000 * calls, ...extra });
+const statisticsBody = { totals: { ...sums(3, { userWaitMs: 7_200_000, elapsedMs: 18_180_000 }), clockMs: 18_300_000, otherMs: 120_000 },
+  phases: { prepare: sums(1), pilot: sums(0), build: sums(2) } };
+
 function harness(responses, search = "?projectId=p&runId=r") {
   const nodes = new Map();
   function node(id) {
@@ -32,6 +39,8 @@ function harness(responses, search = "?projectId=p&runId=r") {
       calls.push({ url, options });
       // The project info of the left panel is not part of what a test scripts.
       if (String(url).startsWith("/v1/projects/")) return { ok: true, status: 200, json: async () => ({ id: "p", definition: { name: "Projekt P", description: "Bygg ett ledningssystem." } }) };
+      // The totals of a finished run are fetched on their own; a test scripts them only when it looks at them.
+      if (String(url).endsWith("/statistics")) return { ok: true, status: 200, json: async () => statisticsBody };
       const answer = responses.shift();
       assert.ok(answer, `unexpected request: ${url}`);
       return { ok: !answer.status || answer.status < 400, status: answer.status || 200, json: async () => answer.body };
@@ -432,6 +441,79 @@ test("writing approval names the repo and approves without checking for existing
   assert.equal(h.node("approve").disabled, false);
 });
 
+test("the buttons say what a yes means, and a note for no does not follow to the next decision", async () => {
+  const first = { decisionId: "d1", title: "Bygg", purpose: "build_write", classes: ["modify"], repositoryId: "r", evidenceRevision: 1 };
+  const h = harness([
+    response({ ...view(7, 1, "waitingForDecision"), pendingDecision: first }),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+    response({ ...view(8, 2, "waitingForDecision"), pendingDecision: { ...first, decisionId: "d2", purpose: "delivery_review" } }),
+    response({ events: [event(2, "decision.requested")], gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("approve").textContent, "Ja, tillåt ändringen i 2c8");
+  assert.match(h.node("approve-meaning").textContent, /Ja betyder .*Nej betyder/);
+  assert.match(fs.readFileSync(path.join(__dirname, "ims-run.html"), "utf8"), />Nej, gör så här i stället</);
+  h.node("decision-note").value = "Gör det annorlunda";
+  h.timers.shift()();
+  await flush();
+  assert.equal(h.node("decision-note").value, "");
+  assert.equal(h.node("approve").textContent, "Ja, godkänn leveransen");
+});
+
+test("a question with alternatives gets one button per alternative and no yes or no", async () => {
+  const pendingDecision = { decisionId: "d", title: "Sales", purpose: "build_write", classes: ["create"], repositoryId: "r", evidenceRevision: 1,
+    options: [{ label: "Lägg till tre rutor på Sales-kartan", consequence: "Flödena går att nå." }, { label: "Lämna flödena utanför", consequence: "De förblir onåbara." }] };
+  const h = harness([
+    response({ ...view(7, 1, "waitingForDecision"), pendingDecision }),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+    response({ eventSeq: 2, deduplicated: false }),
+    response({ ...view(8, 2, "running"), eventSeq: 2 }),
+    response({ events: [], gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("yes-no").hidden, true);
+  const buttons = h.node("decision-options").children.map(box => box.children[0].textContent);
+  assert.deepEqual(buttons, ["Lägg till tre rutor på Sales-kartan", "Lämna flödena utanför"]);
+  await h.node("decision-options").children[1].children[0].onclick();
+  await flush();
+  const sent = h.calls.find(call => call.url.endsWith("/commands"));
+  const body = JSON.parse(sent.options.body);
+  assert.equal(body.command, "requestChanges");
+  assert.match(body.note, /^Jag väljer: Lämna flödena utanför\./);
+});
+
+test("polling preserves decision buttons, updates availability and replaces changed choices", async () => {
+  const snapshot = (revision, id, label, repositoryId) => response({
+    ...view(revision, 1, "waitingForDecision"),
+    pendingDecision: { decisionId: id, classes: ["create"], repositoryId, options: [{ label }, { label: "Avstå" }] },
+  });
+  const events = response({ events: [], gap: false });
+  const h = harness([
+    snapshot(1, "d", "Skapa", "r"), response({ events: [event(1, "decision.requested")], gap: false }),
+    snapshot(2, "d", "Skapa", "r"), events,
+    snapshot(3, "d", "Skapa", null), events,
+    snapshot(4, "d", "Bygg", "r"), events,
+    snapshot(5, "next", "Bygg", "r"), events,
+  ]);
+  const button = index => h.node("decision-options").children[index].children[0];
+  await flush();
+  const first = button(0);
+  const second = button(1);
+  await h.timers.shift()();
+  assert.equal(button(0), first);
+  assert.equal(button(1), second);
+  assert.equal(first.disabled, false);
+  await h.timers.shift()();
+  assert.equal(button(0), first);
+  assert.equal(first.disabled, true);
+  assert.equal(second.disabled, false);
+  await h.timers.shift()();
+  assert.equal(button(0).textContent, "Bygg");
+  const changed = button(0);
+  await h.timers.shift()();
+  assert.notEqual(button(0), changed);
+});
+
 test("a transient chat failure retries the same message key", async () => {
   const h = harness([
     response(view(1, 1)),
@@ -481,7 +563,7 @@ test("a decision that creates a repository says what will be created and can be 
   ]);
   await flush();
   assert.match(h.node("decision-policy").textContent, /skapas i 2c8 när du godkänner: TechSeed IMS · språk: sv_SE, en_GB/);
-  assert.equal(h.node("approve").textContent, "Godkänn och skapa repot");
+  assert.equal(h.node("approve").textContent, "Ja, skapa repot och godkänn");
   assert.equal(h.node("approve").disabled, false);
 });
 
@@ -595,4 +677,53 @@ test("an error stays until it is closed; a success closes by itself; the cause c
   assert.equal(h.node("app-feedback").hidden, false);
   feedback.clear("connection");
   assert.equal(h.node("app-feedback").hidden, true);
+});
+
+test("a heading that is no longer reported shows what the run is doing", async () => {
+  const tool = (seq, toolName) => ({ ...event(seq, "tool.started"), data: { toolName } });
+  const h = harness([
+    response(view(1, 4)),
+    response({ events: [event(1, "step.changed"), tool(2, "ims_source_read"), tool(3, "ims_report_step"), tool(4, "ims_save_artifact")], gap: false }),
+    response(view(1, 5)),
+    response({ events: [tool(5, "ims_save_artifact")], gap: false }),
+    response(view(1, 6)),
+    response({ events: [event(6, "step.changed")], gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("step-now").hidden, true, "two tools since the report");
+  h.timers.shift()();
+  await flush();
+  assert.equal(h.node("step-now").hidden, false);
+  assert.match(h.node("step-now").textContent, /^Sparar ett underlag$/);
+  h.timers.shift()();
+  await flush();
+  assert.equal(h.node("step-now").hidden, true, "reported again");
+});
+
+test("a finished run shows totals and a column for each phase", async () => {
+  const h = harness([
+    response(view(2, 3, "completed")),
+    response({ events: [event(3, "run.completed")], gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("statistics").hidden, false);
+  const rows = h.node("statistics-table").children;
+  const text = row => row.children.map(cell => cell.textContent);
+  assert.deepEqual(text(rows[0]), ["", "Totalt", "Förberedelse", "Pilot", "Bygge"]);
+  assert.deepEqual(text(rows[1]), ["Modellanrop", "3", "1", "0", "2"]);
+  const waited = rows.find(row => text(row)[0] === "Väntat på ditt beslut");
+  assert.deepEqual(text(waited), ["Väntat på ditt beslut", "2 h 00 min", "0 s", "0 s", "0 s"]);
+  const clock = rows.find(row => text(row)[0].startsWith("Klocktid"));
+  assert.equal(text(clock)[1], "5 h 05 min");
+  assert.ok(h.calls.some(call => call.url === "/v1/ims/runs/r/statistics"));
+});
+
+test("a run that is not finished shows no totals", async () => {
+  const h = harness([
+    response(view(2, 3, "running")),
+    response({ events: [event(3, "step.changed")], gap: false }),
+  ]);
+  await flush();
+  assert.ok(!h.calls.some(call => call.url.endsWith("/statistics")));
+  assert.equal(h.node("statistics").hidden, true);
 });

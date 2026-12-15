@@ -273,6 +273,8 @@ function showSetup(summary) {
 }
 
 function resetSession() {
+  closeMetrics();
+  updateContext();
   sessionGeneration++;
   // Leaving a chat stops its answer and denies the change it was asking about.
   if (chatPending && session) stopTurn(session).catch(() => {});
@@ -783,9 +785,228 @@ function renderText(body, text, markdown = true) {
   body.append(...blocks);
 }
 
+// The meter is a snapshot of the last request, independent of the totals in the answer.
+const number = new Intl.NumberFormat("sv-SE", { maximumFractionDigits: 2 });
+const shortTime = new Intl.DateTimeFormat("sv-SE", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const fullTime = new Intl.DateTimeFormat("sv-SE", { dateStyle: "short", timeStyle: "medium", hourCycle: "h23" });
+const available = value => Number.isFinite(value) && value >= 0;
+let contextLines = [];
+let popupOwner = null;
+let closeTimer;
+
+function closeMetrics() {
+  clearTimeout(closeTimer);
+  popupOwner?.setAttribute("aria-expanded", "false");
+  popupOwner?.removeAttribute("aria-describedby");
+  popupOwner = null;
+  $("chat-metrics").hidden = true;
+}
+
+function positionMetrics() {
+  if (!popupOwner) return;
+  const popup = $("chat-metrics");
+  const rect = popupOwner.getBoundingClientRect();
+  const left = rect.left + (rect.width - popup.offsetWidth) / 2;
+  const above = rect.top - 14;
+  const below = window.innerHeight - rect.bottom - 14;
+  popup.style.maxHeight = Math.max(100, above, below) + "px";
+  const top = above >= popup.offsetHeight || above >= below
+    ? rect.top - popup.offsetHeight - 6 : rect.bottom + 6;
+  popup.style.left = Math.max(8, Math.min(left, window.innerWidth - popup.offsetWidth - 8)) + "px";
+  popup.style.top = Math.max(8, Math.min(top, window.innerHeight - popup.offsetHeight - 8)) + "px";
+}
+
+function showMetrics(button, title, rows) {
+  closeMetrics();
+  const popup = $("chat-metrics");
+  const heading = document.createElement("strong");
+  heading.textContent = title;
+  popup.replaceChildren(heading);
+  for (const [label, value, style] of rows) {
+    const row = document.createElement("div");
+    row.className = style || "metric-row";
+    const name = document.createElement("span");
+    name.textContent = label;
+    row.append(name);
+    if (value !== undefined) {
+      const reading = document.createElement("b");
+      reading.textContent = value;
+      row.append(reading);
+    }
+    popup.append(row);
+  }
+  popupOwner = button;
+  button.setAttribute("aria-expanded", "true");
+  button.setAttribute("aria-describedby", "chat-metrics");
+  popup.hidden = false;
+  popup.scrollTop = 0;
+  positionMetrics();
+}
+
+function deferClose() {
+  clearTimeout(closeTimer);
+  closeTimer = setTimeout(closeMetrics, 180);
+}
+
+function bindMetrics(button, open) {
+  button.setAttribute("aria-controls", "chat-metrics");
+  button.setAttribute("aria-expanded", "false");
+  button.addEventListener("pointerenter", event => { if (event.pointerType === "mouse") open(); });
+  button.addEventListener("pointerleave", event => {
+    if (event.pointerType === "mouse" && popupOwner === button && !button.matches(":focus-visible")) deferClose();
+  });
+  button.addEventListener("focus", () => { if (button.matches(":focus-visible")) open(); });
+  button.addEventListener("blur", () => { if (popupOwner === button) deferClose(); });
+  button.addEventListener("click", event => {
+    if (event.pointerType === "touch" && popupOwner === button) closeMetrics();
+    else open();
+  });
+}
+$("chat-metrics").addEventListener("pointerenter", () => clearTimeout(closeTimer));
+$("chat-metrics").addEventListener("pointerleave", deferClose);
+window.addEventListener("keydown", event => {
+  if (!popupOwner) return;
+  if (event.key === "Escape") closeMetrics();
+  else if (event.target === popupOwner && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+    event.preventDefault();
+    $("chat-metrics").scrollTop += event.key === "ArrowDown" ? 48 : -48;
+  }
+});
+window.addEventListener("pointerdown", event => {
+  if (popupOwner && !popupOwner.contains(event.target) && !$("chat-metrics").contains(event.target)) closeMetrics();
+});
+window.addEventListener("resize", positionMetrics);
+window.addEventListener("scroll", event => {
+  if (!popupOwner || event.target === $("chat-metrics")) return;
+  if (popupOwner.matches(":hover, :focus-visible")) positionMetrics();
+  else closeMetrics();
+}, true);
+
+function updateContext(stats) {
+  const meter = $("context-meter");
+  const limits = models.find(item => item.id === stats?.model)?.metadata?.capabilities?.limits;
+  const limit = stats?.windowTokens ?? limits?.max_context_window_tokens ?? limits?.maxContextWindowTokens;
+  const used = stats?.usedTokens;
+  const known = available(used) && available(limit) && limit > 0;
+  const percent = known ? Math.min(100, 100 * used / limit) : 0;
+  const prefix = stats?.estimated ? "≈ " : "";
+  $("context-fill").setAttribute("stroke-dasharray", String(percent) + " 100");
+  meter.dataset.level = !known ? "unknown" : percent >= 90 ? "high" : percent >= 70 ? "medium" : "normal";
+  contextLines = [];
+  if (known) {
+    const rounded = Math.round(percent);
+    contextLines.push([prefix + rounded + " % använt (" + (100 - rounded) + " % kvar)"],
+      [number.format(used) + " / " + number.format(limit) + " tokens"]);
+  } else {
+    if (available(used)) contextLines.push([prefix + number.format(used) + " tokens använda"]);
+    else if (stats?.modelCalls === 1 && available(stats.usage?.inputTokens)) contextLines.push(["Senaste indata", number.format(stats.usage.inputTokens)]);
+    else contextLines.push(["Användning saknas"]);
+    contextLines.push([limit > 0 ? number.format(limit) + " tokens totalt" : "Maxstorlek saknas"]);
+  }
+  if (stats?.estimated && available(used)) contextLines.push(["Uppskattat från senaste anropet", undefined, "metric-hint"]);
+  meter.setAttribute("aria-label", "Kontextfönster. " + contextLines.map(row => row.slice(0, 2).filter(Boolean).join(" ")).join(". "));
+  if (popupOwner === meter) openContext();
+}
+function openContext() { showMetrics($("context-meter"), "Kontextfönster", contextLines); }
+bindMetrics($("context-meter"), openContext);
+updateContext();
+
+function answerMetrics(stats) {
+  if (!stats) return [["Ingen statistik tillgänglig"]];
+  const u = stats.usage || {};
+  const rows = [[providerName(stats.provider), stats.model, "metric-model"]];
+  const add = (label, value, unit = "") => {
+    if (available(value)) rows.push([label, number.format(value) + unit]);
+  };
+  const time = (label, ms) => {
+    if (available(ms)) add(label, ms < 1000 ? ms : ms / 1000, ms < 1000 ? " ms" : " s");
+  };
+  const speed = (label, tokens, ns) => {
+    if (available(tokens) && ns > 0) add(label, tokens * 1e9 / ns, " tok/s");
+  };
+  add("Tokens in", u.inputTokens);
+  add("Lästa från cache", u.cachedInputTokens);
+  add("Skrivna till cache", u.cacheWriteTokens);
+  add("Tokens ut", u.outputTokens);
+  add("Resonemangstokens", u.reasoningTokens);
+  time("Modelltid (JAIne)", stats.modelTimeMs);
+  time("Första token", u.firstTokenMs);
+  if (available(u.totalNs)) time("Total tid (provider)", u.totalNs / 1e6);
+  if (available(u.loadNs)) time("Modelladdning", u.loadNs / 1e6);
+  if (available(u.prefillNs)) time("Prefill", u.prefillNs / 1e6);
+  if (available(u.decodeNs)) time("Generering", u.decodeNs / 1e6);
+  speed("Prefillhastighet", u.inputTokens, u.prefillNs);
+  speed("Genereringshastighet", u.outputTokens, u.decodeNs);
+  if (available(u.nanoAiu)) rows.push(["AI-credits (Copilot)", (u.nanoAiu / 1e9).toLocaleString("sv-SE", { maximumSignificantDigits: 6 })]);
+  if (available(u.cost)) rows.push(["Modellfaktor (Copilot)", u.cost.toLocaleString("sv-SE", { maximumSignificantDigits: 8 })]);
+  add("Förfrågningsstorlek", u.requestBodyBytes, " byte");
+  add("Modellanrop", stats.modelCalls);
+  add("Verktygsanrop", stats.toolCalls);
+  if (u.finishReason === "length") rows.push(["Svaret klipptes vid längdgränsen.", undefined, "metric-warning"]);
+  else if (u.finishReason) rows.push(["Avslut", u.finishReason === "stop" ? "Normalt" : u.finishReason]);
+  return rows;
+}
+
+function actionIcon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", {
+    copy: "M9 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2ZM16 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 1 2",
+    info: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 11v6M12 7v.2",
+    done: "M4 12l5 5L20 6",
+  }[name]);
+  svg.append(path);
+  return svg;
+}
+
+function messageFooter(element, role, text, meta) {
+  const footer = document.createElement("div");
+  footer.className = "message-footer";
+  if (role === "JAIne") {
+    const action = (name, label) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("aria-label", label);
+      button.append(actionIcon(name));
+      footer.append(button);
+      return button;
+    };
+    const copy = action("copy", "Kopiera svar");
+    copy.title = "Kopiera svar";
+    let reset;
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        clearTimeout(reset);
+        copy.replaceChildren(actionIcon("done"));
+        copy.setAttribute("aria-label", "Kopierat");
+        reset = setTimeout(() => {
+          copy.replaceChildren(actionIcon("copy"));
+          copy.setAttribute("aria-label", "Kopiera svar");
+        }, 2000);
+      } catch {
+        JAIneFeedback.notify("Kunde inte kopiera svaret. Kontrollera webbläsarens behörigheter.", { error: true });
+      }
+    });
+    const info = action("info", "Svarsstatistik");
+    bindMetrics(info, () => showMetrics(info, "Svarsstatistik", answerMetrics(meta.stats)));
+  }
+  const time = document.createElement("time");
+  const at = meta.createdAt;
+  if (Number.isSafeInteger(at) && Number.isFinite(new Date(at).getTime())) {
+    time.dateTime = new Date(at).toISOString();
+    time.textContent = shortTime.format(at);
+    time.title = fullTime.format(at);
+    footer.append(time);
+  }
+  if (footer.children.length) element.append(footer);
+}
+
 // Returns whether it left the view at the start of a long answer. With `scroll` false the view
 // stays where it is, so that what follows such an answer does not move past its start.
-function showMessage(role, text, scroll = true) {
+function showMessage(role, text, scroll = true, meta = {}) {
   const element = document.createElement("div");
   element.className = `message ${role === "Du" ? "user" : ""}`;
   const title = document.createElement("strong");
@@ -793,6 +1014,7 @@ function showMessage(role, text, scroll = true) {
   const body = document.createElement("div");
   renderText(body, text, role !== "Du");
   element.append(title, body);
+  if (role === "JAIne" || role === "Du") messageFooter(element, role, text, meta);
   const conversation = $("conversation");
   // Notices and approval cards can stand between a question and its answer.
   const question = Array.from(conversation.children).reverse()
@@ -935,7 +1157,75 @@ const CALL_VERBS = {
   confirm_translations: "Bekräfta översättningar",
   delete_model: "Ta bort modellen",
   lock_write_repository: "Låsa upp repot för skrivning",
+  unlock_write_repository: "Låsa repot för skrivning igen",
+  merge_duplicate_objects: "Slå ihop objekt med samma namn",
+  merge_duplicate_documents: "Slå ihop dokumentlänkar med samma namn",
+  delete_symbol: "Ta bort symboler",
+  delete_canvas_vertex: "Ta bort objekt från modellen",
+  delete_canvas_edge: "Ta bort kopplingar",
+  delete_breakdown: "Ta bort nedbrytning",
+  delete_mt_document: "Ta bort dokument",
+  delete_layer: "Ta bort lager",
+  delete_repository: "Ta bort repot",
+  delete_relation: "Ta bort relation",
+  delete_matrix: "Ta bort matris",
+  delete_description_type: "Ta bort beskrivningstyp",
+  delete_document_type: "Ta bort dokumenttyp",
+  delete_document_root: "Ta bort dokumentrot",
+  delete_model_context: "Ta bort modellkontext",
+  unlink_document: "Ta bort dokumentlänk från symbol",
+  link_documents_to_exclusive_model_symbol: "Länka dokument till symboler som bara används i modellen",
+  create_repository: "Skapa repo",
+  create_model_version: "Skapa modellversion",
+  create_model_context: "Skapa modellkontext",
+  create_relation: "Skapa relation",
+  create_description_type: "Skapa beskrivningstyp",
+  create_document_type: "Skapa dokumenttyp",
+  create_document_root: "Skapa dokumentrot",
+  update_repository: "Ändra repot",
+  update_model_version: "Ändra modellversion",
+  update_model_context: "Ändra modellkontext",
+  update_relation: "Ändra relation",
+  update_description_type: "Ändra beskrivningstyp",
+  update_document_type: "Ändra dokumenttyp",
+  update_document_root: "Ändra dokumentrot",
+  run_ims_document_smoke: "Testa dokumentlänkar med en provsymbol",
+  check_relation_script: "Kontrollera ett relationsskript",
 };
+
+// A name entry is a text, or for a symbol an object with its title, type and titles per language.
+const nameOf = entry => (typeof entry === "string" ? entry : entry?.title);
+
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// The names of everything the call's arguments point at, in the order they appear.
+function namedTargets(approval) {
+  const names = approval.names || {};
+  const found = [];
+  const walk = value => {
+    if (typeof value === "string") {
+      const name = nameOf(names[value.toLowerCase()]);
+      if (name && !found.includes(name)) found.push(name);
+    } else if (Array.isArray(value)) value.forEach(walk);
+    else if (value && typeof value === "object") Object.values(value).forEach(walk);
+  };
+  walk(approval.arguments);
+  return found;
+}
+
+// The arguments with each id replaced by its name; an id that has no name is not shown.
+function readableArguments(approval) {
+  const names = approval.names || {};
+  const replace = value => {
+    if (typeof value === "string" && UUID_TEXT.test(value)) return nameOf(names[value.toLowerCase()]) || "(okänd post)";
+    if (Array.isArray(value)) return value.map(replace);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replace(item)]));
+    }
+    return value;
+  };
+  return replace(approval.arguments);
+}
 
 // Says in plain words what is changed, so that the user knows what is approved.
 function describeCall(approval) {
@@ -945,8 +1235,64 @@ function describeCall(approval) {
   if (approval.tool === "move_canvas_vertices" && Array.isArray(args.vertices)) {
     what = args.vertices.length === 1 ? "Flytta 1 symbol" : `Flytta ${args.vertices.length} symboler`;
   }
-  if (approval.modelTitle) return `${what} i modellen "${approval.modelTitle}"`;
-  return args.modelId ? `${what} i en modell` : what;
+  const targets = namedTargets(approval).filter(name => name !== approval.modelTitle);
+  const listed = targets.length
+    ? `: ${targets.slice(0, 3).map(name => `"${name}"`).join(", ")}${targets.length > 3 ? ` och ${targets.length - 3} till` : ""}`
+    : "";
+  if (approval.modelTitle) return `${what}${listed} i modellen "${approval.modelTitle}"`;
+  const known = availableRepositories.find(item => item.id === args.repositoryId);
+  const chosen = args.repositoryId === repository ? $("repository").selectedOptions?.[0]?.textContent : "";
+  const repo = known?.name || chosen || "";
+  if (args.modelId) return `${what}${listed} i en modell${repo ? ` i repot "${repo}"` : ""}`;
+  if (approval.tool === "lock_write_repository" && repo) return `Låsa upp repot "${repo}" för skrivning`;
+  return repo ? `${what}${listed} i repot "${repo}"` : `${what}${listed}`;
+}
+
+const TYPE_NAMES = { role: "roll", application: "applikation", core_document: "dokument",
+  business_object: "affärsobjekt", activity: "aktivitet", process: "process", position: "befattning",
+  organization: "organisation", decision: "vägval" };
+const SYMBOL_ROLES = { keepsymbolid: "Behåll", duplicatesymbolids: "Ersätt", newsymbolid: "Nytt objekt" };
+
+// One line for each symbol the call points at: what it does with it, the type and the title in each language.
+function symbolLines(approval) {
+  const names = approval.names || {};
+  const lines = [];
+  const seen = new Set();
+  const add = (label, id) => {
+    const entry = typeof id === "string" ? names[id.toLowerCase()] : null;
+    if (!entry || typeof entry !== "object" || seen.has(id.toLowerCase())) return;
+    seen.add(id.toLowerCase());
+    const type = TYPE_NAMES[String(entry.type || "").toLowerCase()] || entry.type;
+    const titles = Object.entries(entry.titles || {}).map(([language, title]) => `${language}: ${title}`).join(", ");
+    const models = typeof entry.models === "number"
+      ? ` — används i ${entry.models}${entry.modelsComplete === false ? "+" : ""} ${entry.models === 1 ? "modell" : "modeller"}` : "";
+    lines.push(`${label}: ${entry.title}${type ? ` (${type})` : ""}${titles ? ` — ${titles}` : ""}${models}`);
+  };
+  const walk = (value, key) => {
+    if (Array.isArray(value)) value.forEach(item => walk(item, key));
+    else if (value && typeof value === "object") Object.entries(value).forEach(([k, v]) => walk(v, k));
+    else if (/symbol/i.test(key)) add(SYMBOL_ROLES[key.toLowerCase()] || "Berör", value);
+  };
+  walk(approval.arguments, "");
+  return lines;
+}
+
+// What is shown of a call's arguments: ids mean nothing to the user, so a call with nothing else shows none.
+// Symbols that have a line of their own need not be repeated in the arguments.
+const shownAsLine = (key, value, names) => /symbol/i.test(key)
+  && (Array.isArray(value) ? value : [value]).every(item => typeof item === "string"
+    && typeof names[item.toLowerCase()] === "object");
+
+function visibleArguments(approval) {
+  const args = readableArguments(approval) || {};
+  const names = approval.names || {};
+  const raw = approval.arguments || {};
+  // An id the user cannot read is left out, unless its name is known.
+  const unreadable = value => (Array.isArray(value) ? value.every(unreadable) : typeof value === "string"
+    && UUID_TEXT.test(value) && !nameOf(names[value.toLowerCase()]));
+  const shown = Object.fromEntries(Object.entries(args)
+    .filter(([key]) => key !== "repositoryId" && !unreadable(raw[key]) && !shownAsLine(key, raw[key], names)));
+  return Object.keys(shown).length ? shown : null;
 }
 
 // Resolves with false, true or "session".
@@ -963,8 +1309,9 @@ function askApproval(approval) {
       (approval.sessionApprovable === true
         ? " Godkänner du alla i sessionen frågar JAIne inte om några fler ändringar här."
         : "");
+    const shown = visibleArguments(approval);
     const details = document.createElement("pre");
-    details.textContent = JSON.stringify(approval.arguments, null, 2);
+    if (shown) details.textContent = JSON.stringify(shown, null, 2);
     const approve = document.createElement("button");
     const deny = document.createElement("button");
     const approveAll = document.createElement("button");
@@ -998,7 +1345,13 @@ function askApproval(approval) {
     deny.addEventListener("click", () => decide(false));
     approveAll.addEventListener("click", () => decide("session"));
     const choices = approval.sessionApprovable === true ? [approve, approveAll, deny] : [approve, deny];
-    card.append(title, summary, details, ...choices);
+    const lines = symbolLines(approval).map(text => {
+      const line = document.createElement("div");
+      line.className = "approval-line";
+      line.textContent = text;
+      return line;
+    });
+    card.append(title, summary, ...lines, ...(shown ? [details] : []), ...choices);
     $("conversation").append(card);
     card.scrollIntoView({ block: "nearest" });
   });
@@ -1319,6 +1672,7 @@ async function changeModel() {
     saveModel(sessionProvider, model);
     showReasoning(models.find(item => item.id === model));
     showSummary(model);
+    updateContext();
     warmUp();
     showNote(`Modell: ${models.find(item => item.id === model)?.name || model}`);
   } catch (error) {
@@ -1388,7 +1742,7 @@ async function openChat(chat) {
       (result.modelWritesBlocked ? " Modellskrivningar är spärrade eftersom chattens ursprungliga scope saknas. Öppna en ny chatt för ändringar." : ""));
     activeChat = result.chatId;
     for (const turn of result.turns) {
-      showMessage(turn.role === "User" ? "Du" : "JAIne", turn.content);
+      showMessage(turn.role === "User" ? "Du" : "JAIne", turn.content, true, turn);
     }
     $("saved-status").textContent = "";
   } catch (error) {
@@ -1463,7 +1817,7 @@ $("chat-form").addEventListener("submit", async event => {
   const activeRepository = repository;
   const activeProvider = sessionProvider;
   $("message").value = "";
-  showMessage("Du", message);
+  showMessage("Du", message, true, { createdAt: Date.now() });
   $("send").disabled = true;
   chatPending = true;
   $("model").disabled = true;
@@ -1516,7 +1870,10 @@ $("chat-form").addEventListener("submit", async event => {
     }
     showSessionApproval(result.sessionApproval === true);
     if (result.error) throw new Error(result.error);
-    const atStart = showMessage("JAIne", result.reply);
+    const atStart = showMessage("JAIne", result.reply, true, {
+      createdAt: result.createdAt ?? Date.now(), stats: result.stats,
+    });
+    updateContext(result.stats);
     if (result.approvals?.length) {
       showMessage("Bekräftelser", decisionSummary(result.approvals), !atStart);
     }

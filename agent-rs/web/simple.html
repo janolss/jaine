@@ -110,6 +110,12 @@
               </div>
             </div>
             <div class="composer-actions">
+              <button id="context-meter" type="button" aria-label="Kontextfönster">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" opacity=".25"/>
+                  <circle id="context-fill" cx="12" cy="12" r="9" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 12 12)"/>
+                </svg>
+              </button>
               <button id="stop" type="button" class="deny" hidden>Avbryt svaret</button>
               <button id="send" class="primary" aria-label="Skicka" title="Skicka" disabled><span aria-hidden="true">↑</span></button>
             </div>
@@ -173,6 +179,7 @@
     </section>
     <div class="dialog-actions"><button id="settings-close" type="button">Stäng</button></div>
   </dialog>
+  <div id="chat-metrics" role="tooltip" hidden></div>
   <div id="app-feedback" class="app-feedback" hidden>
     <div class="app-feedback-body">
       <strong id="app-feedback-kind"></strong>

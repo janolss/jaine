@@ -2,6 +2,7 @@ mod approvals;
 mod catalogue;
 mod changes;
 mod chat;
+mod chat_stats;
 mod codex;
 mod compatibility;
 mod config;
@@ -54,7 +55,7 @@ use tower_http::cors::CorsLayer;
 struct AppState {
     config: config::Config,
     project_data: Option<std::path::PathBuf>,
-    approvals: approvals::Suspended<chat::ChatResponse>,
+    approvals: approvals::Suspended<chat_stats::Response>,
     warmups: warmup::Warmups,
 }
 
@@ -373,12 +374,12 @@ async fn chat_handler(
                 let mut parsed = parsed;
                 parsed.approver = Some(approver);
                 parsed.warmups = Some(owned.warmups.clone());
-                chat::handle_chat(
+                chat_stats::capture(chat::handle_chat(
                     &owned.config,
                     &parsed,
                     pat.as_deref(),
                     owned.project_data.clone(),
-                )
+                ))
                 .await
             },
         );
@@ -387,7 +388,13 @@ async fn chat_handler(
 
     let mut parsed = parsed;
     parsed.warmups = Some(state.warmups.clone());
-    let result = chat::handle_chat(&state.config, &parsed, pat, state.project_data.clone()).await;
+    let result = chat_stats::capture(chat::handle_chat(
+        &state.config,
+        &parsed,
+        pat,
+        state.project_data.clone(),
+    ))
+    .await;
     chat_response(result, Vec::new(), None)
 }
 
@@ -705,7 +712,7 @@ async fn stop_chat(
 }
 
 /// Follows a turn until it asks something or finishes, and reports which.
-async fn follow_turn(state: &AppState, turn: approvals::Turn<chat::ChatResponse>) -> Response {
+async fn follow_turn(state: &AppState, turn: approvals::Turn<chat_stats::Response>) -> Response {
     let step = state.approvals.advance(turn).await;
     let grants = state.approvals.grants();
     match step {
@@ -722,7 +729,7 @@ async fn follow_turn(state: &AppState, turn: approvals::Turn<chat::ChatResponse>
             result: Ok(result),
             decisions,
         } => {
-            let active = grants.is_active(&result.session_id);
+            let active = grants.is_active(&result.chat.session_id);
             chat_response(result, decisions, Some(active))
         }
         approvals::Step::Done { result: Err(_), .. } => (
@@ -734,7 +741,12 @@ async fn follow_turn(state: &AppState, turn: approvals::Turn<chat::ChatResponse>
 }
 
 fn chat_response(
-    result: chat::ChatResponse,
+    chat_stats::Response {
+        chat: result,
+        sent_at,
+        created_at,
+        stats,
+    }: chat_stats::Response,
     decisions: Vec<approvals::Record>,
     session_approval: Option<bool>,
 ) -> Response {
@@ -786,6 +798,7 @@ fn chat_response(
     let mut body = json!({
         "sessionId": result.session_id,
         "reply": result.reply,
+        "sentAt": sent_at, "createdAt":created_at, "stats":stats,
         "toolsUsed": result.tools_used,
         "error": result.error,
     });
@@ -1893,6 +1906,10 @@ fn router_with_project_data(
         .route(
             "/v1/ims/runs/{run_id}/reasoning",
             post(ims_run::routes::reasoning),
+        )
+        .route(
+            "/v1/ims/runs/{run_id}/statistics",
+            get(ims_run::routes::statistics),
         )
         .route(
             "/v1/ims/runs/{run_id}/delivery-check",

@@ -3941,6 +3941,19 @@ async fn provider_session_api_creates_ollama_session_and_rejects_unavailable_mod
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response["reply"], "synthetic answer");
+    assert_eq!(response["stats"]["model"], "test-model");
+    assert_eq!(response["stats"]["provider"], "ollama");
+    assert!(
+        response["stats"]["usage"]["requestBodyBytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(response["stats"]["usedTokens"].is_null());
+    let turns = crate::sessions::get_session_turns(session).unwrap();
+    assert_eq!(response["sentAt"], turns[0].created_at.unwrap());
+    assert_eq!(response["createdAt"], turns[1].created_at.unwrap());
+    assert_eq!(response["stats"], json!(turns[1].stats));
     let (status, _) = send(
         &client,
         &agent,
@@ -7935,11 +7948,14 @@ async fn interactive_review_forwards_concrete_findings_through_agent_api() {
     let (_mock, agent) = setup(state.clone(), 6).await;
     let mut body = request("Granska modellen");
     body["sessionId"] = json!("review-findings-test");
+    body["interactiveApproval"] = json!(true);
     body["context"]["modelId"] = json!(model_id);
     body["context"]["modelTitle"] = json!("Hantera ansökan");
     let (status, result) = send(&reqwest::Client::new(), &agent, body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["toolsUsed"], json!(["review_process_model"]));
+    assert_eq!(result["stats"]["modelCalls"], 2);
+    assert_eq!(result["stats"]["toolCalls"], 1);
     assert_eq!(result["reply"], reply);
     assert!(result["error"].is_null());
     let state = state.lock().unwrap();

@@ -130,6 +130,7 @@ h1[tabindex="-1"]:focus { outline: none; }
 .message.approval pre { max-height: 16rem; overflow: auto; white-space: pre-wrap;
   overflow-wrap: anywhere; background: var(--panel); padding: 10px; border-radius: 4px; }
 .message.approval button { margin-right: 10px; margin-top: 8px; }
+.approval-line { margin: 4px 0; font-size: 14px; }
 .approval-note { max-width: 860px; margin: 6px auto 0; padding: 0 15px; font-size: 13px; color: var(--muted); }
 button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
 
@@ -264,3 +265,33 @@ textarea { resize: vertical; }
 .ims-warning { background: var(--note-bg); color: var(--note-fg); border-color: var(--note-line); font-weight: 600; }
 .ims-error::before { content: "⚠ Fel: "; font-weight: 700; }
 .ims-warning::before { content: "⚠ Observera: "; font-weight: 700; }
+
+/* Chat controls and the shared context / answer tooltip. */
+.message-footer { display: flex; align-items: center; gap: 2px; margin: 8px 0 -4px -6px;
+  color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.message-footer time { margin-left: 6px; }
+.user .message-footer { justify-content: flex-end; }
+.message-footer button, #context-meter { display: grid; place-items: center; width: 30px; height: 30px;
+  padding: 0; border-radius: 50%; color: var(--muted); background: transparent; }
+.message-footer button:hover, #context-meter:hover { color: var(--text); background: var(--soft); }
+.message-footer svg, #context-meter svg { width: 17px; height: 17px; fill: none; stroke: currentColor;
+  stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#context-meter { width: 36px; height: 36px; }
+#context-meter svg { width: 21px; height: 21px; stroke-width: 3.5; stroke-linecap: butt; }
+#context-meter[data-level=medium] #context-fill { stroke: #d29100; }
+#context-meter[data-level=high] #context-fill { stroke: #df524c; }
+#chat-metrics { position: fixed; width: max-content; z-index: 18; padding: 14px 18px; border: 1px solid var(--line);
+  border-radius: 16px; background: var(--panel); box-shadow: 0 6px 26px #0002;
+  max-width: min(360px, 100vw - 16px); max-height: calc(100dvh - 16px); overflow: auto;
+  font-size: 13px; font-variant-numeric: tabular-nums; line-height: 1.6; overflow-wrap: anywhere; }
+#chat-metrics strong { display: block; font-size: 14px; text-align: center; margin-bottom: 5px; }
+.metric-row, .metric-model { display: flex; justify-content: space-between; gap: 18px; color: var(--muted); }
+.metric-row b, .metric-model b { font-weight: 500; color: var(--text); text-align: right; }
+.metric-row span:only-child { flex: 1; text-align: center; }
+.metric-model { padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
+.metric-warning { margin-top: 6px; padding: 4px; background: var(--warn); }
+.metric-hint { font-size: 12px; color: var(--muted); text-align: center; }
+@media (max-width: 560px) {
+  .composer-bar { flex-wrap: wrap; }
+  .pick, .pick select { max-width: 100%; }
+}

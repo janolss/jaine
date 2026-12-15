@@ -732,18 +732,25 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
             .pointer("/thread/id")
             .and_then(Value::as_str)
             .ok_or("Codex kunde inte skapa en konversation")?;
+        let started = std::time::Instant::now();
         let turn = self.request("turn/start", serde_json::json!({"threadId":thread_id,"input":[{"type":"text","text":prompt}],"effort":effort,"sandboxPolicy":{"type":"readOnly","networkAccess":false}})).await?;
         let turn_id = turn
             .pointer("/turn/id")
             .and_then(Value::as_str)
             .ok_or("Codex kunde inte starta en fråga")?;
-        self.finish_turn(turn_id).await
+        self.finish_turn(turn_id, started).await
     }
 
     /// Collect a turn's final answer while rejecting any provider-owned tool.
     /// The caller must terminate the child process on any error or cancellation.
-    pub(crate) async fn finish_turn(&mut self, turn_id: &str) -> Result<String, &'static str> {
+    pub(crate) async fn finish_turn(
+        &mut self,
+        turn_id: &str,
+        started: std::time::Instant,
+    ) -> Result<String, &'static str> {
         let mut answer = String::new();
+        let mut usage = crate::provider::InferenceUsage::default();
+        let (mut used, mut window) = (None, None);
         loop {
             let event = self.event().await?;
             if !safe_turn_event(&event) {
@@ -756,6 +763,29 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
                 .is_some_and(|id| id != turn_id)
             {
                 continue;
+            }
+            if event["method"] == "thread/tokenUsage/updated"
+                && event["params"]["turnId"] == turn_id
+            {
+                // A fresh ephemeral thread per call. Later totals replace earlier snapshots.
+                let snapshot = &event["params"]["tokenUsage"];
+                let total = &snapshot["total"];
+                usage.input_tokens = total["inputTokens"].as_u64();
+                usage.cached_input_tokens = total["cachedInputTokens"].as_u64();
+                usage.cache_write_tokens = total["cacheWriteInputTokens"].as_u64();
+                usage.output_tokens = total["outputTokens"].as_u64();
+                usage.reasoning_tokens = total["reasoningOutputTokens"].as_u64();
+                used = snapshot["last"]["totalTokens"].as_u64();
+                window = snapshot["modelContextWindow"].as_u64();
+            }
+            if event["method"] == "item/agentMessage/delta"
+                && event["params"]["delta"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                usage
+                    .first_token_ms
+                    .get_or_insert_with(|| started.elapsed().as_secs_f64() * 1000.);
             }
             if event["method"] == "item/completed"
                 && event.pointer("/params/item/type").and_then(Value::as_str)
@@ -775,6 +805,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
                 return if event.pointer("/params/turn/status").and_then(Value::as_str)
                     == Some("completed")
                 {
+                    crate::chat_stats::record(started.elapsed(), usage, used, window);
                     Ok(answer)
                 } else {
                     Err(failure_reason(event.pointer("/params/turn/error")))
@@ -1000,6 +1031,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_usage_keeps_the_latest_total_and_last_context_of_this_turn() {
+        let snapshot = |id: &str, n: u64| {
+            json!({"method":"thread/tokenUsage/updated","params":{"turnId":id,
+            "tokenUsage":{"last":{"totalTokens":15},"modelContextWindow":100,
+            "total":{"inputTokens":n,"outputTokens":12,"cachedInputTokens":9,"reasoningOutputTokens":4}}}})
+        };
+        let input = [
+            snapshot("t", 10),
+            snapshot("t", 20),
+            snapshot("other", 90),
+            json!({"method":"item/agentMessage/delta","params":{"turnId":"t","delta":"ok"}}),
+            json!({"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}),
+        ]
+        .map(|v| format!("{v}\n"))
+        .concat();
+        let response = crate::chat_stats::capture(async {
+            let reply = Connection::new(BufReader::new(input.as_bytes()), tokio::io::sink())
+                .finish_turn("t", std::time::Instant::now())
+                .await
+                .unwrap();
+            crate::chat::ChatResponse {
+                session_id: "s".into(),
+                reply,
+                tools_used: vec![],
+                error: None,
+            }
+        })
+        .await;
+        let stats = json!(response.stats);
+        assert_eq!(stats["usage"]["inputTokens"], 20);
+        assert_eq!(stats["usage"]["reasoningTokens"], 4);
+        assert!(stats["usage"]["firstTokenMs"].is_number());
+        assert_eq!(stats["usedTokens"], 15);
+        assert_eq!(stats["windowTokens"], 100);
+        assert_eq!(stats["estimated"], false);
+    }
+
+    #[tokio::test]
     async fn a_failed_turn_names_the_kind_of_error_in_fixed_words() {
         let failed = |info: &str| {
             format!(
@@ -1010,7 +1079,7 @@ mod tests {
             let input = failed(info).into_bytes();
             async move {
                 Connection::new(BufReader::new(&input[..]), tokio::io::sink())
-                    .finish_turn("t")
+                    .finish_turn("t", std::time::Instant::now())
                     .await
                     .unwrap_err()
             }
@@ -1050,7 +1119,10 @@ mod tests {
         let input = b"{\"method\":\"item/started\",\"params\":{\"turnId\":\"t\",\"item\":{\"type\":\"commandExecution\"}}}\n";
         let mut connection = Connection::new(BufReader::new(&input[..]), tokio::io::sink());
         assert_eq!(
-            connection.finish_turn("t").await.unwrap_err(),
+            connection
+                .finish_turn("t", std::time::Instant::now())
+                .await
+                .unwrap_err(),
             "Codex försökte använda ett eget verktyg; körningen avbröts"
         );
     }

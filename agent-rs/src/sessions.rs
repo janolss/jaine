@@ -12,6 +12,10 @@ pub enum TurnRole {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatTurn {
+    #[serde(default, rename = "createdAt", skip_serializing_if = "Option::is_none")]
+    pub(crate) created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stats: Option<crate::chat_stats::ChatTurnStats>,
     pub role: TurnRole,
     pub content: String,
 }
@@ -790,7 +794,10 @@ pub fn clear_copilot_config(id: &str, repository_id: &str) -> Result<bool, Strin
 }
 pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<(), String> {
     let saved = crate::saved_chats::recorder();
+    let (created_at, stats) = crate::chat_stats::metadata(&role);
     let turn = ChatTurn {
+        created_at,
+        stats,
         role,
         content: content.to_owned(),
     };
@@ -803,8 +810,8 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
             return Err("session history is full; start a new session".to_string());
         }
         rec.turns.push(ChatTurn {
-            role: turn.role.clone(),
             content: trim_content(&turn.content),
+            ..turn.clone()
         });
         if rec.turns.len() > MAX_TURNS {
             let oldest = rec.turns.remove(0);
@@ -826,8 +833,8 @@ pub fn seed_session_turns(id: &str, turns: &[ChatTurn]) -> Result<(), String> {
         record.turns = turns[turns.len().saturating_sub(CONTEXT_TURNS)..]
             .iter()
             .map(|turn| ChatTurn {
-                role: turn.role.clone(),
                 content: trim_content(&turn.content),
+                ..turn.clone()
             })
             .collect();
         record.touch();
@@ -1099,6 +1106,8 @@ mod tests {
         bound.repository_id = Some(repo.into());
         bound.repository_unbound = false;
         bound.turns.push(ChatTurn {
+            created_at: None,
+            stats: None,
             role: TurnRole::User,
             content: "private".into(),
         });
@@ -1953,11 +1962,15 @@ mod persistence_tests {
             if !marker {
                 for _ in 0..16 {
                     record.turns.push(ChatTurn {
+                        created_at: None,
+                        stats: None,
                         role: TurnRole::User,
                         content: "synthetic".into(),
                     });
                 }
                 record.archived_turns.push(ChatTurn {
+                    created_at: None,
+                    stats: None,
                     role: TurnRole::User,
                     content: "older".into(),
                 });
@@ -1991,6 +2004,8 @@ mod persistence_tests {
         record.repository_unbound = false;
         for i in 0..16 {
             record.turns.push(ChatTurn {
+                created_at: None,
+                stats: None,
                 role: TurnRole::User,
                 content: format!("old {i}"),
             });
@@ -2024,6 +2039,8 @@ mod persistence_tests {
         });
         let mut turn = empty.clone();
         turn.turns.push(ChatTurn {
+            created_at: None,
+            stats: None,
             role: TurnRole::User,
             content: "old".into(),
         });
@@ -2062,6 +2079,8 @@ mod persistence_tests {
         let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
         let mut record = SessionRecord::new();
         record.turns.push(ChatTurn {
+            created_at: None,
+            stats: None,
             role: TurnRole::User,
             content: "old".into(),
         });
@@ -2083,6 +2102,8 @@ mod persistence_tests {
         let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
         let mut record = SessionRecord::new();
         record.archived_turns.push(ChatTurn {
+            created_at: None,
+            stats: None,
             role: TurnRole::User,
             content: "synthetic".into(),
         });

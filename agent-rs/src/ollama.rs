@@ -452,7 +452,10 @@ impl LlmProvider for OllamaClient {
     }
 
     async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, OllamaError> {
-        let result = self.post_chat(&self.request(messages, tools)).await;
+        let request = self.request(messages, tools);
+        let sent = Instant::now();
+        let result = self.post_chat(&request).await;
+        self.chat_stats(&result, sent.elapsed()).await;
         self.log_call(&result, None);
         result.map(ChatResponse::into_message)
     }
@@ -541,6 +544,7 @@ impl LlmProvider for OllamaClient {
         let mut request = self.request(messages, tools);
         request["stream"] = true.into();
         let started = crate::timing::Timing::start();
+        let sent = Instant::now();
         let mut first_answer = None;
         let result = self
             .stream_chat(&request, |written| {
@@ -550,6 +554,7 @@ impl LlmProvider for OllamaClient {
                 watch(written);
             })
             .await;
+        self.chat_stats(&result, sent.elapsed()).await;
         self.log_call(&result, first_answer);
         result.map(ChatResponse::into_message)
     }
@@ -733,6 +738,27 @@ impl OllamaClient {
         request
     }
 
+    async fn chat_stats(&self, result: &Result<ChatResponse, OllamaError>, elapsed: Duration) {
+        let Ok(reply) = result else { return };
+        if !crate::chat_stats::active() {
+            return;
+        }
+        let mut usage = reply.usage.stats();
+        usage.first_token_ms = reply.first_token_ms.map(|n| n as f64);
+
+        // Only the loaded runner knows its actual context size. Never load a model to ask.
+        let window = if crate::chat_stats::needs_window() {
+            tokio::time::timeout(Duration::from_millis(250), self.get_json("/api/ps"))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| listed(&v, &self.model())?["context_length"].as_u64())
+        } else {
+            None
+        };
+        crate::chat_stats::record(elapsed, usage, None, window);
+    }
+
     fn log_call(&self, result: &Result<ChatResponse, OllamaError>, first_answer_ms: Option<u128>) {
         let reply = result.as_ref().ok();
         let usage = reply.map(|reply| &reply.usage);
@@ -844,14 +870,15 @@ impl OllamaClient {
             Some((_, timeout)) => builder.timeout(timeout).build()?,
             None => builder.build()?,
         };
-        if let Some((observe, _)) = observed
-            && let Some(bytes) = wire_request.body().and_then(reqwest::Body::as_bytes)
-        {
-            observe(InferenceEvent::RequestBody { bytes: bytes.len() });
-            observe(InferenceEvent::Prompt(PromptFingerprint::of(
-                "ollama /api/chat",
-                request,
-            )));
+        if let Some(bytes) = wire_request.body().and_then(reqwest::Body::as_bytes) {
+            crate::chat_stats::request_bytes(bytes.len());
+            if let Some((observe, _)) = observed {
+                observe(InferenceEvent::RequestBody { bytes: bytes.len() });
+                observe(InferenceEvent::Prompt(PromptFingerprint::of(
+                    "ollama /api/chat",
+                    request,
+                )));
+            }
         }
         let full_log = observed.is_none() || crate::debuglog::full();
         if full_log && crate::debuglog::enabled() {
@@ -954,6 +981,37 @@ mod inference_tests {
     use axum::{Router, body::Bytes, routing::post};
 
     use super::*;
+
+    #[tokio::test]
+    async fn chat_uses_loaded_context_and_stream_metrics() {
+        let server=crate::integration_tests::serve(Router::new()
+            .route("/api/ps",axum::routing::get(|| async {axum::Json(json!({"models":[{"name":"test-model","context_length":4096}]}))}))
+            .route("/api/chat",post(||async {axum::Json(json!({"done":true,"message":{"role":"assistant","content":"Hej"},
+                "prompt_eval_count":30,"eval_count":3,"done_reason":"length","eval_duration":123000000}))}))).await;
+        let mut config = crate::integration_tests::test_config(&server.url, 2000, true, 1);
+        config.ollama_base_url = server.url.clone();
+        let client = OllamaClient::new(&config).unwrap();
+        let response = crate::chat_stats::capture(async {
+            let message = client
+                .send_watched(&[Message::new("user", "Hej")], &json!([]), &|_| {})
+                .await
+                .unwrap();
+            crate::chat::ChatResponse {
+                session_id: "s".into(),
+                reply: message.content,
+                tools_used: vec![],
+                error: None,
+            }
+        })
+        .await;
+        let stats = json!(response.stats);
+        assert_eq!(stats["windowTokens"], 4096);
+        assert_eq!(stats["usedTokens"], 33);
+        assert_eq!(stats["estimated"], true);
+        assert_eq!(stats["usage"]["finishReason"], "length");
+        assert_eq!(stats["usage"]["decodeNs"], 123000000);
+        assert!(stats["usage"]["firstTokenMs"].is_number());
+    }
 
     #[tokio::test]
     async fn observed_request_measures_the_ollama_body_with_multibyte_text() {

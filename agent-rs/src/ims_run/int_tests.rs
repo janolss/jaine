@@ -355,6 +355,7 @@ async fn live_prepare_phase_with_ollama_and_modelm8() {
                 area: None,
                 new_repository: None,
                 languages: vec![],
+                options: Vec::new(),
             },
             "preparation_review",
         );
@@ -373,6 +374,7 @@ async fn live_prepare_phase_with_ollama_and_modelm8() {
                 area: None,
                 new_repository: None,
                 languages: vec![],
+                options: Vec::new(),
             },
             "pilot_write",
         );

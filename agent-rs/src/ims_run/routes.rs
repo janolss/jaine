@@ -314,6 +314,33 @@ pub(crate) async fn get(
     }
 }
 
+/// Totals and times for a run.
+pub(crate) async fn statistics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(run_id): ApiPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = visible_run(&state, &engine, &run_id).await {
+        return response;
+    }
+    let store = engine.store.clone();
+    match tokio::task::spawn_blocking(move || store.statistics(&run_id)).await {
+        Ok(Ok(statistics)) => respond(StatusCode::OK, statistics),
+        Ok(Err(error)) => error_response(error, None),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Run storage failed"}),
+        ),
+    }
+}
+
 /// What the delivery review would be refused for now, all at once, without asking for one.
 pub(crate) async fn delivery_check(
     State(state): State<Arc<AppState>>,

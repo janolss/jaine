@@ -190,6 +190,7 @@ fn pilot_write_requires_current_preparation_approval() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     assert!(
         store
@@ -205,6 +206,7 @@ fn pilot_write_requires_current_preparation_approval() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let decision = store
         .request_decision_with_identity(
@@ -279,6 +281,7 @@ fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
         area: None,
         new_repository: Some(new),
         languages: vec!["sv_SE".into()],
+        options: Vec::new(),
     };
     let decision = store
         .request_decision_with_identity(&run.run_id, epoch, &both, None, Some("preparation_review"))
@@ -301,6 +304,7 @@ fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     store
         .request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write"))
@@ -344,6 +348,7 @@ fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let prep = store
         .request_decision_with_identity(&run.run_id, epoch, &prep, None, Some("preparation_review"))
@@ -365,6 +370,7 @@ fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let pilot = store
         .request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write"))
@@ -378,6 +384,46 @@ fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
     store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
     (store, run.run_id, epoch)
+}
+
+#[test]
+fn a_preparation_review_is_refused_once_the_build_is_approved() {
+    let (store, run, epoch) = approved_pilot("late-preparation");
+    let evidence: Vec<String> = store
+        .view(&run)
+        .unwrap()
+        .unwrap()
+        .plan_items
+        .into_iter()
+        .filter(|item| ["sources", "register", "preparation"].contains(&item.id.as_str()))
+        .filter_map(|item| item.artifact_id)
+        .collect();
+    let review = DecisionRequest {
+        title: "test".into(),
+        summary: "Test".into(),
+        evidence,
+        repository_id: None,
+        classes: vec![],
+        area: None,
+        new_repository: None,
+        languages: vec![],
+        options: Vec::new(),
+    };
+    let ask = |epoch| {
+        store.request_decision_with_identity(&run, epoch, &review, None, Some("preparation_review"))
+    };
+    // Before the build is approved it may be asked again.
+    let first = ask(epoch).unwrap();
+    let mut approve = cmd(
+        "again",
+        store.view(&run).unwrap().unwrap().revision,
+        CommandKind::Approve,
+    );
+    approve.decision_id = Some(first.decision_id.clone());
+    store.command(&run, &approve).unwrap();
+    store.call_it_a_build_write(&first.decision_id);
+    let refused = ask(store.current_epoch(&run).unwrap()).unwrap_err();
+    assert!(format!("{refused:?}").contains("do not ask for a preparation review again"));
 }
 
 #[test]
@@ -396,6 +442,7 @@ fn a_kind_change_is_applied_when_the_user_approves_and_keeps_the_write_mandate()
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let ask = |epoch, item: &str, kind: &str| {
         store.request_decision_traced(
@@ -557,6 +604,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let decision = store
         .request_decision_with_identity(
@@ -584,6 +632,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let decision = store
         .request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write"))
@@ -867,6 +916,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let symbol = "77777777-7777-4777-8777-777777777777";
     let titles = |value: serde_json::Value| make("update_titles", ToolClass::Modify, value);
@@ -1012,6 +1062,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let review = store
         .request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review"))
@@ -1037,6 +1088,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     assert!(
         store
@@ -1057,6 +1109,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let build = store
         .request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write"))
@@ -1105,6 +1158,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let review = store
         .request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review"))
@@ -1130,6 +1184,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let build = store
         .request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write"))
@@ -1230,6 +1285,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     assert!(
         store
@@ -1286,6 +1342,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     store
         .record_document_review(&run.run_id, epoch, false, 1, 2)
@@ -1383,6 +1440,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let more = store
         .request_decision_with_identity(&run.run_id, epoch, &more, None, Some("build_write"))
@@ -1441,6 +1499,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let review = store
         .request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review"))
@@ -1518,6 +1577,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     assert!(
         store
@@ -1591,6 +1651,7 @@ fn running(store: &Store, repo: &str) -> (String, i64) {
                 area: Some("Sälj".into()),
                 new_repository: None,
                 languages: vec![],
+                options: Vec::new(),
             },
         )
         .unwrap();
@@ -2004,6 +2065,7 @@ fn a_decision_survives_restart_and_is_bound_to_the_run() {
                     area: None,
                     new_repository: None,
                     languages: vec![],
+                    options: Vec::new(),
                 },
             )
             .unwrap();
@@ -2051,6 +2113,7 @@ fn only_one_run_may_reserve_a_repository() {
             area: None,
             new_repository: None,
             languages: vec![],
+            options: Vec::new(),
         },
     );
     assert_eq!(denied, Err(StoreError::Reserved(first)));
@@ -2076,6 +2139,7 @@ async fn request_changes_cannot_grant_a_first_mandate() {
                 area: Some("Sälj".into()),
                 new_repository: None,
                 languages: vec![],
+                options: Vec::new(),
             },
         )
         .unwrap();
@@ -2109,6 +2173,43 @@ async fn request_changes_cannot_grant_a_first_mandate() {
 }
 
 #[tokio::test]
+async fn declining_a_new_question_in_the_same_repository_keeps_the_mandate() {
+    let store = store();
+    let (run, epoch) = running(&store, REPO);
+    let ask = |epoch| {
+        store
+            .request_decision(
+                &run,
+                epoch,
+                &DecisionRequest {
+                    title: "Layout".into(),
+                    summary: "Vilken layout?".into(),
+                    evidence: vec![],
+                    repository_id: Some(REPO.into()),
+                    classes: vec![ToolClass::Create, ToolClass::Modify],
+                    area: None,
+                    new_repository: None,
+                    languages: vec![],
+                    options: Vec::new(),
+                },
+            )
+            .unwrap()
+    };
+    let before = store.view(&run).unwrap().unwrap().mandate.unwrap();
+    let decision = ask(epoch);
+    let mut change = cmd(
+        "layout",
+        store.view(&run).unwrap().unwrap().revision,
+        CommandKind::RequestChanges,
+    );
+    change.decision_id = Some(decision.decision_id);
+    change.note = Some("Ta layout B".into());
+    let after = store.command(&run, &change).unwrap().run.mandate.unwrap();
+    assert!(!after.revision_only);
+    assert_eq!(after.classes, before.classes);
+}
+
+#[tokio::test]
 async fn repository_change_requires_new_decision_and_moves_reservation() {
     let store = store();
     let backend = Mock::new(Mode::Ok);
@@ -2122,6 +2223,7 @@ async fn repository_change_requires_new_decision_and_moves_reservation() {
         area: None,
         new_repository: None,
         languages: vec![],
+        options: Vec::new(),
     };
     let identity = RepositoryIdentity {
         id: OTHER.into(),
@@ -2256,6 +2358,17 @@ fn events_follow_a_cursor_and_report_a_gap() {
 }
 
 #[test]
+fn statistics_are_read_from_the_events_of_a_run() {
+    let store = store();
+    let (run, _) = running(&store, REPO);
+    let stats = store.statistics(&run).unwrap();
+    assert_eq!(stats["totals"]["modelCalls"], 0);
+    assert!(stats["totals"]["averageCallSeconds"].is_null());
+    assert_eq!(stats["phases"]["build"]["tokensOut"], 0);
+    assert!(store.statistics("no-such-run").is_err());
+}
+
+#[test]
 fn a_replaced_worker_cannot_report() {
     let store = store();
     let (run, epoch) = running(&store, REPO);
@@ -2303,6 +2416,7 @@ impl engine::AgentFactory for Scripted {
                             area: Some("Sälj".into()),
                             new_repository: None,
                             languages: vec![],
+                            options: Vec::new(),
                         },
                     );
                 }
@@ -2460,6 +2574,7 @@ async fn generate_ims_fixtures() {
                 area: Some("Sälj".into()),
                 new_repository: None,
                 languages: vec![],
+                options: Vec::new(),
             },
         )
         .unwrap();
@@ -3752,6 +3867,7 @@ pub(crate) mod agent_loop {
             area: None,
             new_repository: None,
             languages: vec![],
+            options: Vec::new(),
         };
         let decision = store
             .request_decision_with_identity(&run, epoch, &review, None, None)
@@ -3814,6 +3930,42 @@ pub(crate) mod agent_loop {
             provider.models.lock().unwrap().as_slice(),
             ["bigger".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn text_after_a_json_artifact_is_saved_and_pointed_out() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, epoch) = running(&store, REPO);
+        let content = "{\"processes\": []}\n\n## Nivå två\n- {\"id\": \"a\"}";
+        let provider = Provider::new(vec![
+            vec![(
+                "ims_save_artifact",
+                json!({"name":"process-register", "kind":"evidence", "content": content}),
+            )],
+            vec![("ims_complete", json!({"summary": "Klart"}))],
+        ]);
+        run_drive(
+            &store,
+            &backend,
+            &provider,
+            &job(&store, &run, epoch, RunMode::Continue),
+        )
+        .await;
+        assert_eq!(
+            store
+                .artifact_by_name(&run, "process-register")
+                .unwrap()
+                .unwrap()
+                .1,
+            content
+        );
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert!(
+            heard.contains("not valid JSON: trailing characters at line 3 column 1"),
+            "{heard}"
+        );
+        assert!(heard.contains("## Nivå två"), "{heard}");
     }
 
     #[tokio::test]
@@ -4273,6 +4425,7 @@ pub(crate) mod agent_loop {
             area: None,
             new_repository: None,
             languages: vec!["sv_SE".into(), "de_DE".into()],
+            options: Vec::new(),
         };
         store
             .request_decision_with_identity(&run, epoch, &request, None, None)
@@ -4348,6 +4501,7 @@ pub(crate) mod agent_loop {
             area: None,
             new_repository: None,
             languages: vec!["sv_SE".into(), "en_GB".into()],
+            options: Vec::new(),
         };
         store
             .request_decision_with_identity(&run, epoch, &review, None, Some("preparation_review"))
@@ -5110,6 +5264,7 @@ fn a_run_holds_its_local_model_while_it_works_and_for_a_while_when_it_waits() {
                 area: None,
                 new_repository: None,
                 languages: vec![],
+                options: Vec::new(),
             },
         )
         .unwrap();
@@ -5204,6 +5359,7 @@ pub(crate) mod provisioning {
                         secondary_locale: None,
                     }),
                     languages: vec![],
+                    options: Vec::new(),
                 },
             )
             .unwrap();
@@ -5587,6 +5743,7 @@ mod delivery_after_build {
             area: None,
             new_repository: None,
             languages: vec![],
+            options: Vec::new(),
         }
     }
 
@@ -5908,4 +6065,105 @@ mod delivery_after_build {
             "min fil"
         );
     }
+}
+
+#[test]
+fn a_result_read_again_is_counted_so_the_model_can_be_told_to_stop() {
+    use super::agent::count_read;
+    assert_eq!(count_read("run-x", "result-1"), 1);
+    assert_eq!(count_read("run-x", "result-2"), 1);
+    assert_eq!(count_read("run-x", "result-1"), 2);
+    assert_eq!(count_read("run-y", "result-1"), 1);
+}
+
+#[test]
+fn the_choices_of_a_decision_reach_the_user_with_their_consequences() {
+    let request = DecisionRequest {
+        title: "Sales".into(),
+        summary: "Hur ska de tre flödena nås?".into(),
+        evidence: Vec::new(),
+        repository_id: None,
+        classes: Vec::new(),
+        area: None,
+        new_repository: None,
+        languages: Vec::new(),
+        options: vec![
+            super::DecisionOption {
+                label: "Lägg till tre rutor".into(),
+                consequence: "De går att nå.".into(),
+            },
+            super::DecisionOption {
+                label: "Lämna dem utanför".into(),
+                consequence: "De är onåbara.".into(),
+            },
+        ],
+    };
+    let json = serde_json::to_value(&request).unwrap();
+    assert_eq!(json["options"][1]["label"], "Lämna dem utanför");
+    let back: DecisionRequest = serde_json::from_value(json).unwrap();
+    assert_eq!(back.options.len(), 2);
+    let old: DecisionRequest =
+        serde_json::from_value(serde_json::json!({"title": "t", "summary": "s"})).unwrap();
+    assert!(old.options.is_empty());
+}
+
+#[test]
+fn a_coverage_answer_with_only_the_failing_rows_is_recorded_when_the_counts_add_up() {
+    let a = "44444444-4444-4444-8444-444444444444";
+    let b = "55555555-5555-4555-8555-555555555555";
+    let expected = json!([{"title":"A"},{"title":"B"},{"title":"C"}]);
+    let all_pass = json!({"data":{"failingOnly":true,"allPass":true,"total":3,"passCount":3,"rows":[],"matchedModelIds":[a,b]}});
+    assert_eq!(
+        super::agent::process_coverage_of(&all_pass, &expected, a),
+        Some((3, vec![a.to_owned(), b.to_owned()], true))
+    );
+    let one_fails = json!({"data":{"failingOnly":true,"allPass":false,"total":3,"passCount":2,"matchedModelIds":[a],
+        "rows":[{"expected":{"title":"C"},"pass":false,"covered":false,"reachableFromRoot":false,"matches":[]}]}});
+    let (_, _, passed) = super::agent::process_coverage_of(&one_fails, &expected, a).unwrap();
+    assert!(!passed);
+    // Counts that do not add up, a row that was not asked for, or a pass claimed with a
+    // failing row are not recorded.
+    let mut wrong_count = one_fails.clone();
+    wrong_count["data"]["passCount"] = json!(3);
+    assert!(super::agent::process_coverage_of(&wrong_count, &expected, a).is_none());
+    let mut foreign = one_fails.clone();
+    foreign["data"]["rows"][0]["expected"] = json!({"title":"Z"});
+    assert!(super::agent::process_coverage_of(&foreign, &expected, a).is_none());
+    let mut claims_pass = one_fails.clone();
+    claims_pass["data"]["allPass"] = json!(true);
+    assert!(super::agent::process_coverage_of(&claims_pass, &expected, a).is_none());
+}
+
+#[test]
+fn evidence_recorded_as_the_work_notes_stays_current_when_the_notes_are_saved_again() {
+    let store = store();
+    let (run, _) = store
+        .create_run(PROJECT, "notes-evidence", "m1", "ims-plan-v3", &agent())
+        .unwrap();
+    let epoch = store.claim(&run.run_id).unwrap();
+    let notes = store
+        .save_artifact(
+            &run.run_id,
+            epoch,
+            "work-notes",
+            "notes",
+            "första",
+            &json!([]),
+        )
+        .unwrap();
+    store
+        .record_plan_evidence(&run.run_id, epoch, "sources", &notes.artifact_id)
+        .unwrap();
+    store
+        .save_artifact(
+            &run.run_id,
+            epoch,
+            "work-notes",
+            "notes",
+            "andra",
+            &json!([]),
+        )
+        .unwrap();
+    let view = store.view(&run.run_id).unwrap().unwrap();
+    assert_eq!(view.plan_items[0].status, "done");
 }

@@ -97,6 +97,11 @@ let initialEventsLoaded = false;
 let startedAt = Date.now();
 let startInitialized = false;
 let lastTool = null;
+// The heading is the model's own words and it may forget to report. After a few tool calls
+// without a new report, what it is doing is shown under the heading too.
+const STALE_AFTER_TOOLS = 3;
+let toolsSinceReport = 0;
+let working = null;
 let legacyModelWait = null;
 let modelLoad = 0;
 let pendingCreate = null;
@@ -106,6 +111,7 @@ let selectionToken = null;
 let pendingMessage = null;
 let sendingMessage = false;
 let targetDecisionId = null;
+let renderedOptionsKey = null;
 let targetRepository = null;
 let targetRepositoryError = "";
 let stateEvents = [];
@@ -173,8 +179,46 @@ const PHASES_INFO = {
   build: ["Bygg resterande processer", "Bygg resterande processer: processerna byggs en i taget", "Varje process byggs och granskas i 2c8 med utgångspunkt i den pilot du godkände som mall."],
   delivery: ["Godkänn leverans", "Godkänn leverans: slutkontroll och godkännande", "Helheten kontrolleras (språk, dokumentlänkar, navigation och täckning) och du godkänner leveransen."],
 };
+// What a yes answers, by what the run asks for.
+const APPROVE_TEXT = {
+  preparation_review: ["Ja, förberedelsen stämmer", "Ja betyder att underlaget och processregistret är rätt och att körningen får gå vidare."],
+  pilot_write: ["Ja, bygg pilotprocessen", "Ja betyder att körningen får skriva pilotprocessen i målrepot."],
+  pilot_review: ["Ja, piloten är bra", "Ja betyder att pilotprocessen blir mallen för resten."],
+  build_write: ["Ja, tillåt ändringen i 2c8", "Ja betyder att körningen får göra den ändring i målrepot som frågan ovan beskriver."],
+  delivery_review: ["Ja, godkänn leveransen", "Ja betyder att helheten är godkänd och körningen avslutas."],
+};
 function clock(at) {
   return Number.isSafeInteger(at) ? new Date(at).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" }) : "";
+}
+
+const TOOL_WORK = {
+  ims_source_list: "Går igenom källistan",
+  ims_source_search: "Söker i källorna",
+  ims_source_read: "Läser en källa",
+  ims_flow_inventory: "Noterar flödena i ett dokument",
+  ims_save_artifact: "Sparar ett underlag",
+  ims_read_artifact: "Läser ett underlag",
+  ims_record_plan_item: "Registrerar ett underlag",
+  ims_record_model: "Noterar en modell",
+  ims_work_item: "Arbetar med arbetslistan",
+  ims_request_decision: "Förbereder ett beslut",
+  get_methodology: "Läser metoden",
+  propose_model_from_text: "Tar fram ett modellförslag",
+  apply_model_proposal: "Skapar modellen i 2c8",
+  create_process_model: "Skapar en modell i 2c8",
+  create_process_map: "Skapar en processkarta i 2c8",
+  review_process_model: "Granskar en modell",
+  update_titles: "Uppdaterar titlar i 2c8",
+  link_document: "Länkar ett dokument",
+};
+
+function showWork() {
+  const stale = working && toolsSinceReport >= STALE_AFTER_TOOLS
+    && ["running", "reconciling", "stopping"].includes(run.state);
+  $("step-now").hidden = !stale;
+  $("step-now").textContent = stale
+    ? TOOL_WORK[working] || `Använder verktyget ${working}`
+    : "";
 }
 function showPhases() {
   const phases = Array.isArray(run.phases) ? run.phases.filter(phase => PHASES_INFO[phase.id]) : [];
@@ -219,6 +263,69 @@ function showPhases() {
   }));
 }
 
+// Totals for a finished run: what the model did and where the time went.
+let statisticsFor = null;
+const swedish = new Intl.NumberFormat("sv-SE");
+function duration(ms) {
+  if (!Number.isFinite(ms)) return "–";
+  const minutes = Math.round(ms / 60000);
+  if (minutes < 1) return `${Math.round(ms / 1000)} s`;
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, "0")} min`;
+}
+const STATISTICS_COLUMNS = [["totals", "Totalt"], ["prepare", "Förberedelse"], ["pilot", "Pilot"], ["build", "Bygge"]];
+const STATISTICS_ROWS = [
+  ["Modellanrop", s => `${swedish.format(s.modelCalls)}${s.failedCalls ? ` (${s.failedCalls} misslyckade)` : ""}`],
+  ["Tokens in", s => swedish.format(s.tokensIn)],
+  ["  varav från cache", s => swedish.format(s.tokensCached)],
+  ["Tokens ut", s => swedish.format(s.tokensOut)],
+  ["Snittid per anrop", s => (s.averageCallSeconds === null ? "–" : `${String(s.averageCallSeconds).replace(".", ",")} s`)],
+  ["Tokens/sek, läsa in", s => (s.prefillTokensPerSecond === null ? "–" : swedish.format(s.prefillTokensPerSecond))],
+  ["Tokens/sek, generera", s => (s.generationTokensPerSecond === null ? "–" : swedish.format(s.generationTokensPerSecond))],
+  ["Verktygsanrop", s => swedish.format(s.toolCalls)],
+  ["AI-credits (Copilot)", s => (s.aiCredits === null || s.aiCredits === undefined ? "–" : swedish.format(s.aiCredits))],
+  ["Modellfaktor (Copilot)", s => (s.modelFactor === null || s.modelFactor === undefined ? "–" : swedish.format(s.modelFactor))],
+  ["Aktiv tid: modellen", s => duration(s.modelMs)],
+  ["Aktiv tid: verktyg", s => duration(s.toolMs)],
+  ["Väntat på ditt beslut", s => duration(s.userWaitMs)],
+  ["Stopp eller fel", s => duration(s.stoppedMs)],
+  ["Summa tid", s => duration(s.elapsedMs)],
+];
+function showStatistics(stats) {
+  const cell = (tag, text) => {
+    const item = document.createElement(tag);
+    item.textContent = text;
+    return item;
+  };
+  const row = (label, values) => {
+    const tr = document.createElement("tr");
+    tr.append(cell("th", label), ...values.map(value => cell("td", value)));
+    return tr;
+  };
+  const rows = [row("", STATISTICS_COLUMNS.map(([, name]) => name))];
+  for (const [label, format] of STATISTICS_ROWS) {
+    rows.push(row(label, STATISTICS_COLUMNS.map(([key]) => {
+      const sums = key === "totals" ? stats.totals : stats.phases?.[key];
+      return sums ? format(sums) : "–";
+    })));
+  }
+  rows.push(row("Klocktid, första till sista händelsen", [duration(stats.totals.clockMs), "", "", ""]));
+  rows.push(row("Övrig tid (egen bearbetning, glapp)", [duration(stats.totals.otherMs), "", "", ""]));
+  $("statistics-table").replaceChildren(...rows);
+  $("statistics-note").textContent = "Aktiv tid är modellens anrop och verktygen. Väntan är tiden från att ett beslut begärs till att du svarar. Faserna följer vilken fas varje modellanrop gjordes i.";
+  $("statistics").hidden = false;
+}
+async function loadStatistics() {
+  if (!run || run.state !== "completed" || statisticsFor === run.runId) return;
+  const wanted = run.runId;
+  statisticsFor = wanted;
+  try {
+    const stats = await request(`/v1/ims/runs/${encodeURIComponent(wanted)}/statistics`);
+    if (run?.runId === wanted) showStatistics(stats);
+  } catch {
+    // The numbers are an extra; the finished run does not depend on them.
+    if (statisticsFor === wanted) statisticsFor = null;
+  }
+}
 function render(snapshot) {
   if (!snapshot || !Number.isSafeInteger(snapshot.revision) || !Number.isSafeInteger(snapshot.eventSeq)) {
     throw new Error("Ogiltig körningsbild från servern");
@@ -233,7 +340,10 @@ function render(snapshot) {
   if (run.agent) $("state").title = [run.agent.provider, run.agent.model, run.agent.reasoningEffort].filter(Boolean).join(" · ");
   showRunReasoning();
   showPhases();
+  if (run.state !== "completed") $("statistics").hidden = true;
+  loadStatistics();
   $("step").textContent = fieldText(run.step) || "Förbereder nästa steg";
+  showWork();
   const active = ["queued", "running", "stopping", "reconciling"].includes(run.state);
   $("progress").hidden = !active;
   if (!startInitialized && Number.isSafeInteger(run.createdAt)) {
@@ -287,6 +397,8 @@ function render(snapshot) {
   const decision = run.pendingDecision;
   if (targetDecisionId !== decision?.decisionId) {
     targetDecisionId = decision?.decisionId || null;
+    renderedOptionsKey = null;
+    $("decision-note").value = "";
     targetRepository = null;
     targetRepositoryError = "";
   }
@@ -333,7 +445,42 @@ function render(snapshot) {
     if (decision.languages?.length && !decision.primaryLocale) {
       $("decision-policy").textContent += ` Språk: ${decision.languages.join(", ")}.`;
     }
-    $("approve").textContent = created ? "Godkänn och skapa repot" : "Godkänn";
+    const [approveLabel, approveMeaning] = created
+      ? ["Ja, skapa repot och godkänn", "Ja betyder att repot skapas i 2c8 och att du godkänner frågan ovan."]
+      : APPROVE_TEXT[decision.purpose] || ["Ja, godkänn", "Ja betyder att körningen får göra det som frågan ovan beskriver."];
+    const options = Array.isArray(decision.options) && decision.options.length >= 2 ? decision.options : [];
+    $("yes-no").hidden = options.length > 0;
+    $("decision-note-label").textContent = options.length ? "Eller skriv ett eget svar:" : "Om svaret är nej: vad ska göras annorlunda?";
+    $("request-changes").textContent = options.length ? "Skicka eget svar" : "Nej, gör så här i stället";
+    // Keep keyboard focus across polls while the same choices are displayed.
+    const container = $("decision-options");
+    const optionsKey = JSON.stringify(options);
+    if (renderedOptionsKey !== optionsKey) {
+      container.replaceChildren();
+      options.forEach((option, index) => {
+        const box = document.createElement("div");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = index === 0 ? "primary" : "quiet";
+        button.textContent = option.label;
+        button.onclick = () => chooseOption(index);
+        box.append(button);
+        if (option.consequence) {
+          const note = document.createElement("p");
+          note.className = "ims-muted";
+          note.textContent = option.consequence;
+          box.append(note);
+        }
+        container.append(box);
+      });
+      renderedOptionsKey = optionsKey;
+    }
+    options.forEach((_, index) => {
+      const button = container.children[index].children[0];
+      button.disabled = run.state !== "waitingForDecision" || (index === 0 && writes && !decision.repositoryId);
+    });
+    $("approve").textContent = approveLabel;
+    $("approve-meaning").textContent = `${approveMeaning} Nej betyder att körningen inte gör det och i stället följer det du skriver i rutan.`;
     $("approve").disabled = run.state !== "waitingForDecision" || (writes && !decision.repositoryId);
     $("request-changes").disabled = run.state !== "waitingForDecision";
   }
@@ -501,6 +648,17 @@ function appendEvents(events, notify) {
       lastTool = fieldText(event.data?.toolName || event.data?.tool);
       legacyModelWait = null;
     }
+    if (event.kind === "step.changed") {
+      toolsSinceReport = 0;
+    }
+    if (event.kind === "tool.started") {
+      const tool = fieldText(event.data?.toolName);
+      // Reporting a step and loading tools are no work of their own.
+      if (tool && tool !== "ims_report_step" && tool !== "ims_activate_tools") {
+        working = tool;
+        toolsSinceReport += 1;
+      }
+    }
     if (event.kind === "provider.waiting") legacyModelWait = { state: "waiting", startedAt: event.at };
     if (["provider.finished", "run.failed", "resume.requested", "stop.confirmed", "run.completed"].includes(event.kind)) {
       legacyModelWait = null;
@@ -573,9 +731,12 @@ async function command(name, extra = {}) {
       initialEventsLoaded = false;
       startInitialized = false;
       lastTool = null;
+      toolsSinceReport = 0;
+      working = null;
       legacyModelWait = null;
       $("artifact-detail").replaceChildren();
     }
+    if (name === "requestChanges" || name === "approve") $("decision-note").value = "";
     render(next);
     await refresh();
   } catch (error) {
@@ -628,6 +789,20 @@ $("fork").onclick = () => {
   if (!checkpoint) return;
   command("forkFromCheckpoint", { checkpointId: checkpoint.checkpointId || checkpoint.id });
 };
+// The first option is the one the permissions asked for belong to; any other is answered as
+// "do this instead".
+async function chooseOption(index) {
+  const snapshot = run;
+  const option = snapshot?.pendingDecision?.options?.[index];
+  if (!option) return;
+  if (index === 0) {
+    await loadDecisionRepository(snapshot, true);
+    if (run?.revision !== snapshot.revision) return;
+    await command("approve", { decisionId: snapshot.pendingDecision.decisionId, repositoryId: snapshot.pendingDecision.repositoryId });
+    return;
+  }
+  await command("requestChanges", { decisionId: snapshot.pendingDecision.decisionId, note: `Jag väljer: ${option.label}.${option.consequence ? ` ${option.consequence}` : ""}` });
+}
 $("approve").onclick = async () => {
   if ($("approve").disabled || !run?.pendingDecision) return;
   const snapshot = run;

@@ -42,7 +42,8 @@ CONFIRMED_TOOLS = {
     "delete_model", "delete_model_context", "delete_mt_document", "delete_relation",
     "delete_symbol", "execute_relation", "link_breakdown", "link_document",
     "link_documents_to_exclusive_model_symbol",
-    "lock_write_repository", "move_canvas_vertices", "place_in_swimlane",
+    "lock_write_repository", "merge_duplicate_documents", "merge_duplicate_objects",
+    "move_canvas_vertices", "place_in_swimlane",
     "retarget_vertex_symbol", "reuse_symbol", "run_ims_document_smoke",
     "set_activity_controls", "set_activity_performer",
     "set_activity_used_by", "set_step_io", "unlink_document", "unlock_write_repository",
@@ -353,19 +354,20 @@ def verify(distribution):
 
 
 # Classified ahead of the lock: in the next modelM8 release, not in the pinned one.
-UPCOMING_TOOLS = set()
+UPCOMING_TOOLS = {"find_duplicate_objects", "merge_duplicate_documents", "merge_duplicate_objects"}
 
 
 def verify_tool_policy(offered):
     source = (Path(__file__).resolve().parent.parent / "src" / "tools.rs").read_text("utf-8")
     listed = re.search(r"READ_ONLY_TOOL_NAMES: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
     reading = set(re.findall(r'"([a-z0-9_]+)"', listed.group(1)))
-    reading -= UPCOMING_TOOLS - offered
-    if reading & CONFIRMED_TOOLS or offered != reading | CONFIRMED_TOOLS:
+    # A tool that is classified here but not yet in the package may be missing from it.
+    classified = (reading | CONFIRMED_TOOLS) - (UPCOMING_TOOLS - offered)
+    if reading & CONFIRMED_TOOLS or offered != classified:
         raise RuntimeError(
             "Classify the packaged modelM8 tools. Unclassified: {}. Missing: {}. Both: {}".format(
-                sorted(offered - reading - CONFIRMED_TOOLS),
-                sorted((reading | CONFIRMED_TOOLS) - offered),
+                sorted(offered - classified),
+                sorted(classified - offered),
                 sorted(reading & CONFIRMED_TOOLS)))
 
 

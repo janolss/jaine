@@ -16,7 +16,11 @@ pub const CONSUME_TOOL_NAMES: &[&str] = &[
     "list_document_sources",
     "get_write_scope",
     "list_repository_items",
+    DUPLICATES_TOOL,
 ];
+
+/// Offered only when the modelM8 that answers has it; older releases do not.
+pub const DUPLICATES_TOOL: &str = "find_duplicate_objects";
 
 pub fn is_consume_tool(name: &str) -> bool {
     CONSUME_TOOL_NAMES.contains(&name)
@@ -99,6 +103,7 @@ pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
     "search_symbols",
     "validate_against_methodology",
     "validate_process_map_bridges",
+    "find_duplicate_objects",
     "verify_document_links",
     "verify_handoffs",
     "verify_process_coverage",
@@ -371,6 +376,23 @@ pub fn tools_json() -> serde_json::Value {
                         "documentType": { "type": "string", "description": "For documents: only this type" }
                     },
                     "required": ["repositoryId", "kind"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "find_duplicate_objects",
+                "description": "Find roles, applications, document objects and document links that have the same name in any language (case and spacing ignored). Lists each group with titles per language, where each member is placed and which to keep. Read-only. ok is false while any group exists.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repositoryId": { "type": "string" },
+                        "objectTypes": { "type": "array", "items": { "type": "string" }, "description": "Default: role, application, core_document" },
+                        "includeObjects": { "type": "boolean" },
+                        "includeDocumentLinks": { "type": "boolean" }
+                    },
+                    "required": ["repositoryId"]
                 }
             }
         }

@@ -1192,6 +1192,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
             {
                 let reply = "Vilken roll syftar du på? Ange rollen innan du frågar om dess uppgifter i processen.".to_string();
                 append_session_turn(session_id, TurnRole::User, &req.message)?;
+                crate::chat_stats::tools(tools_used.len());
                 append_session_turn(session_id, TurnRole::Assistant, &reply)?;
                 return Ok(ChatResponse {
                     session_id: session_id.into(),
@@ -1237,6 +1238,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
         }
     };
     append_session_turn(session_id, TurnRole::User, &req.message)?;
+    crate::chat_stats::tools(tools_used.len());
     append_session_turn(session_id, TurnRole::Assistant, &reply)?;
     Ok(ChatResponse {
         session_id: session_id.into(),

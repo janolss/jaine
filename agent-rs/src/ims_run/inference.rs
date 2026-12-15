@@ -820,6 +820,7 @@ mod tests {
                     area: None,
                     new_repository: None,
                     languages: vec![],
+                    options: Vec::new(),
                 },
             )
             .unwrap();

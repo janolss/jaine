@@ -1795,6 +1795,11 @@ impl Store {
     }
 
     #[cfg(test)]
+    pub(crate) fn call_it_a_build_write(&self, decision_id: &str) {
+        self.tx(|tx| Ok(tx.execute("UPDATE decisions SET request=json_set(request,'$.purpose','build_write') WHERE decision_id=?1", [decision_id])?)).unwrap();
+    }
+
+    #[cfg(test)]
     pub(crate) fn request_decision(
         &self,
         run_id: &str,
@@ -1910,6 +1915,7 @@ impl Store {
                 pilot_title: if purpose == Some("pilot_write") { Some(pilot_title(tx, row)?) } else { None },
                 title: clip(request.title.trim(), 200),
                 summary,
+                options: request.options.iter().take(4).map(|option| super::DecisionOption { label: clip(option.label.trim(), 120), consequence: clip(option.consequence.trim(), 300) }).collect(),
                 evidence: request.evidence.iter().take(50).map(|e| clip(e, 200)).collect(),
                 evidence_revision: row.revision + 1,
                 repository_id: request.repository_id.clone(),
@@ -3032,6 +3038,43 @@ impl Store {
         })
     }
 
+    /// Totals and times for a run, summed from its events and decisions.
+    pub(crate) fn statistics(&self, run_id: &str) -> Result<Value, StoreError> {
+        self.tx(|tx| {
+            load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            let events: Vec<super::statistics::Mark> = tx
+                .prepare(
+                    "SELECT at, kind, data FROM events WHERE run_id = ?1
+                       AND kind IN ('provider.finished','tool.started','tool.completed',
+                                    'stop.confirmed','run.failed','resume.requested','run.started','run.created','run.completed')
+                     ORDER BY seq",
+                )?
+                .query_map(params![run_id], |r| {
+                    let data: String = r.get(2)?;
+                    Ok(super::statistics::Mark {
+                        at: r.get(0)?,
+                        kind: r.get(1)?,
+                        data: serde_json::from_str(&data).unwrap_or(Value::Null),
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            let waits: Vec<super::statistics::Wait> = tx
+                .prepare(
+                    "SELECT json_extract(request,'$.purpose'), requested_at, resolved_at
+                       FROM decisions WHERE run_id = ?1",
+                )?
+                .query_map(params![run_id], |r| {
+                    Ok(super::statistics::Wait {
+                        purpose: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        from: r.get(1)?,
+                        to: r.get(2)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(super::statistics::compute(&events, &waits))
+        })
+    }
+
     pub(crate) fn decision_history(&self, run_id: &str) -> Result<Vec<Value>, StoreError> {
         self.tx(|tx| decisions_of(tx, run_id))
     }
@@ -3391,6 +3434,7 @@ fn validate_write_scope(
         area: decision.area,
         new_repository: None,
         languages: decision.languages,
+        options: Vec::new(),
     };
     validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| {
         let why = e.to_string();
@@ -4205,6 +4249,12 @@ fn validate_plan_decision(
     if writes && existing_pilot && row.repository_id.as_ref() != request.repository_id.as_ref() {
         return Err(StoreError::Invalid("the existing pilot belongs to a different repository; start a new run for another target".into()));
     }
+    // A later preparation review would take the build mandate away, whether answered yes or no.
+    if purpose == "preparation_review"
+        && tx.query_row("SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved' AND json_extract(request, '$.purpose')='build_write')", [&row.run_id], |r| r.get::<_, bool>(0))?
+    {
+        return Err(StoreError::Invalid("the preparation is approved and the build is under way: do not ask for a preparation review again. Go on with ims_work_item; if a write is refused for lack of a mandate, ask with purpose build_write".into()));
+    }
     let required = required_items(purpose)
         .ok_or_else(|| StoreError::Invalid("unknown decision purpose".into()))?;
     for id in required {
@@ -4338,6 +4388,8 @@ fn validate_forked_pilot(
     Ok(())
 }
 
+const WORK_NOTES: &str = "work-notes";
+
 fn plan_items(tx: &Transaction, row: &Row) -> Result<Vec<PlanItem>, StoreError> {
     if !matches!(
         row.instruction_version.as_str(),
@@ -4347,15 +4399,21 @@ fn plan_items(tx: &Transaction, row: &Row) -> Result<Vec<PlanItem>, StoreError> 
     }
     let mut items = Vec::with_capacity(PLAN_ITEMS.len());
     for (id, label) in PLAN_ITEMS {
-        let evidence: Option<(String, i64, i64)> = tx.query_row(
-            "SELECT a.artifact_id, a.version, (SELECT MAX(b.version) FROM artifacts b WHERE b.run_id=a.run_id AND b.name=a.name)
+        let evidence: Option<(String, i64, i64, String)> = tx.query_row(
+            "SELECT a.artifact_id, a.version, (SELECT MAX(b.version) FROM artifacts b WHERE b.run_id=a.run_id AND b.name=a.name), a.name
              FROM plan_evidence p JOIN artifacts a ON a.run_id=p.run_id AND a.artifact_id=p.artifact_id
              WHERE p.run_id=?1 AND p.item_id=?2",
-            params![row.run_id, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            params![row.run_id, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         ).optional()?;
         let (status, artifact_id, artifact_version) = match evidence {
-            Some((artifact_id, version, latest)) => (
-                if version == latest { "done" } else { "stale" },
+            // The work notes are kept up to date by the agent all through the run; a newer
+            // version of them says nothing about the evidence they were recorded as.
+            Some((artifact_id, version, latest, name)) => (
+                if version == latest || name == WORK_NOTES {
+                    "done"
+                } else {
+                    "stale"
+                },
                 Some(artifact_id),
                 Some(version),
             ),
@@ -4727,6 +4785,7 @@ fn approve(
             area: decision.area.clone(),
             new_repository: decision.new_repository.clone(),
             languages: decision.languages.clone(),
+            options: Vec::new(),
         };
         validate_plan_decision(tx, row, &request, decision.purpose.as_deref())?;
         validate_forked_pilot(tx, row, decision.purpose.as_deref())?;
@@ -4846,8 +4905,14 @@ fn request_changes(
         ));
     }
     // A request for changes never grants a new repository or new permissions.
-    // An existing approval may only be narrowed to revision of its own repository.
+    // An existing approval may only be narrowed to revision of its own repository. A new
+    // question about the repository the run already has permission for, such as a layout
+    // choice during the build, takes nothing away: the answer is no, the permission stays.
+    let same_repository = decision.repository_id.is_some()
+        && row.mandate.as_ref().map(|mandate| &mandate.repository_id)
+            == decision.repository_id.as_ref();
     if decision.kind_change.is_none()
+        && !same_repository
         && (row.instruction_version != "ims-plan-v3"
             || decision.purpose.as_deref() != Some("pilot_review"))
     {

@@ -580,6 +580,7 @@ fn stopped_reply(
             changed.join(", ")
         ));
     }
+    crate::chat_stats::tools(tools_used.len());
     append_session_turn(session_id, TurnRole::Assistant, &reply)?;
     Ok(ChatResponse {
         session_id: session_id.to_string(),
@@ -660,6 +661,251 @@ async fn model_title(
         .map(str::to_owned)
 }
 
+/// The result of a reading call as JSON, from its structured part or its text.
+fn tool_json(result: &McpTextResult) -> Option<Value> {
+    match &result.structured {
+        Some(value) => Some(value.clone()),
+        None => serde_json::from_str(&result.text).ok(),
+    }
+}
+
+/// What kind of thing an argument names, from the name of the argument.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Named {
+    Symbol,
+    Vertex,
+    Document,
+    Model,
+}
+
+fn named_kind(key: &str) -> Option<Named> {
+    let key = key.to_lowercase();
+    if key.contains("vertex") || key.contains("vertices") {
+        Some(Named::Vertex)
+    } else if key.contains("document") {
+        Some(Named::Document)
+    } else if key.contains("symbol") {
+        Some(Named::Symbol)
+    } else if key.contains("model") {
+        Some(Named::Model)
+    } else {
+        None
+    }
+}
+
+/// The ids in a call's arguments, with what each one names.
+fn named_ids(value: &Value, key: &str, found: &mut Vec<(String, Named)>) {
+    match value {
+        Value::String(text) => {
+            if let (Ok(id), Some(kind)) = (Uuid::parse_str(text), named_kind(key)) {
+                let id = id.to_string();
+                if !found.iter().any(|(known, _)| *known == id) {
+                    found.push((id, kind));
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| named_ids(item, key, found)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| named_ids(v, k, found)),
+        _ => {}
+    }
+}
+
+/// An array of objects somewhere in `value` that have `uuid` and `symbol`: the vertices of a canvas.
+fn vertex_symbols(value: &Value, found: &mut Vec<(String, String)>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| vertex_symbols(item, found)),
+        Value::Object(map) => {
+            if let (Some(vertex), Some(symbol)) = (
+                map.get("uuid").and_then(Value::as_str),
+                map.get("symbol")
+                    .and_then(|symbol| symbol.as_str().or_else(|| symbol["uuid"].as_str())),
+            ) {
+                found.push((vertex.to_lowercase(), symbol.to_lowercase()));
+            }
+            map.values().for_each(|item| vertex_symbols(item, found));
+        }
+        _ => {}
+    }
+}
+
+/// Plain names for the ids in a call's arguments (id → name), so that the question tells the
+/// user what it is about. An id that cannot be looked up in time is left out.
+async fn readable_names(
+    config: &Config,
+    repository_id: &str,
+    tool: &str,
+    args: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut ids = Vec::new();
+    named_ids(&Value::Object(args.clone()), "", &mut ids);
+    ids.retain(|(id, _)| !id.eq_ignore_ascii_case(repository_id));
+    if ids.is_empty() {
+        return Map::new();
+    }
+    let work = async {
+        let mut names = Map::new();
+        let wanted = |kind: Named| {
+            ids.iter()
+                .filter(move |(_, k)| *k == kind)
+                .map(|(id, _)| id.clone())
+        };
+        let call = |tool: &'static str, arguments: Value| async move {
+            call_discovered_modelm8_tool(config, tool, arguments)
+                .await
+                .ok()
+                .and_then(|result| tool_json(&result))
+        };
+        if wanted(Named::Model).next().is_some()
+            && let Some(found) = call(
+                "find_models",
+                json!({"repositoryId": repository_id, "maxResults": "500"}),
+            )
+            .await
+        {
+            for model in found["models"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(title)) = (model["uuid"].as_str(), model["title"].as_str())
+                    && ids
+                        .iter()
+                        .any(|(wanted, _)| wanted.eq_ignore_ascii_case(id))
+                {
+                    names.insert(id.to_lowercase(), json!(title));
+                }
+            }
+        }
+        // A vertex is named after the symbol it shows.
+        let mut symbols: Vec<String> = wanted(Named::Symbol).collect();
+        let mut shown = Vec::new();
+        if wanted(Named::Vertex).next().is_some()
+            && let Some(model_id) = args.get("modelId").and_then(Value::as_str)
+            && let Some(found) = call(
+                "list_canvas_vertices",
+                json!({"repositoryId": repository_id, "modelId": model_id, "fields": "uuid,symbol", "maxResults": "500"}),
+            )
+            .await
+        {
+            vertex_symbols(&found, &mut shown);
+            for (vertex, symbol) in &shown {
+                if wanted(Named::Vertex).any(|id| id.eq_ignore_ascii_case(vertex))
+                    && !symbols.contains(symbol)
+                {
+                    symbols.push(symbol.clone());
+                }
+            }
+        }
+        // Language ids in a symbol's titles are shown by the languages' names.
+        let mut languages: std::collections::HashMap<String, String> = Default::default();
+        if !symbols.is_empty()
+            && let Some(found) =
+                call("list_languages", json!({"repositoryId": repository_id})).await
+        {
+            for language in found["data"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(name)) =
+                    (language["uuid"].as_str(), language["name"].as_str())
+                {
+                    languages.insert(id.to_lowercase(), name.to_string());
+                }
+            }
+        }
+        for chunk in symbols.chunks(50) {
+            if let Some(found) = call(
+                "resolve_symbols",
+                json!({"repositoryId": repository_id, "symbolIds": chunk}),
+            )
+            .await
+            {
+                for symbol in found["symbols"].as_array().into_iter().flatten() {
+                    let Some(id) = symbol["uuid"].as_str() else {
+                        continue;
+                    };
+                    let titles: Map<String, Value> = symbol["titles"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(language, value)| {
+                            let title = value["title"].as_str().filter(|t| !t.trim().is_empty())?;
+                            let name = languages
+                                .get(&language.to_lowercase())
+                                .cloned()
+                                .unwrap_or_else(|| "okänt språk".into());
+                            Some((name, json!(title)))
+                        })
+                        .collect();
+                    let title = symbol["title"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| titles.values().find_map(|t| t.as_str().map(str::to_owned)));
+                    if let Some(title) = title {
+                        names.insert(
+                            id.to_lowercase(),
+                            json!({"title": title, "type": symbol["objectType"], "titles": titles}),
+                        );
+                    }
+                }
+            }
+        }
+        // Where a merge's objects are used: the number of models that show each one.
+        if tool == "merge_duplicate_objects" {
+            let kept: Vec<String> = symbols
+                .iter()
+                .filter(|id| names.contains_key(id.as_str()))
+                .cloned()
+                .collect();
+            for id in kept {
+                if let Some(usage) = call(
+                    "find_symbol_usage",
+                    json!({"repositoryId": repository_id, "symbolId": id}),
+                )
+                .await
+                    && let Some(count) = usage["usageCount"].as_u64()
+                    && let Some(entry) = names.get_mut(&id).and_then(Value::as_object_mut)
+                {
+                    entry.insert("models".into(), json!(count));
+                    entry.insert(
+                        "modelsComplete".into(),
+                        json!(usage["truncated"] == json!(false)),
+                    );
+                }
+            }
+        }
+        for (vertex, symbol) in &shown {
+            if let Some(title) = names
+                .get(symbol)
+                .and_then(|entry| entry["title"].as_str())
+                .map(str::to_owned)
+            {
+                names.insert(vertex.clone(), json!(title));
+            }
+        }
+        let documents: Vec<String> = wanted(Named::Document).collect();
+        if !documents.is_empty()
+            && let Some(found) = call(
+                "resolve_documents",
+                json!({"repositoryId": repository_id, "documentKeys": documents}),
+            )
+            .await
+        {
+            for document in found["documents"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(title)) =
+                    (document["id"].as_str(), document["title"].as_str())
+                {
+                    names.insert(id.to_lowercase(), json!(title));
+                }
+            }
+        }
+        names
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(if tool == "merge_duplicate_objects" {
+            60
+        } else {
+            8
+        }),
+        work,
+    )
+    .await
+    .unwrap_or_default()
+}
+
 /// Decides whether a call may run. `Ok` carries the approval of a changing call,
 /// `Err` the result to give the model instead of running it.
 async fn confirm_tool_call(
@@ -690,12 +936,14 @@ async fn confirm_tool_call(
         }
         Some(approver) => {
             let model_title = model_title(config, &request.context.repository_id, args).await;
+            let names = readable_names(config, &request.context.repository_id, name, args).await;
             let (approval, decision) = approver
                 .ask_about(
                     &request.context.repository_id,
                     name,
                     Value::Object(args.clone()),
                     model_title,
+                    names,
                     !project_scoped,
                 )
                 .await;
@@ -1242,7 +1490,7 @@ async fn http_tools(config: &Config) -> Value {
     let mut tools = tools::tools_json();
     let served = crate::mcp::discover_modelm8_tools(config).await.ok();
     let has = |name: &str| served.as_ref().is_some_and(|served| offered(served, name));
-    let missing: Vec<&str> = [crate::lists::TOOL, MODEL_TOOL]
+    let missing: Vec<&str> = [crate::lists::TOOL, MODEL_TOOL, tools::DUPLICATES_TOOL]
         .into_iter()
         .filter(|name| !has(name))
         .collect();
@@ -1753,6 +2001,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             let first_answer = !get_session_turns(session_id)?
                 .iter()
                 .any(|turn| matches!(turn.role, TurnRole::Assistant));
+            crate::chat_stats::tools(tools_used.len());
             append_session_turn(session_id, TurnRole::Assistant, &reply)?;
             keep_calls(session_id, &reply, &made);
             // Said once, and not kept in the history that goes back to the model.
@@ -1830,6 +2079,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     }
     // What was fetched is worth more to the user than the round limit.
     if let Some(reply) = listings.unanswered() {
+        crate::chat_stats::tools(tools_used.len());
         append_session_turn(session_id, TurnRole::Assistant, &reply)?;
         keep_calls(session_id, &reply, &made);
         return Ok(ChatResponse {
@@ -1990,8 +2240,10 @@ async fn handle_legacy_copilot_turn(turn: ProviderTurn<'_>) -> ChatResponse {
         .with_model_and_pat(&selection.model, pat)
         .with_reasoning_effort(req.reasoning_effort.as_deref())
         .for_session(&session_id);
-    let result =
-        tokio::spawn(async move { crate::copilot::chat(copilot, id, message, lease).await }).await;
+    let result = tokio::spawn(crate::chat_stats::worker(crate::copilot::chat(
+        copilot, id, message, lease,
+    )))
+    .await;
     match result {
         Ok(Ok(reply)) => ChatResponse {
             session_id,
@@ -2082,7 +2334,7 @@ async fn handle_provider_turn(
     let project_data = project_data.map(std::path::Path::to_path_buf);
     let credential = credential.map(str::to_owned);
     let id = session_id.clone();
-    let result = tokio::spawn(async move {
+    let result = tokio::spawn(crate::chat_stats::worker(async move {
         let _lease = lease;
         let experimental = web_test_tools(&selected);
         let grounded = selected.source_grounded && source_context.is_none() && !experimental;
@@ -2127,7 +2379,7 @@ async fn handle_provider_turn(
             )
             .await
         }
-    })
+    }))
     .await;
     match result {
         Ok(Ok(response)) => response,
@@ -2396,6 +2648,7 @@ async fn handle_chat_with_ids(
             {
                 _lease
             } else {
+                crate::chat_stats::select(&selection.provider, &selection.model);
                 let turn = ProviderTurn {
                     config,
                     request: req,
@@ -2443,6 +2696,7 @@ async fn handle_chat_with_ids(
         }
     }
     let config = &selected_config;
+    crate::chat_stats::select("ollama", &config.ollama_model);
     if req.project_source.is_some() && !config.use_llm {
         return ChatResponse {
             session_id,
@@ -2529,6 +2783,40 @@ mod reasoning_tests {
 #[cfg(test)]
 mod write_scope_tests {
     use super::*;
+
+    #[test]
+    fn ids_in_a_call_are_found_by_the_name_of_their_argument() {
+        let args = json!({
+            "repositoryId": "11111111-1111-4111-8111-111111111111",
+            "symbolIds": ["22222222-2222-4222-8222-222222222222"],
+            "vertices": [{"vertexId": "33333333-3333-4333-8333-333333333333", "x": 5}],
+            "documentId": "44444444-4444-4444-8444-444444444444",
+            "note": "55555555-5555-4555-8555-555555555555",
+        });
+        let mut found = Vec::new();
+        named_ids(&args, "", &mut found);
+        let kinds: Vec<_> = found.iter().map(|(_, kind)| *kind).collect();
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(kinds == [Named::Symbol, Named::Vertex, Named::Document]);
+    }
+
+    #[test]
+    fn a_vertex_is_paired_with_the_symbol_it_shows() {
+        let canvas = json!({"data": [
+            {"uuid": "AAAAAAAA-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "symbol": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
+            {"uuid": "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "symbol": {"uuid": "dddddddd-dddd-4ddd-8ddd-dddddddddddd"}},
+        ]});
+        let mut pairs = Vec::new();
+        vertex_symbols(&canvas, &mut pairs);
+        assert_eq!(
+            pairs[0],
+            (
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into()
+            )
+        );
+        assert_eq!(pairs.len(), 2);
+    }
 
     #[test]
     fn only_the_whitespace_between_json_tokens_is_removed() {

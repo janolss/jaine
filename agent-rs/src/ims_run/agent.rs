@@ -149,6 +149,22 @@ impl Sources for NoSources {
     }
 }
 
+/// How many times a left-out result has been read in this process, this read included.
+pub(super) fn count_read(run_id: &str, result_id: &str) -> usize {
+    static READS: std::sync::Mutex<Vec<(String, String, usize)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reads
+        .iter_mut()
+        .find(|(r, i, _)| r == run_id && i == result_id)
+    {
+        entry.2 += 1;
+        return entry.2;
+    }
+    reads.push((run_id.to_owned(), result_id.to_owned(), 1));
+    1
+}
+
 fn run_tool_definitions() -> Vec<Value> {
     let f = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({"type": "function", "function": {
@@ -239,7 +255,7 @@ fn run_tool_definitions() -> Vec<Value> {
         f(
             "ims_request_decision",
             "Ask the user for a decision and stop until it is answered. pilot_write and build_write ask to write: name repositoryId and classes (create, modify). preparation_review, pilot_review and delivery_review only ask for a review and take no classes.",
-            json!({"title": {"type": "string"}, "summary": {"type": "string", "description": "Shown to the user as the text of the decision. Write it for a reader who skims: one or two plain sentences first (what you ask for), then short sections, each a line in bold such as **Omfattning** followed by '- ' bullet points of one line each. No long paragraphs, no tables, no headings with #. Use real line breaks, never the two characters backslash and n. Write in the language of the assignment."},
+            json!({"title": {"type": "string"}, "summary": {"type": "string", "description": "Shown to the user as the text of the decision. Write it for a reader who skims. The first sentence is the question itself, in plain words, such as \"Får jag lägga till tre rutor på Sales-kartan så att de tre flödena går att nå?\". If the user is to choose between ways of going on, put each way in options (a button each) and do not describe them as yes or no. Otherwise say in one line what happens on yes and in one line what happens on no, and why you ask now. Use the words of the business, not tool or modelling terms (no create, modify, chevron, FLOW, link_breakdown, revision only, mandate, gate). Never write alternatives as a loose \"Eller:\" line in the summary. Then short sections, each a line in bold such as **Omfattning** followed by '- ' bullet points of one line each. No long paragraphs, no tables, no headings with #. Use real line breaks, never the two characters backslash and n. Write in the language of the assignment."},
                    "evidence": {"type": "array", "items": {"type": "string"}},
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
                    "repositoryId": {"type": "string"}, "area": {"type": "string"},
@@ -249,7 +265,9 @@ fn run_tool_definitions() -> Vec<Value> {
                            "processes": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}, "required": ["id", "name"]}}}, "required": ["itemId", "kind"]},
                    "newRepository": {"type": "object", "description": "Ask JAIne to create the target repository when it does not exist yet. JAIne creates it after approval. Send no repositoryId or classes; it may be part of the preparation_review.",
                        "properties": {"name": {"type": "string"}, "primaryLocale": {"type": "string", "description": "like sv_SE"}, "secondaryLocale": {"type": "string"}}, "required": ["name", "primaryLocale"]},
-                   "classes": {"type": "array", "items": {"type": "string", "enum": ["create", "modify"]}}}),
+                   "classes": {"type": "array", "items": {"type": "string", "enum": ["create", "modify"]}},
+                   "options": {"type": "array", "description": "Use when the user is to choose between two or more ways of going on (at most four). Each is a button with its own label. The first one is the way that needs the permissions asked for (classes); every other way is answered as 'do this instead' and grants nothing. Label: what the user chooses, in the words of the business, at most about eight words. consequence: one sentence on what happens. Leave options out for a plain yes or no.",
+                       "items": {"type": "object", "properties": {"label": {"type": "string"}, "consequence": {"type": "string"}}, "required": ["label"]}}}),
             &["title", "summary"],
         ),
         f(
@@ -936,7 +954,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 return End::Settled;
             }
             messages.push(Message::new("user", if trace.truncated() {
-                "Your reply was cut off at the length limit before it did anything. Stop weighing alternatives: take the best one you have and call the tool now, its checks will judge it. Note open doubts in work-notes. Save a large artifact in parts, the later ones with append."
+                "Your reply was cut off at the length limit before it did anything. Stop weighing alternatives: take the best one you have and call the tool now, its checks will judge it. Note open doubts in work-notes. A large artifact does not fit in one reply: save it in parts of at most 8000 characters, the first without append and the later ones with append=true. The parts are joined exactly as sent, so one JSON object may be split between two entries of a list: the first part opens it, a later part goes on with the comma and the last part closes it."
             } else {
                 "Continue the work with tools, or finish with ims_complete, ims_request_decision or ims_block."
             }));
@@ -1792,6 +1810,27 @@ async fn pilot_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, view: &Run
     }
 }
 
+/// Where text that opens as a JSON object stops being one, for the model to mend it.
+fn json_problem(content: &str) -> Option<String> {
+    if !content.trim_start().starts_with('{') {
+        return None;
+    }
+    let error = serde_json::from_str::<Value>(content).err()?;
+    let line_start: usize = content
+        .split_inclusive('\n')
+        .take(error.line().saturating_sub(1))
+        .map(str::len)
+        .sum();
+    let at = line_start + error.column().saturating_sub(1);
+    let near: String = content
+        .char_indices()
+        .skip_while(|(index, _)| *index < at)
+        .map(|(_, c)| c)
+        .take(60)
+        .collect();
+    Some(format!("not valid JSON: {error}, at {near:?}"))
+}
+
 /// What JAIne itself verified about the target repository: it is bound to the run, it has
 /// the decided languages (checked when this worker started), the write scope is the approved
 /// one, the document structure passed the smoke test and the empty pilot model exists.
@@ -1955,6 +1994,9 @@ pub(crate) fn process_coverage_of(
         .filter(|items| !items.is_empty() && items.len() <= 10_000)?;
     let data = result.get("data")?;
     let rows = data.get("rows")?.as_array()?;
+    if data.get("failingOnly").and_then(Value::as_bool) == Some(true) {
+        return failing_only_coverage_of(data, rows, expected);
+    }
     if rows.len() != expected.len() || data.get("total")?.as_u64()? != expected.len() as u64 {
         return None;
     }
@@ -1982,6 +2024,42 @@ pub(crate) fn process_coverage_of(
         }
     }
     Some((expected.len() as i64, ids.into_iter().collect(), passed))
+}
+
+/// A coverage answer that holds only the rows that failed (`failingOnly`): the counts must
+/// add up to the register that was sent, every row returned must be one of its rows in
+/// order, and the models covered are those the server says every row matched.
+fn failing_only_coverage_of(
+    data: &Value,
+    rows: &[Value],
+    expected: &[Value],
+) -> Option<(i64, Vec<String>, bool)> {
+    let total = data.get("total")?.as_u64()?;
+    let passed_rows = data.get("passCount")?.as_u64()?;
+    if total != expected.len() as u64 || passed_rows + rows.len() as u64 != total {
+        return None;
+    }
+    let all_pass = data.get("allPass").and_then(Value::as_bool)?;
+    if all_pass != rows.is_empty() {
+        return None;
+    }
+    let mut from = 0;
+    for row in rows {
+        if row.get("pass").and_then(Value::as_bool) != Some(false) {
+            return None;
+        }
+        let at = expected[from..]
+            .iter()
+            .position(|input| Some(input) == row.get("expected"))?;
+        from += at + 1;
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for id in data.get("matchedModelIds")?.as_array()? {
+        let id = id.as_str()?;
+        uuid::Uuid::parse_str(id).ok()?;
+        ids.insert(id.to_owned());
+    }
+    Some((expected.len() as i64, ids.into_iter().collect(), all_pass))
 }
 
 pub(crate) fn navigation_models_of(result: &Value, root: &str) -> Option<Vec<String>> {
@@ -2454,6 +2532,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 answer["leftOutOfSourceRefs"] = json!(artifacts);
                 answer["note"] = json!("Those are artifacts, not source documents.");
             }
+            // Saved all the same: a large artifact is written in parts with append.
+            if let Some(problem) = json_problem(&content) {
+                answer["warning"] = json!(format!(
+                    "Saved, but the content is {problem}. If parts are still to come, add them with append. Otherwise save the whole artifact again as one JSON value with nothing before or after it."
+                ));
+            }
             Ok(answer.to_string())
         }
         "ims_read_artifact" => {
@@ -2660,7 +2744,14 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_read_result" => {
             let (tool, content) = store.kept_result(run_id, need("id")?).map_err(err)?.ok_or("no such result: the id must be copied from a line saying \"[Left out to fit the context: … ims_read_result id=…]\". A saved artifact is read with ims_read_artifact by its name, a source with ims_source_read.")?;
             let (content, next) = page(&content, args)?;
-            Ok(json!({"tool": tool, "content": content, "nextOffset": next}).to_string())
+            let times = count_read(run_id, need("id")?);
+            let mut answer = json!({"tool": tool, "content": content, "nextOffset": next});
+            if times >= 2 {
+                answer["note"] = json!(format!(
+                    "You have read this result {times} times. It is taken out of the context again when the history grows, so reading it once more does not help. Write down in work-notes now what you need from it (for example the titles that fail), then act on that and do not read it again."
+                ));
+            }
+            Ok(answer.to_string())
         }
         "ims_record_plan_item" => {
             let item = need("itemId")?;
@@ -2677,8 +2768,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     .artifact(run_id, artifact_id)
                     .map_err(err)?
                     .ok_or("no such artifact")?;
-                let value: Value =
-                    serde_json::from_str(&content).map_err(|_| "register must be JSON")?;
+                let value: Value = serde_json::from_str(&content).map_err(|_| {
+                    let problem = json_problem(&content).unwrap_or_else(|| "not a JSON object".into());
+                    format!(
+                        "register must be JSON, but it is {problem}. Save it again as one JSON object (a large one in parts with append, which are joined as sent) with every process, whatever its level, in \"processes\" and no headings, lists or other text before or after the object."
+                    )
+                })?;
                 let processes = value
                     .get("processes")
                     .and_then(Value::as_array)
@@ -2900,7 +2995,29 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 area: text("area").filter(|_| !creates).map(str::to_owned),
                 new_repository: None,
                 languages: Vec::new(),
+                options: args
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|options| {
+                        options
+                            .iter()
+                            .filter_map(|option| {
+                                let label = option["label"].as_str()?.trim();
+                                (!label.is_empty()).then(|| super::DecisionOption {
+                                    label: label.to_owned(),
+                                    consequence: option["consequence"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             };
+            if request.options.len() == 1 {
+                return Err("options needs at least two choices; leave it out for a question that is answered yes or no".into());
+            }
             let mut stated: Vec<String> = Vec::new();
             for value in args
                 .get("languages")
