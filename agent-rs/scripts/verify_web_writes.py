@@ -354,7 +354,7 @@ def verify(distribution):
 
 
 # Classified ahead of the lock: in the next modelM8 release, not in the pinned one.
-UPCOMING_TOOLS = {"find_duplicate_objects", "merge_duplicate_documents", "merge_duplicate_objects"}
+UPCOMING_TOOLS: set[str] = set()
 
 
 def verify_tool_policy(offered):
