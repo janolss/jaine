@@ -39,6 +39,12 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond(200, {"models": [{"name": "synthetic-model"}]})
         if self.headers.get("x-api-key") != KEY:
             return self.respond(403, {"error": "invalid synthetic key"})
+        if self.path.startswith(MODEL_PATH.rsplit("/", 1)[0] + "?"):
+            # The review lists the repository's models to compare activity titles with them.
+            return self.respond(200, {"total": 1, "data": [{
+                "uuid": MODEL, "modelType": "process",
+                "titles": {"lang": {"title": "Order"}},
+            }]})
         if self.path == MODEL_PATH + "?projection=ALL":
             return self.respond(200, {
                 "uuid": MODEL, "modelType": "process",
@@ -200,7 +206,8 @@ def verify(distribution):
                            MODEL_PATH + "/layers", CONFIG_PATH}
                 backend_requests = [r for r in fixture.requests if r[1] != "/api/tags"]
                 assert backend_requests and all(
-                    method == "GET" and (path in allowed or path.startswith(LANGUAGES_PATH + "?")) and key == KEY
+                    method == "GET" and (path in allowed or path.startswith(LANGUAGES_PATH + "?")
+                                      or path.startswith(MODEL_PATH.rsplit("/", 1)[0] + "?")) and key == KEY
                     for method, path, key in backend_requests
                 ), backend_requests
                 assert proc.stop(process) == 0
