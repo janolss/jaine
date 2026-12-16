@@ -729,7 +729,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 .token_samples(&current.agent.provider, &current.agent.model)
                 .unwrap_or_default(),
         );
-        let before = calibration.estimate(budget::bytes_of(&messages, schemas.len()));
+        let initial_bytes = budget::bytes_of(&messages, schemas.len());
+        let before = calibration.estimate(initial_bytes);
+        // Include the read summary in the reduction target and all subsequent fit checks.
+        if budget::needs_reduction(initial_bytes, before, limit) {
+            context::refresh_read_summary(&mut messages, store, &current);
+        }
         let mut reduction = budget::reduce(&mut messages, schemas.len(), &calibration, limit);
         let does_not_fit = |messages: &[Message], schemas: &str| {
             limit.is_some_and(|limit| {
@@ -774,11 +779,6 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
         }
         let compacted = !reduction.moved.is_empty();
-        // The cache is already lost here, so the earlier list is replaced rather than repeated.
-        if compacted && let Some(read) = context::sources_read(store, &current) {
-            messages.retain(|m| m.role != "user" || !m.content.starts_with(context::SOURCES_READ));
-            messages.push(Message::new("user", read));
-        }
         let mut context = inference::composition(
             &messages,
             tool_count,
@@ -2742,6 +2742,14 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             Ok(json!({"ok": true, "informationNeed": saved}).to_string())
         }
         "ims_read_result" => {
+            if need("id")? == context::READ_LIST_ID {
+                let read = store.sources_read(run_id).map_err(err)?;
+                let (content, next) = page(&context::full_read_list(&read), args)?;
+                return Ok(
+                    json!({"tool": "ims_source_read", "content": content, "nextOffset": next})
+                        .to_string(),
+                );
+            }
             let (tool, content) = store.kept_result(run_id, need("id")?).map_err(err)?.ok_or("no such result: the id must be copied from a line saying \"[Left out to fit the context: … ims_read_result id=…]\". A saved artifact is read with ims_read_artifact by its name, a source with ims_source_read.")?;
             let (content, next) = page(&content, args)?;
             let times = count_read(run_id, need("id")?);

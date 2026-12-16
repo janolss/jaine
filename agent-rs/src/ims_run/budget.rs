@@ -79,6 +79,13 @@ pub(super) fn input_budget(limit: u64, calibrated: bool) -> u64 {
     limit.saturating_sub(REPLY_TOKENS + margin)
 }
 
+pub(super) fn needs_reduction(bytes: usize, estimate: Estimate, limit: Option<u64>) -> bool {
+    match limit {
+        Some(limit) => estimate.cautious > input_budget(limit, estimate.calibrated),
+        None => bytes > UNKNOWN_LIMIT_BYTES,
+    }
+}
+
 /// Something taken out of the history. It is kept, and what can be needed again has a
 /// reference in its place.
 pub(super) struct Moved {
@@ -244,18 +251,17 @@ fn reduce_to(
     let mut done = Reduction::default();
     let bytes = bytes_of(messages, tool_bytes);
     // How many bytes have to go, if any.
+    let estimate = calibration.estimate(bytes);
+    if !needs_reduction(bytes, estimate, limit) {
+        return done;
+    }
     let mut excess = match limit {
         Some(limit) => {
-            let estimate = calibration.estimate(bytes);
             let budget = input_budget(limit, estimate.calibrated);
-            if estimate.cautious <= budget {
-                return done;
-            }
             let per_byte = estimate.cautious as f64 / bytes.max(1) as f64;
             bytes.saturating_sub((budget as f64 * reach.target / per_byte) as usize)
         }
-        None if bytes > UNKNOWN_LIMIT_BYTES => bytes - UNKNOWN_LIMIT_BYTES * 4 / 5,
-        None => return done,
+        None => bytes - UNKNOWN_LIMIT_BYTES * 4 / 5,
     };
     let end = kept_from(messages, reach);
     for message in messages.iter_mut().take(end) {

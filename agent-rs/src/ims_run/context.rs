@@ -12,6 +12,7 @@ use super::RunView;
 use super::agent::AgentContext;
 use super::engine::Mode;
 use super::store::Store;
+use crate::provider::Message;
 
 pub(super) const NOTES: &str = "work-notes";
 /// The most of the work notes a brief carries.
@@ -608,37 +609,84 @@ pub(super) fn work_items(store: &Store, view: &RunView) -> Option<String> {
     Some(out)
 }
 
-/// So that a source whose text is gone from the conversation is not taken for missing.
-pub(super) fn sources_read(store: &Store, view: &RunView) -> Option<String> {
+/// A run-local, paged view of source_reads. Unlike the source catalogue it only
+/// contains sources actually read, in stable first-read order.
+pub(super) const READ_LIST_ID: &str = "sources-read";
+
+fn read_line(id: &str, name: &str) -> String {
+    format!("- {} (sourceId {id})\n", json!(name))
+}
+
+pub(super) fn full_read_list(read: &[(String, String)]) -> String {
+    read.iter().map(|(id, name)| read_line(id, name)).collect()
+}
+
+/// Bound the serialized user message, including escaped names and the reference.
+/// Prefer the current scope; otherwise show the most recently read sources.
+fn read_summary(read: &[(String, String)], scope: Option<&str>) -> String {
+    let scoped = scope.filter(|s| read.iter().any(|(id, _)| s.contains(id)));
+    let mut out = format!(
+        "{SOURCES_READ}\n{} sources read. Read a source again only when you need its details.\n",
+        read.len()
+    );
+    let more = |missing: usize| {
+        format!(
+            "and {missing} others. For the complete list use ims_read_result id={READ_LIST_ID}, then pass nextOffset as offset.\n"
+        )
+    };
+    // Reserve room for the largest possible omitted count.
+    let mut bytes = super::budget::bytes_of(
+        &[Message::new("user", format!("{out}{}", more(read.len())))],
+        0,
+    );
+    let mut shown = 0;
+    for (id, name) in read.iter().rev() {
+        if scoped.is_some_and(|s| !s.contains(id)) {
+            continue;
+        }
+        let line = read_line(id, name);
+        // Only the escaped contents are added to the existing JSON string.
+        let extra = json!(line).to_string().len() - 2;
+        if bytes + extra <= SOURCES_BYTES {
+            out.push_str(&line);
+            bytes += extra;
+            shown += 1;
+        }
+    }
+    if shown < read.len() {
+        out.push_str(&more(read.len() - shown));
+    }
+    out
+}
+
+fn sources_read(store: &Store, view: &RunView) -> Option<String> {
     let read = store
         .sources_read(&view.run_id)
         .ok()
         .filter(|read| !read.is_empty())?;
-    let scope = pilot_scope(store, view);
-    let mut shown: Vec<&(String, String)> = read
-        .iter()
-        .filter(|(id, _)| {
-            scope
-                .as_ref()
-                .is_none_or(|scope| scope.contains(id.as_str()))
-        })
-        .collect();
-    if shown.is_empty() {
-        shown = read.iter().collect();
+    Some(read_summary(&read, pilot_scope(store, view).as_deref()))
+}
+
+/// Keep an unchanged list at its old position, including one in the original brief.
+pub(super) fn refresh_read_summary(messages: &mut Vec<Message>, store: &Store, view: &RunView) {
+    let Some(read) = sources_read(store, view) else {
+        return;
+    };
+    if let Some(old) = messages
+        .iter_mut()
+        .find(|m| m.role == "user" && m.content.starts_with(SOURCES_READ))
+    {
+        if old.content != read {
+            old.content = read;
+        }
+    } else if !messages.get(1).is_some_and(|brief| {
+        brief
+            .content
+            .split("\n\n")
+            .any(|part| part == read.trim_end())
+    }) {
+        messages.push(Message::new("user", read));
     }
-    let mut out = format!(
-        "{SOURCES_READ}\nThey exist in the source library. Read one again only when you need its details.\n"
-    );
-    for (id, name) in &shown {
-        out.push_str(&format!("- {} (sourceId {id})\n", json!(name)));
-    }
-    if shown.len() < read.len() {
-        out.push_str(&format!(
-            "and {} others that are not among the pilot's sources.\n",
-            read.len() - shown.len()
-        ));
-    }
-    Some(out)
 }
 
 /// The next decision the run will ask for and what is left before it can: the same

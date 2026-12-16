@@ -4059,6 +4059,72 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn read_summary_is_bounded_stable_and_the_complete_list_is_paged() {
+        let store = store();
+        let (run, epoch) = running(&store, REPO);
+        let view = store.view(&run).unwrap().unwrap();
+        let mut history = vec![Message::new("system", "s"), Message::new("user", "brief")];
+        for i in 0..253 {
+            let name = format!("Källa \"{i}\" med lång titel om kvalitet.pdf");
+            store
+                .note_source_read(&run, &format!("source-{i}"), &name)
+                .unwrap();
+        }
+        context::refresh_read_summary(&mut history, &store, &view);
+        let summary = history[2].content.clone();
+        assert!(serde_json::to_vec(&history[2]).unwrap().len() <= 2048);
+        assert!(summary.contains("253 sources read"));
+        assert!(summary.contains("source-252") && !summary.contains("source-0)"));
+        assert!(summary.contains("ims_read_result id=sources-read"));
+        history.push(Message::new("user", "later update"));
+        context::refresh_read_summary(&mut history, &store, &view);
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[2].content, summary);
+        assert_eq!(history[3].content, "later update");
+
+        let mut from_brief = vec![
+            history[0].clone(),
+            Message::new("user", brief_of(&store, &run)),
+        ];
+        assert!(from_brief[1].content.contains(summary.trim_end()));
+        context::refresh_read_summary(&mut from_brief, &store, &view);
+        assert_eq!(from_brief.len(), 2);
+
+        let provider = Provider::new(vec![
+            vec![("ims_read_result", json!({"id":"sources-read"}))],
+            vec![(
+                "ims_read_result",
+                json!({"id":"sources-read","offset":10000}),
+            )],
+            vec![("ims_complete", json!({"summary":"Klart"}))],
+        ]);
+        run_drive(
+            &store,
+            &Mock::new(Mode::Ok),
+            &provider,
+            &job(&store, &run, epoch, RunMode::Continue),
+        )
+        .await;
+        let seen = provider.seen.lock().unwrap();
+        let pages: Vec<Value> = seen
+            .iter()
+            .map(|text| serde_json::from_str(text).unwrap())
+            .collect();
+        assert_eq!(pages[0]["nextOffset"], 10000);
+        assert!(pages[1]["nextOffset"].is_null());
+        let text = format!(
+            "{}{}",
+            pages[0]["content"].as_str().unwrap(),
+            pages[1]["content"].as_str().unwrap()
+        );
+        assert_eq!(
+            text,
+            context::full_read_list(&store.sources_read(&run).unwrap())
+        );
+        assert_eq!(text.lines().count(), 253);
+    }
+
+    #[tokio::test]
     async fn before_a_mandate_write_tools_are_not_loaded_and_read_sources_are_remembered() {
         let store = store();
         let backend = Mock::new(Mode::Ok);
