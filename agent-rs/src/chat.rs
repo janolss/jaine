@@ -2426,16 +2426,22 @@ pub(crate) fn without_ids(text: &str) -> String {
     // A table holds data from 2c8, such as addresses that an identifier is part of, and a
     // code block or diagram stops working if its text is tidied.
     let fence = |line: &str| line.trim_start().starts_with("```");
+    // A line of JSON data, such as a register pasted without a code fence: the identifiers in
+    // it are values, and without them it no longer parses.
+    let json_line = |line: &str| {
+        let line = line.trim_start();
+        line.starts_with(['{', '}', '"', ',']) || line.starts_with('[') && line.contains('"')
+    };
     if text
         .lines()
-        .any(|line| line.starts_with('|') || fence(line))
+        .any(|line| line.starts_with('|') || fence(line) || json_line(line))
     {
         let mut in_block = false;
         return text
             .split('\n')
             .map(|line| {
                 let marker = fence(line);
-                let kept = if in_block || marker || line.starts_with('|') {
+                let kept = if in_block || marker || line.starts_with('|') || json_line(line) {
                     line.to_string()
                 } else {
                     without_ids(line)
@@ -3291,6 +3297,16 @@ mod tests {
 #[cfg(test)]
 mod without_ids_tests {
     use super::without_ids;
+
+    #[test]
+    fn json_lines_keep_their_identifiers() {
+        let text = format!(
+            "Registret:\n{{\"processes\":[\n{{\"id\":\"a\",\"sourceIds\":[\"{ID}\",\"{ID}\"]}}\n,\n{{\"id\":\"b\",\"sourceIds\":[\"{ID}\"]}}\n]}}\nModellen ({ID}) klar"
+        );
+        let out = without_ids(&text);
+        assert!(out.contains(&format!("[\"{ID}\",\"{ID}\"]")), "{out}");
+        assert!(out.ends_with("Modellen klar"), "{out}");
+    }
 
     const ID: &str = "5d49559b-1c34-46d0-8e24-e48593f6c39d";
 
