@@ -37,8 +37,16 @@ class Fixture(BaseHTTPRequestHandler):
         self.server.requests.append(("GET", self.path, self.headers.get("x-api-key")))
         if self.path == "/api/tags":
             return self.respond(200, {"models": [{"name": "synthetic-model"}]})
+        if self.path == "/api/ps":
+            return self.respond(200, {"models": []})
         if self.headers.get("x-api-key") != KEY:
             return self.respond(403, {"error": "invalid synthetic key"})
+        if self.path.startswith(MODEL_PATH.rsplit("/", 1)[0] + "?"):
+            # The review lists the repository's models to compare activity titles with them.
+            return self.respond(200, {"total": 1, "data": [{
+                "uuid": MODEL, "modelType": "process",
+                "titles": {"lang": {"title": "Order"}},
+            }]})
         if self.path == MODEL_PATH + "?projection=ALL":
             return self.respond(200, {
                 "uuid": MODEL, "modelType": "process",
@@ -198,9 +206,10 @@ def verify(distribution):
                 assert not fixture.unexpected, fixture.unexpected
                 allowed = {MODEL_PATH + "?projection=ALL", MODEL_PATH + "/canvas",
                            MODEL_PATH + "/layers", CONFIG_PATH}
-                backend_requests = [r for r in fixture.requests if r[1] != "/api/tags"]
+                backend_requests = [r for r in fixture.requests if r[1] not in ("/api/tags", "/api/ps")]
                 assert backend_requests and all(
-                    method == "GET" and (path in allowed or path.startswith(LANGUAGES_PATH + "?")) and key == KEY
+                    method == "GET" and (path in allowed or path.startswith(LANGUAGES_PATH + "?")
+                                      or path.startswith(MODEL_PATH.rsplit("/", 1)[0] + "?")) and key == KEY
                     for method, path, key in backend_requests
                 ), backend_requests
                 assert proc.stop(process) == 0
