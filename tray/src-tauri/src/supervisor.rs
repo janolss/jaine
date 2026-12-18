@@ -46,6 +46,7 @@ impl Supervisor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command.env_remove("JAINE_DEBUG_LOG_FULL");
         if debug_log {
             command.env("JAINE_DEBUG_LOG", "1");
         } else {

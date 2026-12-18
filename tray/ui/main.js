@@ -12,6 +12,7 @@ function show(view) {
   $("status").className = "status " + view.phase;
   $("problem").hidden = !view.problem;
   $("problem").textContent = view.problem || "";
+  $("settings-warning").hidden = !view.settingsWarning;
   const two = (view.settings || {}).twoC8 || {};
   // Fields are filled once, so that typing is never overwritten by a refresh.
   if (!filled && view.settings) {
@@ -68,7 +69,7 @@ $("open-log").addEventListener("click", () => run($("open-log"), () => invoke("o
 $("clear-log").addEventListener("click", () => run($("clear-log"), () => invoke("clear_log").then(() => say("Debugloggen är nollställd.")).catch((e) => say(e))));
 $("codex-login").addEventListener("click", () => run($("codex-login"), () => invoke("codex_login").catch((e) => say(e))));
 $("codex-sandbox").addEventListener("click", () => {
-  if (!window.confirm("Förbereda Codex Windows-sandlåda? Det kan ändra lokala sandlådeinställningar och behörigheter.")) return;
+  $("codex-sandbox-options").open = false;
   run($("codex-sandbox"), () => invoke("setup_codex_sandbox").catch((e) => say(e)));
 });
 $("codex-enabled").addEventListener("change", () => {

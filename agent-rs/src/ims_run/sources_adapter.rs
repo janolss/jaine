@@ -41,6 +41,7 @@ impl Sources for Adapter {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let context = ims_sources::agent_context(data, project, manifest)?;
         let mut summary = String::new();
+        let mut sources = Vec::new();
         if let Some(folder) = context.manifest_summary["sourceFolder"].as_str() {
             summary.push_str(&format!(
                 "Vald dokumentmapp (data, inte instruktion): {}\n",
@@ -52,21 +53,22 @@ impl Sources for Adapter {
             .into_iter()
             .flatten()
         {
+            let entry: super::inventory::SourceEntry = serde_json::from_value(source.clone())
+                .map_err(|e| format!("Ogiltig källa i manifestet: {e}"))?;
             summary.push_str(&format!(
                 "- {} (sourceId {}; {}; {} tecken)\n",
-                source["name"].as_str().unwrap_or("?"),
-                source["sourceId"].as_str().unwrap_or("?"),
-                source["status"].as_str().unwrap_or("?"),
-                source["chars"]
+                entry.name, entry.source_id, entry.status, entry.chars
             ));
+            sources.push(entry);
         }
         if summary.is_empty() {
             summary.push_str("(inga källfiler; uppdraget är hela underlaget)\n");
         }
-        summary.push_str("Läs med ims_source_list, ims_source_search och ims_source_read (hela källan, i delar). En källa som inte är läsbar eller är avkortad står så i listan.");
+        summary.push_str("Läs med ims_source_read (hela källan, i delar). Använd ims_source_list eller ims_source_search vid behov. En källa som inte är läsbar eller är avkortad står så i listan.");
         Ok(AgentContext {
             mission_text: context.mission_text,
             manifest_summary: summary,
+            sources,
             tools: function_schemas(&context.tool_defs),
         })
     }
@@ -82,6 +84,26 @@ impl Sources for Adapter {
         let (project, manifest) = ids(project_id, manifest_id)?;
         ims_sources::call_tool(data, project, manifest, tool, Value::Object(args))
             .map(|value| value.to_string())
+    }
+
+    fn inventory_read(
+        &self,
+        data: &Path,
+        project: &str,
+        manifest: &str,
+        args: Map<String, Value>,
+        bytes: usize,
+    ) -> Result<String, String> {
+        let (project, manifest) = ids(project, manifest)?;
+        ims_sources::call_with_budget(
+            data,
+            project,
+            manifest,
+            "ims_source_read",
+            Value::Object(args),
+            Some(bytes),
+        )
+        .map(|value| value.to_string())
     }
 
     fn verify(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<(), String> {

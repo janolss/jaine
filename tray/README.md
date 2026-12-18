@@ -156,3 +156,12 @@ and copy the app icon files (not the Android/iOS ones) to `src-tauri/icons/`.
   on Windows see SmartScreen above. Updates the app fetches itself carry no such mark.
 - Not tried on a clean Mac or a clean Windows machine; the Windows CI job and the
   manual test matrix have not been run yet.
+
+## Recovering settings
+
+The tray syncs a temporary file before replacing `tray.json`. If the file is
+unreadable or invalid, a warning appears in settings and automatic update
+checks stay off. Review the options and change a setting to save a fresh file.
+A missing file uses first-run defaults. The tray starts the agent with metadata
+logging only when selected. See [diagnostics](../agent-rs/docs/diagnostics.md)
+for temporary content logging and log retention.

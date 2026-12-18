@@ -137,6 +137,10 @@ pub trait LlmProvider {
         tools: &Value,
     ) -> impl Future<Output = Result<Message, Self::Error>> + Send;
 
+    fn reasoning_metadata(&self, _model: &str) -> impl Future<Output = Value> + Send {
+        async { Value::Null }
+    }
+
     fn inference_timeout(&self) -> Duration {
         Duration::from_secs(900)
     }
@@ -267,6 +271,13 @@ impl ModelClient {
 }
 
 impl LlmProvider for ModelClient {
+    async fn reasoning_metadata(&self, model: &str) -> Value {
+        match self {
+            Self::Ollama(client) => client.model_metadata(model).await,
+            _ => Value::Null,
+        }
+    }
+
     fn set_effort(&self, effort: Option<&str>) {
         if let Self::Ollama(client) = self {
             client.set_thinking(effort);

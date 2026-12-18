@@ -105,14 +105,14 @@ The agent address and token come from, in order:
    port and token change at every start. It is only trusted if the file is
    private, the address is HTTPS or `http://127.0.0.1` and the agent process is
    still alive,
-4. `jaine.properties` in the JAR (`http://127.0.0.1:8787` and `dev-change-me`).
+4. `jaine.properties` in the JAR (`http://127.0.0.1:8787` and an empty token).
 
 With the web mode on the same computer nothing has to be entered. **Anslut
 agent** is only needed for an agent on another computer or when `agent.json`
 cannot be read; the web view's settings can copy the address and token. For an
 agent started without web mode, set its `AGENT_TOKEN` to a secret and give the
-plugin the same value. The default token is public; do not build personal
-settings into the JAR.
+plugin the same value. The old development token is rejected. Keep personal
+settings out of the JAR.
 
 The plugin does not choose the repository from configuration; it always uses the
 repository open in MT. modelM8 must be connected to a server that has the same

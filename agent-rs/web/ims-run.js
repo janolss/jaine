@@ -22,10 +22,67 @@ function addInline(parent, text) {
 }
 
 // Identifiers mean nothing to the person reading: UUIDs go, with the brackets and the label around them.
+// In JSON an identifier is a value, and without it the JSON no longer parses ("sourceIds": [,]),
+// so JSON that holds one is kept as it is (as in chat.rs, without_ids).
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 function noIds(text) {
   const found = new RegExp(`(?<![0-9a-z-])${UUID}(?![0-9a-z-])`, "i");
   if (!found.test(text)) return text;
+  return outsideJson(text, idsOutOfText, json => found.test(json));
+}
+
+// Changes the text around the JSON in it; JSON for which `keep` says yes stays as it is.
+function outsideJson(text, change, keep = () => true) {
+  let out = "";
+  let last = 0;
+  for (const [from, to] of jsonSpans(text)) {
+    if (!keep(text.slice(from, to))) continue;
+    out += change(text.slice(last, from)) + text.slice(from, to);
+    last = to;
+  }
+  return out + change(text.slice(last));
+}
+
+// The end of the JSON object or array that starts at `start`, or -1 when there is none.
+function jsonEnd(text, start) {
+  const closers = [];
+  let inString = false;
+  for (let at = start; at < text.length; at++) {
+    const char = text[at];
+    if (inString) {
+      if (char === "\\") at++;
+      else if (char === "\"") inString = false;
+    } else if (char === "\"") {
+      inString = true;
+    } else if (char === "{" || char === "[") {
+      closers.push(char === "{" ? "}" : "]");
+    } else if (char === "}" || char === "]") {
+      if (closers.pop() !== char) return -1;
+      if (!closers.length) return at + 1;
+    }
+  }
+  return -1;
+}
+
+// The JSON objects and arrays in the text, also after text on a line or over several lines.
+function jsonSpans(text) {
+  const spans = [];
+  for (let at = 0; at < text.length; at++) {
+    if (text[at] !== "{" && text[at] !== "[") continue;
+    const end = jsonEnd(text, at);
+    if (end < 0) continue;
+    try {
+      JSON.parse(text.slice(at, end));
+    } catch {
+      continue;
+    }
+    spans.push([at, end]);
+    at = end - 1;
+  }
+  return spans;
+}
+
+function idsOutOfText(text) {
   return text
     .replace(new RegExp(`\\s*[(\\[]\\s*(?:(?:uuid|id)\\s*[:=]?\\s*)?${UUID}\\s*[)\\]]`, "gi"), "")
     .replace(new RegExp(`(?:[A-Za-zÅÄÖåäö]*[iI]d|uuid)\\s*[:=]\\s*["'\`]?${UUID}["'\`]?`, "gi"), "")
@@ -35,11 +92,35 @@ function noIds(text) {
     .replace(/\(\s*\)/g, "");
 }
 
+// JSON that starts a line and ends one, as lines[at..=last]: it is shown as written, in a block.
+function jsonBlock(lines, at) {
+  if (!/^\s*[{[]/.test(lines[at])) return null;
+  const rest = lines.slice(at).join("\n");
+  const start = rest.search(/[{[]/);
+  const end = jsonEnd(rest, start);
+  if (end < 0 || !/^[ \t]*(?:\n|$)/.test(rest.slice(end))) return null;
+  try {
+    JSON.parse(rest.slice(start, end));
+  } catch {
+    return null;
+  }
+  return { text: rest.slice(start, end), last: at + (rest.slice(0, end).match(/\n/g) || []).length };
+}
+
+function codeBlock(source) {
+  const block = document.createElement("pre");
+  const code = document.createElement("code");
+  code.textContent = source;
+  block.append(code);
+  return block;
+}
+
 function renderText(body, text) {
   text = noIds(String(text));
   // Some models write the two characters \n instead of a line break. Real breaks can stand in the
   // same text, since JAIne appends its own notes, so they do not tell whether this happened.
-  text = text.replaceAll("\\n", "\n");
+  // Inside JSON \n is part of a string and stays.
+  text = outsideJson(text, part => part.replaceAll("\\n", "\n"));
   const lines = text.split("\n");
   if (!lines.some(line => LIST_ITEM.test(line) || HEADING.test(line) || new RegExp(INLINE.source).test(line))) {
     body.textContent = text;
@@ -49,7 +130,16 @@ function renderText(body, text) {
   const blocks = [];
   let paragraph = null;
   let list = null;
-  for (const line of lines) {
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at];
+    const json = jsonBlock(lines, at);
+    if (json) {
+      blocks.push(codeBlock(json.text));
+      paragraph = null;
+      list = null;
+      at = json.last;
+      continue;
+    }
     const item = LIST_ITEM.exec(line);
     const heading = HEADING.exec(line);
     if (item) {
@@ -115,6 +205,8 @@ let renderedOptionsKey = null;
 let targetRepository = null;
 let targetRepositoryError = "";
 let stateEvents = [];
+let pendingFresh = null;
+let freshBusy = false;
 
 $("back").href = `/simple/${params.get("ims") === "run" ? "?ims=run" : ""}#${encodeURIComponent(token)}`;
 
@@ -153,6 +245,7 @@ function showError(error) {
   JAIneFeedback.notify(`Kunde inte bekräfta körningens tillstånd: ${error.message}`, { error: true, key: "connection" });
   $("connection").textContent = "Tillståndet är inte bekräftat just nu.";
   $("connection").className = "";
+  $("fresh-target").hidden = true;
   $("state").textContent = run ? `${run.state} (inaktuell)` : "Ej ansluten";
   for (const id of ["stop", "resume", "fork", "approve", "request-changes"]) $(id).disabled = true;
 }
@@ -312,6 +405,7 @@ function showStatistics(stats) {
   rows.push(row("Övrig tid (egen bearbetning, glapp)", [duration(stats.totals.otherMs), "", "", ""]));
   $("statistics-table").replaceChildren(...rows);
   $("statistics-note").textContent = "Aktiv tid är modellens anrop och verktygen. Väntan är tiden från att ett beslut begärs till att du svarar. Faserna följer vilken fas varje modellanrop gjordes i.";
+  if (stats.sourceCoverage?.summary) $("statistics-note").textContent += " " + stats.sourceCoverage.summary;
   $("statistics").hidden = false;
 }
 async function loadStatistics() {
@@ -375,6 +469,13 @@ function render(snapshot) {
     ? "Avbrott bekräftat. Redan utförda ändringar bevaras."
     : "";
   const unresolved = run.unresolvedOperations || [];
+  const target = run.approvedRepositoryName || run.newRepositoryName;
+  $("repository-target").hidden = !target && !run.repositoryId;
+  $("repository-target").textContent = run.repositoryId
+    ? `Godkänt målrepo: ${target || "befintligt repo"}. Ett meddelande byter inte målrepo.`
+    : target ? `Kräver ett nytt tomt repo med namnet ${target}.` : "";
+  $("fresh-target").hidden = !["stopped", "blocked", "completed"].includes(run.state)
+    || unresolved.length > 0 || !run.sourceManifestId || !run.agent;
   $("block-detail").hidden = run.state !== "blocked" && !unresolved.length;
   const latestStateEvent = stateEvents.findLast(event => event.seq <= run.eventSeq);
   $("block-reason").textContent = run.state === "blocked"
@@ -393,6 +494,8 @@ function render(snapshot) {
     ? ["stopped", "blocked"].includes(run.state)
       ? "Välj Fortsätt för att försöka stämma av skrivningarna innan nytt arbete kan börja. Avstämningen kan kräva ytterligare åtgärder."
       : "Skrivningarnas utfall behöver stämmas av innan nytt arbete kan fortsätta."
+    : run.state === "blocked" && run.repositoryId && !$("fresh-target").hidden
+      ? "Fortsätt återupptar arbetet i samma repo. För ett annat mål väljer du Starta i nytt tomt repo."
     : run.state === "blocked" ? "Åtgärda orsaken och välj Fortsätt för att försöka återuppta arbetet." : "";
   const decision = run.pendingDecision;
   if (targetDecisionId !== decision?.decisionId) {
@@ -594,7 +697,7 @@ async function openArtifact(artifactId) {
     const sources = document.createElement("p");
     sources.textContent = `Källor: ${data.sourceRefs?.map(sourceName).join(", ") || "inga angivna"}`;
     const content = document.createElement("pre");
-    content.textContent = fieldText(data.content);
+    content.textContent = (data.currentSourceCoverage ? "Aktuell redovisning för körningen\n" + data.currentSourceCoverage + "\n\n" : "") + fieldText(data.content);
     detail.append(title, sources, content);
   } catch (error) {
     detail.textContent = `Underlaget kunde inte läsas: ${error.message}`;
@@ -784,6 +887,29 @@ $("message-form").onsubmit = async event => {
 
 $("stop").onclick = () => command("stop");
 $("resume").onclick = () => command("resume");
+$("fresh-start").onclick = async () => {
+  if (freshBusy || $("fresh-target").hidden) return;
+  const name = $("fresh-name").value.trim();
+  if (!name) return JAIneFeedback.notify("Ange namnet på det nya repot.", { error: true });
+  if (!pendingFresh || pendingFresh.newRepositoryName !== name || pendingFresh.sourceManifestId !== run.sourceManifestId) {
+    const { provider, model, reasoningEffort, reasoningByPhase } = run.agent;
+    pendingFresh = { projectId, sourceManifestId: run.sourceManifestId, provider, model, reasoningEffort,
+      reasoningByPhase, newRepositoryName: name, idempotencyKey: crypto.randomUUID() };
+  }
+  freshBusy = true;
+  $("fresh-start").disabled = $("fresh-name").disabled = true;
+  try {
+    const created = await request("/v1/ims/runs", { method: "POST", body: JSON.stringify(pendingFresh) });
+    if (!created.runId || created.newRepositoryName !== name) throw new Error("Nytt målrepo kunde inte bekräftas");
+    params.set("runId", created.runId);
+    location.href = location.pathname + "?" + params + "#" + encodeURIComponent(token);
+  } catch (error) {
+    if (error.status && error.status < 500) pendingFresh = null;
+    freshBusy = false;
+    $("fresh-start").disabled = $("fresh-name").disabled = false;
+    JAIneFeedback.notify(error.message, { error: true });
+  }
+};
 $("fork").onclick = () => {
   const checkpoint = run?.lastCheckpoint;
   if (!checkpoint) return;
@@ -989,6 +1115,8 @@ $("create").onclick = async () => {
       });
       pendingCreate = { projectId, sourceManifestId: manifest.manifestId,
         provider: $("provider").value, model: $("model").value, idempotencyKey: crypto.randomUUID() };
+      const name = $("new-repository-name").value.trim();
+      if (name) pendingCreate.newRepositoryName = name;
       if ($("reasoning").value) pendingCreate.reasoningEffort = $("reasoning").value;
       const phases = phaseLevels("reasoning");
       if (Object.keys(phases).length) pendingCreate.reasoningByPhase = phases;
@@ -1026,12 +1154,16 @@ if (!projectId || !token) {
   $("state").textContent = "Nytt uppdrag";
   $("connection").textContent = "Välj källmapp för en ny körning.";
   loadProviders().catch(showError);
-  request(`/v1/ims/runs?projectId=${encodeURIComponent(projectId)}`).then(data => {
+  async function loadRuns(before = "") {
+    const suffix = before ? "&before=" + encodeURIComponent(before) : "";
+    const data = await request("/v1/ims/runs?projectId=" + encodeURIComponent(projectId) + "&limit=25" + suffix);
     if (!Array.isArray(data.runs)) throw new Error("Ogiltig körningslista");
     if (!data.runs.length) return;
-    const heading = document.createElement("h3");
-    heading.textContent = "Tidigare körningar";
-    $("previous-runs").append(heading);
+    if (!before) {
+      const heading = document.createElement("h3");
+      heading.textContent = "Tidigare körningar";
+      $("previous-runs").append(heading);
+    }
     for (const previous of data.runs) {
       const link = document.createElement("a");
       link.href = `/simple/ims-run?projectId=${encodeURIComponent(projectId)}&runId=${encodeURIComponent(previous.runId)}${params.get("ims") === "run" ? "&ims=run" : ""}#${encodeURIComponent(token)}`;
@@ -1040,5 +1172,16 @@ if (!projectId || !token) {
       line.append(link);
       $("previous-runs").append(line);
     }
-  }).catch(showError);
+    if (data.next) {
+      const more = document.createElement("button");
+      more.textContent = "Visa fler körningar";
+      more.onclick = async () => {
+        more.disabled = true;
+        try { await loadRuns(data.next); more.remove(); }
+        catch (error) { more.disabled = false; showError(error); }
+      };
+      $("previous-runs").append(more);
+    }
+  }
+  loadRuns().catch(showError);
 }

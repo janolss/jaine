@@ -12,286 +12,17 @@ use uuid::Uuid;
 
 use super::*;
 
+mod approval;
+mod coverage;
+mod reads;
+mod reviews;
+mod schema;
+use reads::{load, view};
+use schema::{SCHEMA, migrate};
 mod work;
 pub(crate) use work::WorkItem;
 
 pub(crate) const DB_NAME: &str = "ims-runs.sqlite3";
-
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS runs (
-  run_id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL,
-  state TEXT NOT NULL,
-  revision INTEGER NOT NULL,
-  event_seq INTEGER NOT NULL,
-  step TEXT,
-  instruction_version TEXT NOT NULL,
-  source_manifest_id TEXT NOT NULL,
-  agent TEXT NOT NULL DEFAULT '{}',
-  repository_id TEXT,
-  pending_decision TEXT,
-  mandate TEXT,
-  last_checkpoint TEXT,
-  stop_info TEXT,
-  forked_from TEXT,
-  worker_epoch INTEGER NOT NULL DEFAULT 0,
-  create_key TEXT,
-  create_hash TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS runs_create_key ON runs(project_id, create_key) WHERE create_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS runs_project ON runs(project_id, created_at);
-CREATE TABLE IF NOT EXISTS events (
-  run_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  at INTEGER NOT NULL,
-  kind TEXT NOT NULL,
-  level TEXT NOT NULL,
-  message TEXT NOT NULL,
-  data TEXT NOT NULL,
-  PRIMARY KEY (run_id, seq)
-);
-CREATE INDEX IF NOT EXISTS events_inference ON events(run_id, seq)
-  WHERE kind IN ('provider.waiting','provider.activity','provider.finished');
--- The latest request of a run, as fingerprints only, to compare the next one with.
-CREATE TABLE IF NOT EXISTS provisions (
-    run_id TEXT PRIMARY KEY,
-    request TEXT NOT NULL,
-    sent INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS phase_tools (
-    run_id TEXT NOT NULL,
-    phase TEXT NOT NULL,
-    name TEXT NOT NULL,
-    UNIQUE (run_id, phase, name)
-);
-CREATE TABLE IF NOT EXISTS run_languages (
-    run_id TEXT PRIMARY KEY,
-    languages TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS source_progress (
-    run_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
-    upto INTEGER NOT NULL,
-    complete INTEGER NOT NULL,
-    failed INTEGER NOT NULL,
-    UNIQUE (run_id, source_id)
-);
-CREATE TABLE IF NOT EXISTS flow_inventory (
-    run_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    flows TEXT NOT NULL,
-    no_flows TEXT NOT NULL,
-    UNIQUE (run_id, source_id)
-);
-CREATE TABLE IF NOT EXISTS source_reads (
-    run_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    UNIQUE (run_id, source_id)
-);
-CREATE TABLE IF NOT EXISTS information_needs (
-    run_id TEXT NOT NULL,
-    need_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    status TEXT NOT NULL,
-    criticality TEXT NOT NULL,
-    scopes TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    evidence TEXT NOT NULL,
-    registry TEXT NOT NULL,
-    searches INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (run_id, need_id)
-);
-CREATE TABLE IF NOT EXISTS work_items (
-    run_id TEXT NOT NULL,
-    item_id TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    name TEXT NOT NULL,
-    parent TEXT,
-    band TEXT,
-    status TEXT NOT NULL,
-    model_id TEXT,
-    form TEXT,
-    UNIQUE (run_id, item_id)
-);
-CREATE TABLE IF NOT EXISTS source_searches (
-    run_id TEXT NOT NULL,
-    query TEXT NOT NULL,
-    registry TEXT NOT NULL,
-    matches INTEGER NOT NULL,
-    repeats INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (run_id, query, registry)
-);
-CREATE TABLE IF NOT EXISTS tool_results (
-    run_id TEXT NOT NULL,
-    result_id TEXT PRIMARY KEY,
-    tool TEXT NOT NULL,
-    content TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS transcripts (
-    run_id TEXT PRIMARY KEY,
-    prefix TEXT NOT NULL,
-    messages TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS token_samples (
-    provider TEXT NOT NULL,
-    model TEXT NOT NULL,
-    bytes INTEGER NOT NULL,
-    tokens INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS prompt_fingerprints (
-    run_id TEXT PRIMARY KEY,
-    data TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS commands (
-  run_id TEXT NOT NULL,
-  idem_key TEXT NOT NULL,
-  hash TEXT NOT NULL,
-  result TEXT NOT NULL,
-  at INTEGER NOT NULL,
-  PRIMARY KEY (run_id, idem_key)
-);
-CREATE TABLE IF NOT EXISTS operations (
-  op_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  epoch INTEGER NOT NULL,
-  tool TEXT NOT NULL,
-  class TEXT NOT NULL,
-  repository_id TEXT NOT NULL,
-  target TEXT,
-  args_digest TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  state TEXT NOT NULL,
-  evidence TEXT,
-  intent_at INTEGER NOT NULL,
-  finished_at INTEGER,
-  touches TEXT
-);
-CREATE INDEX IF NOT EXISTS operations_run ON operations(run_id, seq);
-CREATE TABLE IF NOT EXISTS decisions (
-  decision_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  request TEXT NOT NULL,
-  evidence_revision INTEGER NOT NULL,
-  status TEXT NOT NULL,
-  note TEXT,
-  requested_at INTEGER NOT NULL,
-  resolved_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS checkpoints (
-  checkpoint_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  label TEXT NOT NULL,
-  event_seq INTEGER NOT NULL,
-  last_op_seq INTEGER NOT NULL,
-  manifest_id TEXT NOT NULL,
-  instruction_version TEXT NOT NULL,
-  snapshot TEXT NOT NULL,
-  verified INTEGER NOT NULL,
-  at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS artifacts (
-  artifact_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  name TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  version INTEGER NOT NULL,
-  content TEXT NOT NULL,
-  source_refs TEXT NOT NULL,
-  at INTEGER NOT NULL,
-  UNIQUE (run_id, name, version)
-);
-CREATE TABLE IF NOT EXISTS models (
-  run_id TEXT NOT NULL,
-  model_id TEXT NOT NULL,
-  title TEXT NOT NULL,
-  verified INTEGER NOT NULL,
-  PRIMARY KEY (run_id, model_id)
-);
-CREATE TABLE IF NOT EXISTS plan_evidence (
-  run_id TEXT NOT NULL,
-  item_id TEXT NOT NULL,
-  artifact_id TEXT NOT NULL,
-  PRIMARY KEY (run_id, item_id)
-);
-CREATE TABLE IF NOT EXISTS pilot_scope (
-  run_id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  create_op TEXT,
-  model_id TEXT
-);
-CREATE TABLE IF NOT EXISTS model_reviews (
-  run_id TEXT NOT NULL,
-  model_id TEXT NOT NULL,
-  write_seq INTEGER NOT NULL,
-  error_count INTEGER NOT NULL,
-  warning_count INTEGER NOT NULL,
-  reviewed_at INTEGER NOT NULL,
-  overview_kind TEXT,
-  PRIMARY KEY (run_id, model_id)
-);
-CREATE TABLE IF NOT EXISTS translation_reviews (
-  run_id TEXT NOT NULL,
-  model_id TEXT NOT NULL,
-  write_seq INTEGER NOT NULL,
-  passed INTEGER NOT NULL,
-  symbol_ids TEXT NOT NULL,
-  unchanged TEXT NOT NULL,
-  PRIMARY KEY (run_id, model_id)
-);
-CREATE TABLE IF NOT EXISTS document_reviews (
-  run_id TEXT PRIMARY KEY,
-  write_seq INTEGER NOT NULL,
-  passed INTEGER NOT NULL,
-  document_count INTEGER NOT NULL,
-  language_count INTEGER NOT NULL,
-  reviewed_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS coverage_reviews (
-  run_id TEXT PRIMARY KEY,
-  write_seq INTEGER NOT NULL,
-  root_model_id TEXT NOT NULL,
-  register_artifact_id TEXT NOT NULL,
-  build_artifact_id TEXT NOT NULL,
-  expected_count INTEGER NOT NULL,
-  matched_models TEXT NOT NULL,
-  passed INTEGER NOT NULL,
-  reviewed_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS navigation_reviews (
-  run_id TEXT PRIMARY KEY,
-  write_seq INTEGER NOT NULL,
-  root_model_id TEXT NOT NULL,
-  reachable_models TEXT NOT NULL,
-  reviewed_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS delivery_approvals (
-  run_id TEXT PRIMARY KEY,
-  decision_id TEXT NOT NULL,
-  write_seq INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS run_messages (
-  run_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  idem_key TEXT NOT NULL,
-  text TEXT NOT NULL,
-  at INTEGER NOT NULL,
-  delivered INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (run_id, seq),
-  UNIQUE (run_id, idem_key)
-);
-CREATE TABLE IF NOT EXISTS reservations (
-  repository_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  at INTEGER NOT NULL
-);
-";
 
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -457,31 +188,6 @@ pub(crate) fn for_data(data: &Path) -> Result<Arc<Store>, StoreError> {
     Ok(store)
 }
 
-/// Adds what an older run store lacks.
-fn migrate(conn: &Connection) -> Result<(), StoreError> {
-    let has_touches: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('operations') WHERE name='touches')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_touches {
-        conn.execute_batch("ALTER TABLE operations ADD COLUMN touches TEXT")?;
-    }
-    for (table, column) in [("work_items", "form"), ("model_reviews", "overview_kind")] {
-        let present: bool = conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='{column}')"
-            ),
-            [],
-            |r| r.get(0),
-        )?;
-        if !present {
-            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
-        }
-    }
-    Ok(())
-}
-
 impl Store {
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
         // Create the file privately first; SQLite then keeps its sidecar files alike.
@@ -541,22 +247,6 @@ impl Store {
         self.tx(|tx| match load(tx, run_id)? {
             Some(row) => Ok(Some(view(tx, &row)?)),
             None => Ok(None),
-        })
-    }
-
-    pub(crate) fn list(&self, project_id: &str) -> Result<Vec<RunView>, StoreError> {
-        self.tx(|tx| {
-            let ids: Vec<String> = tx
-                .prepare("SELECT run_id FROM runs WHERE project_id = ?1 ORDER BY created_at DESC, rowid DESC")?
-                .query_map([project_id], |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
-            let mut out = Vec::new();
-            for id in ids {
-                if let Some(row) = load(tx, &id)? {
-                    out.push(view(tx, &row)?);
-                }
-            }
-            Ok(out)
         })
     }
 
@@ -978,6 +668,7 @@ impl Store {
 
     // ---- create, commands ----------------------------------------------------------
 
+    #[cfg(test)]
     pub(crate) fn create_run(
         &self,
         project_id: &str,
@@ -986,6 +677,33 @@ impl Store {
         instruction_version: &str,
         agent: &AgentChoice,
     ) -> Result<(RunView, bool), StoreError> {
+        self.create_run_with_target(
+            project_id,
+            key,
+            source_manifest_id,
+            instruction_version,
+            agent,
+            None,
+        )
+    }
+
+    pub(crate) fn create_run_with_target(
+        &self,
+        project_id: &str,
+        key: &str,
+        source_manifest_id: &str,
+        instruction_version: &str,
+        agent: &AgentChoice,
+        new_name: Option<&str>,
+    ) -> Result<(RunView, bool), StoreError> {
+        let new_name = new_name.map(str::trim);
+        if new_name.is_some_and(|s| {
+            s.is_empty()
+                || s.chars().count() > super::provision::MAX_NAME
+                || s.chars().any(char::is_control)
+        }) {
+            return Err(StoreError::Invalid("Invalid new repository name".into()));
+        }
         valid_key(key)?;
         if source_manifest_id.trim().is_empty() || instruction_version.trim().is_empty() {
             return Err(StoreError::Invalid(
@@ -1001,6 +719,11 @@ impl Store {
             "{project_id}\n{source_manifest_id}\n{instruction_version}\n{}",
             json_text(agent)
         ));
+        // Preserve the original idempotency hash for clients without a target.
+        let hash = match new_name {
+            Some(name) => digest(&format!("{hash}:new:{name}")),
+            None => hash,
+        };
         self.tx(|tx| {
             let existing: Option<(String, String)> = tx
                 .query_row(
@@ -1043,6 +766,9 @@ impl Store {
                  VALUES (?1,?2,'queued',0,0,?3,?4,?8,0,?5,?6,?7,?7)",
                 params![row.run_id, project_id, instruction_version, source_manifest_id, key, hash, now, json_text(agent)],
             )?;
+            if let Some(name) = new_name {
+                tx.execute("INSERT INTO new_repository_targets(run_id,name) VALUES(?1,?2)",params![row.run_id,name])?;
+            }
             commit_row(
                 tx,
                 &mut row,
@@ -1338,6 +1064,30 @@ impl Store {
         })
     }
 
+    /// One query per brief, independent of the number of sources.
+    pub(crate) fn inventory_progress(
+        &self,
+        run_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, super::inventory::Progress>, StoreError> {
+        self.tx(|tx| {
+            let mut query = tx.prepare(
+                "SELECT source_id, upto, complete, failed FROM source_progress WHERE run_id=?1",
+            )?;
+            Ok(query
+                .query_map([run_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        super::inventory::Progress {
+                            upto: r.get::<_, i64>(1)?.max(0) as u64,
+                            complete: r.get(2)?,
+                            failed: r.get(3)?,
+                        },
+                    ))
+                })?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
     pub(crate) fn source_progress(
         &self,
         run_id: &str,
@@ -1368,6 +1118,13 @@ impl Store {
         progress: super::inventory::Progress,
     ) -> Result<(), StoreError> {
         self.tx(|tx| {
+            if (progress.complete || progress.upto > 0) && !coverage::preparation_approved(tx, run_id)? {
+                tx.execute(
+                    "UPDATE inventory_manifest SET excluded_reason=NULL
+                     WHERE run_id=?1 AND source_id=?2 AND excluded_reason IS NOT NULL",
+                    params![run_id,source_id],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO source_progress (run_id, source_id, upto, complete, failed) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(run_id, source_id) DO UPDATE SET upto=excluded.upto, complete=excluded.complete, failed=excluded.failed",
                 params![run_id, source_id, progress.upto as i64, progress.complete, progress.failed],
@@ -1383,6 +1140,13 @@ impl Store {
         source: &super::inventory::Inventoried,
     ) -> Result<(), StoreError> {
         self.tx(|tx| {
+            if coverage::preparation_approved(tx,run_id)? && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inventory_manifest
+                 WHERE run_id=?1 AND source_id=?2 AND excluded_reason IS NOT NULL)",
+                params![run_id,source.source_id], |r|r.get::<_,bool>(0),
+            )? {
+                return Err(StoreError::Invalid("this source was excluded from the approved preparation".into()));
+            }
             tx.execute(
                 "INSERT INTO flow_inventory (run_id, source_id, name, flows, no_flows) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(run_id, source_id) DO UPDATE SET name=excluded.name, flows=excluded.flows, no_flows=excluded.no_flows",
                 params![run_id, source.source_id, source.name, json_text(&source.flows), source.no_flows],
@@ -1753,6 +1517,9 @@ impl Store {
             "search.reused" => "search.reused",
             "evidence.auto" => "evidence.auto",
             "readiness.checked" => "readiness.checked",
+            "tools.redirect" => "tools.redirect",
+            "tools.recovery" => "tools.recovery",
+            "inventory.saved" => "inventory.saved",
             "reasoning.changed" => "reasoning.changed",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
         };
@@ -1863,8 +1630,10 @@ impl Store {
         let (decision, _) = self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
             if row.instruction_version == "ims-plan-v3" {
                 validate_plan_decision(tx, row, request, purpose)?;
+                approval::check_transition(tx,row,request,purpose)?;
                 validate_forked_pilot(tx, row, purpose)?;
             }
+            check_target(tx, row, request.repository_id.as_deref(), identity.map(|i| i.name.as_str()), request.new_repository.as_ref(), purpose)?;
             if let Some(repo) = &request.repository_id
                 && let Some(other) = reserved_by(tx, repo)?
                     && other != row.run_id {
@@ -1890,6 +1659,9 @@ impl Store {
             } else { None };
             // Some models write the two characters \n instead of a line break.
             let mut summary = clip(request.summary.replace("\\n", "\n").trim(), 3000);
+            if purpose==Some("preparation_review") && let Some(c)=coverage::report(tx,run_id)? {
+                summary=format!("{}\n\n{}",c.details(),summary);
+            }
             if matches!(purpose, Some("pilot_review" | "delivery_review")) {
                 let unchanged = unchanged_titles(tx, row)?;
                 if !unchanged.is_empty() {
@@ -2178,6 +1950,11 @@ impl Store {
             epoch,
             &[RunState::Running, RunState::Reconciling],
             |tx, row| {
+                if row.repository_id.is_none() && required_new_name(tx, row)?.is_some() {
+                    return Err(StoreError::Invalid(
+                        "This run requires creation of a new repository".into(),
+                    ));
+                }
                 if row
                     .repository_id
                     .as_deref()
@@ -2249,7 +2026,7 @@ impl Store {
                     })?
                     .collect::<Result<_, _>>()?;
                 let decisions: Vec<Value> = tx
-                    .prepare("SELECT decision_id, status FROM decisions WHERE run_id = ?1 AND status != 'pending' ORDER BY requested_at")?
+                    .prepare("SELECT decision_id, status FROM decisions WHERE run_id = ?1 AND status NOT IN ('pending','superseded') ORDER BY requested_at")?
                     .query_map([&row.run_id], |r| {
                         Ok(json!({"decisionId": r.get::<_, String>(0)?, "status": r.get::<_, String>(1)?}))
                     })?
@@ -2362,6 +2139,10 @@ impl Store {
                     "the run cannot complete while a write has an unknown outcome".into(),
                 ));
             }
+            let summary=match coverage::report(tx,run_id)? {
+                Some(c)=>clip(&format!("{}\n\n{}",c.summary,summary),MAX_EVENT_MESSAGE),
+                None=>summary.clone(),
+            };
             row.state = RunState::Completed;
             row.pending_decision = None;
             release(tx, &row.run_id)?;
@@ -2403,184 +2184,6 @@ impl Store {
             }
             tx.execute("INSERT INTO plan_evidence(run_id, item_id, artifact_id) VALUES (?1, ?2, ?3) ON CONFLICT(run_id, item_id) DO UPDATE SET artifact_id = excluded.artifact_id", params![row.run_id, item_id, artifact_id])?;
             Ok(((), vec![ev("plan.evidence", Level::Info, format!("Underlag registrerat för {item_id}"), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))]))
-        }).map(|(_, view)| view)
-    }
-
-    pub(crate) fn record_model_review(
-        &self,
-        run_id: &str,
-        epoch: i64,
-        model_id: &str,
-        errors: i64,
-        warnings: i64,
-    ) -> Result<RunView, StoreError> {
-        if Uuid::parse_str(model_id).is_err() || errors < 0 || warnings < 0 {
-            return Err(StoreError::Invalid("invalid model review".into()));
-        }
-        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
-            tx.execute("INSERT INTO model_reviews(run_id,model_id,write_seq,error_count,warning_count,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,model_id) DO UPDATE SET write_seq=excluded.write_seq,error_count=excluded.error_count,warning_count=excluded.warning_count,reviewed_at=excluded.reviewed_at", params![row.run_id,model_id,seq,errors,warnings,now_ms()])?;
-            Ok(((), vec![ev("model.reviewed", Level::Info, "Modellgranskning registrerad", json!({"modelId":model_id,"errors":errors,"warnings":warnings,"writeSeq":seq}))]))
-        }).map(|(_, view)| view)
-    }
-
-    /// What the latest review of a model was told the model is (flow or grouping), so that
-    /// an overview is closed only after it was reviewed as what the register says it is.
-    pub(crate) fn record_review_kind(
-        &self,
-        run_id: &str,
-        epoch: i64,
-        model_id: &str,
-        kind: Option<&str>,
-    ) -> Result<RunView, StoreError> {
-        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            tx.execute(
-                "UPDATE model_reviews SET overview_kind=?3 WHERE run_id=?1 AND model_id=?2",
-                params![row.run_id, model_id, kind],
-            )?;
-            Ok(((), vec![]))
-        })
-        .map(|(_, view)| view)
-    }
-
-    /// What modelM8's review said about the languages of one model: whether every title is
-    /// there, which symbols the model holds and which titles the agent declared proper names.
-    pub(crate) fn record_translation_review(
-        &self,
-        run_id: &str,
-        epoch: i64,
-        model_id: &str,
-        passed: bool,
-        symbols: &[String],
-        unchanged: &[String],
-    ) -> Result<RunView, StoreError> {
-        if Uuid::parse_str(model_id).is_err() || symbols.len() > 10_000 || unchanged.len() > 10_000
-        {
-            return Err(StoreError::Invalid("invalid translation review".into()));
-        }
-        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
-            tx.execute("INSERT INTO translation_reviews(run_id,model_id,write_seq,passed,symbol_ids,unchanged) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,model_id) DO UPDATE SET write_seq=excluded.write_seq,passed=excluded.passed,symbol_ids=excluded.symbol_ids,unchanged=excluded.unchanged", params![row.run_id,model_id,seq,passed,json_text(&symbols),json_text(&unchanged)])?;
-            Ok(((), vec![ev("translations.reviewed", Level::Info, "Modellens språk granskade", json!({"modelId":model_id,"passed":passed,"unchanged":unchanged.len()}))]))
-        }).map(|(_, view)| view)
-    }
-
-    pub(crate) fn clear_coverage_review(
-        &self,
-        run_id: &str,
-        epoch: i64,
-    ) -> Result<RunView, StoreError> {
-        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            tx.execute(
-                "DELETE FROM coverage_reviews WHERE run_id=?1",
-                [&row.run_id],
-            )?;
-            Ok((
-                (),
-                vec![ev(
-                    "coverage.incomplete",
-                    Level::Info,
-                    "Processtäckningen kunde inte verifieras",
-                    json!({}),
-                )],
-            ))
-        })
-        .map(|(_, view)| view)
-    }
-
-    pub(crate) fn record_coverage_review(
-        &self,
-        run_id: &str,
-        epoch: i64,
-        root: &str,
-        expected_count: i64,
-        models: &[String],
-        passed: bool,
-    ) -> Result<RunView, StoreError> {
-        if Uuid::parse_str(root).is_err()
-            || !(1..=10_000).contains(&expected_count)
-            || models.len() > 10_000
-            || models.iter().any(|id| Uuid::parse_str(id).is_err())
-        {
-            return Err(StoreError::Invalid(
-                "invalid process coverage review".into(),
-            ));
-        }
-        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
-            let (register, build) = match (current_evidence(tx, row, "register"), current_evidence(tx, row, "build")) {
-                (Err(error), _) if !matches!(error, StoreError::Invalid(_)) => return Err(error),
-                (_, Err(error)) if !matches!(error, StoreError::Invalid(_)) => return Err(error),
-                (Ok(register), Ok(build)) => (register, build),
-                _ => {
-                    tx.execute("DELETE FROM coverage_reviews WHERE run_id=?1", [&row.run_id])?;
-                    return Ok(((), vec![ev("coverage.incomplete", Level::Info, "Processtäckningen behöver aktuellt register och byggunderlag", json!({}))]));
-                }
-            };
-            tx.execute("INSERT INTO coverage_reviews(run_id,write_seq,root_model_id,register_artifact_id,build_artifact_id,expected_count,matched_models,passed,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(run_id) DO UPDATE SET write_seq=excluded.write_seq,root_model_id=excluded.root_model_id,register_artifact_id=excluded.register_artifact_id,build_artifact_id=excluded.build_artifact_id,expected_count=excluded.expected_count,matched_models=excluded.matched_models,passed=excluded.passed,reviewed_at=excluded.reviewed_at", params![row.run_id,seq,root,register,build,expected_count,json_text(&models),passed,now_ms()])?;
-            Ok(((), vec![ev("coverage.reviewed", Level::Info, "Processtäckning granskad", json!({"rootModelId":root,"expected":expected_count,"passed":passed,"writeSeq":seq}))]))
-        }).map(|(_, view)| view)
-    }
-
-    pub(crate) fn clear_navigation_review(
-        &self,
-        run_id: &str,
-        epoch: i64,
-    ) -> Result<RunView, StoreError> {
-        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            tx.execute(
-                "DELETE FROM navigation_reviews WHERE run_id=?1",
-                [&row.run_id],
-            )?;
-            Ok((
-                (),
-                vec![ev(
-                    "navigation.incomplete",
-                    Level::Info,
-                    "Navigationen kunde inte verifieras",
-                    json!({}),
-                )],
-            ))
-        })
-        .map(|(_, view)| view)
-    }
-
-    pub(crate) fn record_navigation_review(
-        &self,
-        run_id: &str,
-        epoch: i64,
-        root: &str,
-        models: &[String],
-    ) -> Result<RunView, StoreError> {
-        if Uuid::parse_str(root).is_err()
-            || !models.iter().any(|id| id == root)
-            || models.len() > 10_000
-            || models.iter().any(|id| Uuid::parse_str(id).is_err())
-        {
-            return Err(StoreError::Invalid("invalid navigation review".into()));
-        }
-        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
-            tx.execute("INSERT INTO navigation_reviews(run_id,write_seq,root_model_id,reachable_models,reviewed_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(run_id) DO UPDATE SET write_seq=excluded.write_seq,root_model_id=excluded.root_model_id,reachable_models=excluded.reachable_models,reviewed_at=excluded.reviewed_at", params![row.run_id,seq,root,json_text(&models),now_ms()])?;
-            Ok(((), vec![ev("navigation.reviewed", Level::Info, "Modellnavigation granskad", json!({"rootModelId":root,"models":models.len(),"writeSeq":seq}))]))
-        }).map(|(_, view)| view)
-    }
-
-    pub(crate) fn record_document_review(
-        &self,
-        run_id: &str,
-        epoch: i64,
-        passed: bool,
-        documents: i64,
-        languages: i64,
-    ) -> Result<RunView, StoreError> {
-        if documents < 0 || languages < 0 {
-            return Err(StoreError::Invalid("invalid document review".into()));
-        }
-        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
-            tx.execute("INSERT INTO document_reviews(run_id,write_seq,passed,document_count,language_count,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id) DO UPDATE SET write_seq=excluded.write_seq,passed=excluded.passed,document_count=excluded.document_count,language_count=excluded.language_count,reviewed_at=excluded.reviewed_at", params![row.run_id,seq,passed,documents,languages,now_ms()])?;
-            Ok(((), vec![ev("documents.reviewed", Level::Info, "Dokumentlänkar granskade", json!({"passed":passed,"documents":documents,"languages":languages,"writeSeq":seq}))]))
         }).map(|(_, view)| view)
     }
 
@@ -2970,8 +2573,13 @@ impl Store {
                 )?;
                 match row.state {
                     RunState::WaitingForDecision => {
-                        // The decision is durable; nothing needs to run until it is answered.
-                        Ok(((), vec![]))
+                        let mut events=Vec::new();
+                        approval::retire_duplicate(tx,row,&mut events)?;
+                        if !events.is_empty() {
+                            approval::record(tx,row,&mut events)?;
+                            events.extend(confirm_stop(tx,row)?);
+                        }
+                        Ok(((),events))
                     }
                     _ => {
                         let unknown = unresolved_count(tx, &row.run_id)?;
@@ -3013,7 +2621,7 @@ impl Store {
         self.tx(|tx| {
             Ok(tx
                 .query_row(
-                    "SELECT status, COALESCE(note,'') FROM decisions WHERE run_id = ?1 AND status != 'pending'
+                    "SELECT status, COALESCE(note,'') FROM decisions WHERE run_id = ?1 AND status NOT IN ('pending','superseded')
                      ORDER BY resolved_at DESC, rowid DESC LIMIT 1",
                     [run_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3071,7 +2679,9 @@ impl Store {
                     })
                 })?
                 .collect::<Result<_, _>>()?;
-            Ok(super::statistics::compute(&events, &waits))
+            let mut stats=super::statistics::compute(&events,&waits);
+            if let Some(c)=coverage::report(tx,run_id)? {stats["sourceCoverage"]=json!(c);}
+            Ok(stats)
         })
     }
 
@@ -3105,7 +2715,7 @@ fn also_shown_in(tx: &Transaction, run_id: &str, flow: &str) -> Result<Vec<Strin
 fn decisions_of(tx: &Transaction, run_id: &str) -> Result<Vec<Value>, StoreError> {
     let mut query = tx.prepare(
         "SELECT request, status, COALESCE(note, '') FROM decisions
-         WHERE run_id = ?1 AND status != 'pending' ORDER BY resolved_at, rowid",
+         WHERE run_id = ?1 AND status NOT IN ('pending','superseded') ORDER BY resolved_at, rowid",
     )?;
     let rows = query.query_map([run_id], |row| {
         let request: String = row.get(0)?;
@@ -3191,46 +2801,6 @@ fn class_parse(name: &str) -> ToolClass {
     }
 }
 
-fn load(tx: &Transaction, run_id: &str) -> Result<Option<Row>, StoreError> {
-    Ok(tx
-        .query_row(
-            "SELECT run_id, project_id, state, revision, event_seq, step, instruction_version,
-                    source_manifest_id, repository_id, pending_decision, mandate, last_checkpoint,
-                    stop_info, forked_from, worker_epoch, created_at, updated_at, agent
-             FROM runs WHERE run_id = ?1",
-            [run_id],
-            |r| {
-                let state: String = r.get(2)?;
-                Ok(Row {
-                    run_id: r.get(0)?,
-                    project_id: r.get(1)?,
-                    state: RunState::parse(&state).unwrap_or(RunState::Blocked),
-                    revision: r.get(3)?,
-                    event_seq: r.get(4)?,
-                    step: r.get(5)?,
-                    instruction_version: r.get(6)?,
-                    source_manifest_id: r.get(7)?,
-                    repository_id: r.get(8)?,
-                    pending_decision: from_json(r.get(9)?),
-                    mandate: from_json(r.get(10)?),
-                    last_checkpoint: from_json(r.get(11)?),
-                    stop_info: from_json(r.get(12)?),
-                    forked_from: from_json(r.get(13)?),
-                    worker_epoch: r.get(14)?,
-                    created_at: r.get(15)?,
-                    updated_at: r.get(16)?,
-                    agent: from_json(r.get(17)?).unwrap_or(AgentChoice {
-                        provider: String::new(),
-                        model: String::new(),
-                        reasoning_effort: None,
-                        reasoning_by_phase: Default::default(),
-                    }),
-                })
-            },
-        )
-        .optional()?)
-}
-
 fn commit_row(tx: &Transaction, row: &mut Row, events: Vec<NewEvent>) -> Result<(), StoreError> {
     let now = now_ms();
     for event in events {
@@ -3271,6 +2841,67 @@ fn commit_row(tx: &Transaction, row: &mut Row, events: Vec<NewEvent>) -> Result<
             row.updated_at
         ],
     )?;
+    Ok(())
+}
+
+fn required_new_name(tx: &Transaction, row: &Row) -> Result<Option<String>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT name FROM new_repository_targets WHERE run_id=?1",
+            [&row.run_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+// A rename must not silently change the target of an earlier approval.
+// Use the first approval, including for runs saved before this check existed.
+fn approved_name(tx: &Transaction, row: &Row) -> Result<Option<String>, StoreError> {
+    let Some(repo) = &row.repository_id else {
+        return Ok(None);
+    };
+    if let Some(name) = required_new_name(tx, row)? {
+        return Ok(Some(name));
+    }
+    Ok(tx.query_row("SELECT json_extract(request,'$.repositoryName') FROM decisions
+        WHERE run_id=?1 AND status='approved' AND json_extract(request,'$.repositoryId')=?2
+        AND json_extract(request,'$.repositoryName') IS NOT NULL ORDER BY requested_at,rowid LIMIT 1",
+        params![row.run_id, repo], |r| r.get(0)).optional()?)
+}
+
+fn check_target(
+    tx: &Transaction,
+    row: &Row,
+    id: Option<&str>,
+    name: Option<&str>,
+    new: Option<&super::NewRepository>,
+    purpose: Option<&str>,
+) -> Result<(), StoreError> {
+    if let Some(required) = required_new_name(tx, row)? {
+        if row.repository_id.is_none() {
+            if id.is_some()
+                || new.is_some_and(|n| n.name != required)
+                || (purpose == Some("preparation_review") && new.is_none())
+            {
+                return Err(StoreError::Invalid(format!(
+                    "This run requires a NEW empty repository named {required}. Request newRepository with that exact name and no repositoryId. Never reuse an existing repository."
+                )));
+            }
+        } else if new.is_some() || (id.is_some() && id != row.repository_id.as_deref()) {
+            return Err(StoreError::Invalid(format!(
+                "Only the repository {required} created for this run is allowed."
+            )));
+        }
+    }
+    if id.is_some()
+        && id == row.repository_id.as_deref()
+        && let Some(expected) = approved_name(tx, row)?
+        && name != Some(expected.as_str())
+    {
+        return Err(StoreError::Invalid(format!(
+            "Approved repository {expected} now has a different name. Do not write to it. For a new empty target use ‘Starta i nytt tomt repo’."
+        )));
+    }
     Ok(())
 }
 
@@ -3518,7 +3149,7 @@ fn approved_evidence(
     item: &str,
 ) -> Result<bool, StoreError> {
     let artifact = current_evidence(tx, row, item)?;
-    let mut query = tx.prepare("SELECT request, status FROM decisions WHERE run_id = ?1 ORDER BY requested_at DESC, rowid DESC")?;
+    let mut query = tx.prepare("SELECT request, status FROM decisions WHERE run_id = ?1 AND status!='superseded' ORDER BY requested_at DESC, rowid DESC")?;
     let decisions = query.query_map([&row.run_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
@@ -4246,14 +3877,14 @@ fn validate_plan_decision(
         [&row.run_id],
         |r| r.get(0),
     )?;
-    if writes && existing_pilot && row.repository_id.as_ref() != request.repository_id.as_ref() {
+    if existing_pilot
+        && request.repository_id.is_some()
+        && row.repository_id.as_ref() != request.repository_id.as_ref()
+    {
         return Err(StoreError::Invalid("the existing pilot belongs to a different repository; start a new run for another target".into()));
     }
-    // A later preparation review would take the build mandate away, whether answered yes or no.
-    if purpose == "preparation_review"
-        && tx.query_row("SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved' AND json_extract(request, '$.purpose')='build_write')", [&row.run_id], |r| r.get::<_, bool>(0))?
-    {
-        return Err(StoreError::Invalid("the preparation is approved and the build is under way: do not ask for a preparation review again. Go on with ims_work_item; if a write is refused for lack of a mandate, ask with purpose build_write".into()));
+    if purpose == "preparation_review" {
+        coverage::check(tx, &row.run_id)?;
     }
     let required = required_items(purpose)
         .ok_or_else(|| StoreError::Invalid("unknown decision purpose".into()))?;
@@ -4289,7 +3920,7 @@ fn validate_plan_decision(
             [&row.run_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let build_started: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved' AND json_extract(request, '$.purpose')='build_write')", [&row.run_id], |r| r.get(0))?;
+        let build_started = approval::build_started(tx, row)?;
         if row.forked_from.is_none() && !build_started && (total != 1 || verified != 1) {
             return Err(StoreError::Invalid("pilot review requires one verified pilot model: run review_process_model on the pilot, which registers it".into()));
         }
@@ -4526,61 +4157,6 @@ fn work_entries(tx: &Transaction, row: &Row) -> Result<Vec<WorkEntry>, StoreErro
         .collect::<Result<_, _>>()?)
 }
 
-fn view(tx: &Transaction, row: &Row) -> Result<RunView, StoreError> {
-    let artifacts = tx
-        .prepare(
-            "SELECT artifact_id, name, kind, version, at FROM artifacts a WHERE run_id = ?1
-             AND version = (SELECT MAX(version) FROM artifacts WHERE run_id = a.run_id AND name = a.name)
-             ORDER BY name",
-        )?
-        .query_map([&row.run_id], |r| {
-            Ok(ArtifactRef {
-                artifact_id: r.get(0)?,
-                name: r.get(1)?,
-                kind: r.get(2)?,
-                version: r.get(3)?,
-                at: r.get(4)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?;
-    let models = tx
-        .prepare("SELECT model_id, title, verified FROM models WHERE run_id = ?1 ORDER BY title")?
-        .query_map([&row.run_id], |r| {
-            Ok(ModelRef {
-                model_id: r.get(0)?,
-                title: r.get(1)?,
-                verified: r.get(2)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?;
-    Ok(RunView {
-        run_id: row.run_id.clone(),
-        project_id: row.project_id.clone(),
-        revision: row.revision,
-        event_seq: row.event_seq,
-        state: row.state,
-        step: row.step.clone(),
-        instruction_version: row.instruction_version.clone(),
-        source_manifest_id: row.source_manifest_id.clone(),
-        agent: row.agent.clone(),
-        repository_id: row.repository_id.clone(),
-        pending_decision: row.pending_decision.clone(),
-        mandate: row.mandate.clone(),
-        last_checkpoint: row.last_checkpoint.clone(),
-        stop_info: row.stop_info.clone(),
-        unresolved_operations: unresolved_ops(tx, &row.run_id)?,
-        artifacts,
-        plan_items: plan_items(tx, row)?,
-        phases: phases(tx, row)?,
-        work: work_entries(tx, row)?,
-        models,
-        forked_from: row.forked_from.clone(),
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-        active_inference: active_inference(tx, row)?,
-    })
-}
-
 fn active_inference(tx: &Transaction, row: &Row) -> Result<Option<Value>, StoreError> {
     if !matches!(row.state, RunState::Running | RunState::Reconciling) {
         return Ok(None);
@@ -4747,13 +4323,17 @@ fn resume(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> 
     row.worker_epoch += 1;
     row.state = RunState::Reconciling;
     row.stop_info = None;
+    let mut events = Vec::new();
+    approval::retire_duplicate(tx, row, &mut events)?;
+    approval::record(tx, row, &mut events)?;
     let unresolved = unresolved_count(tx, &row.run_id)?;
-    Ok(vec![ev(
+    events.push(ev(
         "resume.requested",
         Level::Info,
         "Fortsätt begärt; tillståndet verifieras före nytt arbete",
         json!({"unresolvedWrites": unresolved}),
-    )])
+    ));
+    Ok(events)
 }
 
 fn pending<'a>(row: &'a Row, decision_id: Option<&str>) -> Result<&'a PendingDecision, StoreError> {
@@ -4768,6 +4348,22 @@ fn pending<'a>(row: &'a Row, decision_id: Option<&str>) -> Result<&'a PendingDec
     }
 }
 
+impl PendingDecision {
+    fn as_request(&self) -> DecisionRequest {
+        DecisionRequest {
+            title: self.title.clone(),
+            summary: self.summary.clone(),
+            evidence: self.evidence.clone(),
+            repository_id: self.repository_id.clone(),
+            classes: self.classes.clone(),
+            area: self.area.clone(),
+            new_repository: self.new_repository.clone(),
+            languages: self.languages.clone(),
+            options: self.options.clone(),
+        }
+    }
+}
+
 fn approve(
     tx: &Transaction,
     row: &mut Row,
@@ -4775,19 +4371,18 @@ fn approve(
     note: Option<&str>,
 ) -> Result<Vec<NewEvent>, StoreError> {
     let decision = pending(row, decision_id)?.clone();
+    check_target(
+        tx,
+        row,
+        decision.repository_id.as_deref(),
+        decision.repository_name.as_deref(),
+        decision.new_repository.as_ref(),
+        decision.purpose.as_deref(),
+    )?;
     if row.instruction_version == "ims-plan-v3" {
-        let request = DecisionRequest {
-            title: decision.title.clone(),
-            summary: decision.summary.clone(),
-            evidence: decision.evidence.clone(),
-            repository_id: decision.repository_id.clone(),
-            classes: decision.classes.clone(),
-            area: decision.area.clone(),
-            new_repository: decision.new_repository.clone(),
-            languages: decision.languages.clone(),
-            options: Vec::new(),
-        };
+        let request = decision.as_request();
         validate_plan_decision(tx, row, &request, decision.purpose.as_deref())?;
+        approval::check_transition(tx, row, &request, decision.purpose.as_deref())?;
         validate_forked_pilot(tx, row, decision.purpose.as_deref())?;
         if decision.purpose.as_deref() == Some("pilot_write") {
             let title = pilot_title(tx, row)?;
@@ -4884,12 +4479,22 @@ fn approve(
     row.pending_decision = None;
     row.state = RunState::Running;
     row.worker_epoch += 1;
-    Ok(vec![ev(
+    let mut events = vec![ev(
         "decision.approved",
         Level::Info,
         decision.title,
         json!({"decisionId": decision.decision_id, "classes": decision.classes, "repositoryId": decision.repository_id}),
-    )])
+    )];
+    if decision.purpose.as_deref() == Some("pilot_review") {
+        // A previous record identifies a different decision. Preserve its artifact
+        // in history, but never use it as evidence of the new approval.
+        tx.execute(
+            "DELETE FROM plan_evidence WHERE run_id=?1 AND item_id='pilot_approval'",
+            [&row.run_id],
+        )?;
+        approval::record(tx, row, &mut events)?;
+    }
+    Ok(events)
 }
 
 fn request_changes(
@@ -5173,9 +4778,11 @@ fn fork(
             json_text(&fresh.agent)
         ],
     )?;
+    tx.execute("INSERT INTO new_repository_targets(run_id,name) SELECT ?1,name FROM new_repository_targets WHERE run_id=?2", params![fresh.run_id,row.run_id])?;
     tx.execute("INSERT INTO run_languages (run_id, languages) SELECT ?1, languages FROM run_languages WHERE run_id=?2", params![fresh.run_id, row.run_id])?;
     // What was read and found holds for the same sources.
     if manifest == row.source_manifest_id {
+        tx.execute("INSERT INTO inventory_manifest(run_id,source_id,name,status,excluded_reason) SELECT ?1,source_id,name,status,excluded_reason FROM inventory_manifest WHERE run_id=?2 ORDER BY rowid",params![fresh.run_id,row.run_id])?;
         tx.execute("INSERT INTO source_progress (run_id, source_id, upto, complete, failed) SELECT ?1, source_id, upto, complete, failed FROM source_progress WHERE run_id=?2", params![fresh.run_id, row.run_id])?;
         tx.execute("INSERT INTO flow_inventory (run_id, source_id, name, flows, no_flows) SELECT ?1, source_id, name, flows, no_flows FROM flow_inventory WHERE run_id=?2 ORDER BY rowid", params![fresh.run_id, row.run_id])?;
     }

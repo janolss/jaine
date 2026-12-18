@@ -246,6 +246,20 @@ fn bundled_command(executable: &Path) -> Result<PathBuf, ConfigError> {
     Ok(command)
 }
 
+pub fn valid_token(token: &str) -> bool {
+    (1..=4096).contains(&token.len())
+        && token != "dev-change-me"
+        && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[test]
+fn manual_tokens() {
+    for value in ["", " ", "dev-change-me", "bad token"] {
+        assert!(!valid_token(value));
+    }
+    assert!(valid_token("private-local-token"));
+}
+
 pub fn load() -> Result<Config, ConfigError> {
     load_dotenv()?;
     load_from_env()
@@ -355,7 +369,7 @@ pub(crate) fn simple_web() -> Result<Config, String> {
 fn load_from_env() -> Result<Config, ConfigError> {
     extended_session_history_enabled()?;
     let port = parse_u16("PORT", "8787")?;
-    let agent_token = required("AGENT_TOKEN", Some("dev-change-me"))?;
+    let agent_token = env::var("AGENT_TOKEN").unwrap_or_default();
     if web_modelm8_key_enabled()? {
         let transport = env::var("MODELM8_TRANSPORT").unwrap_or_default();
         let backend = env::var("TWO_C8_BASE_URL").unwrap_or_default();
@@ -801,7 +815,7 @@ mod tests {
         }
         let cfg = load_from_env().unwrap();
         assert_eq!(cfg.port, 8787);
-        assert_eq!(cfg.agent_token, "dev-change-me");
+        assert!(cfg.agent_token.is_empty());
         assert_eq!(cfg.modelm8_url, "http://127.0.0.1:3028/mcp");
         assert!(cfg.modelm8_command.is_none());
         assert_eq!(cfg.mcp_timeout_ms, 60_000);

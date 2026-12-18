@@ -290,6 +290,17 @@ pub(crate) fn call_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
+    call_with_budget(data, project_id, manifest_id, name, args, None)
+}
+
+pub(crate) fn call_with_budget(
+    data: &Path,
+    project_id: Uuid,
+    manifest_id: Uuid,
+    name: &str,
+    args: Value,
+    inventory_bytes: Option<usize>,
+) -> Result<Value, String> {
     let manifest = load_manifest(data, project_id, manifest_id)?;
     match name {
         "ims_source_list" => {
@@ -320,7 +331,10 @@ pub(crate) fn call_tool(
             let ReadArgs { source_id, offset } =
                 serde_json::from_value(args).map_err(|error| error.to_string())?;
             let text = source_text(data, &manifest, source_id)?;
-            let (chunk, next, has_more) = read_chunk(&text, offset)?;
+            let (chunk, next, has_more) = match inventory_bytes {
+                Some(bytes) => inventory_chunk(&text, offset, bytes)?,
+                None => read_chunk(&text, offset)?,
+            };
             let name = manifest
                 .sources
                 .iter()
@@ -364,6 +378,41 @@ fn search_text(source_id: Uuid, text: &str, needle: &str, matches: &mut Vec<Valu
     false
 }
 
+// Concatenate adjacent pages from one immutable snapshot. The text is JSON inside
+// a tool message, so account for both escaping passes, including control characters.
+fn inventory_chunk(
+    text: &str,
+    offset: usize,
+    mut remaining: usize,
+) -> Result<(String, usize, bool), String> {
+    let mut chars = text.chars();
+    if offset > 0 && chars.nth(offset - 1).is_none() {
+        return Err("Offset ligger utanför källan".into());
+    }
+    let mut chunk = String::new();
+    let mut next = offset;
+    for _ in 0..4 {
+        for _ in 0..24_000 {
+            let Some(ch) = chars.next() else {
+                return Ok((chunk, next, false));
+            };
+            let cost = match ch {
+                '"' | '\\' => 4,
+                '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 3,
+                '\0'..='\u{1f}' => 7,
+                _ => ch.len_utf8(),
+            };
+            if cost > remaining {
+                return Ok((chunk, next, true));
+            }
+            remaining -= cost;
+            chunk.push(ch);
+            next += 1;
+        }
+    }
+    Ok((chunk, next, !chars.as_str().is_empty()))
+}
+
 fn read_chunk(text: &str, offset: usize) -> Result<(String, usize, bool), String> {
     let total = text.chars().count();
     if offset > total {
@@ -377,6 +426,31 @@ fn read_chunk(text: &str, offset: usize) -> Result<(String, usize, bool), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inventory_combines_pages_without_utf8_gaps_or_broken_json() {
+        let text = "abÖ🙂\n\"\\\u{1}".repeat(18000);
+        let mut offset = 0;
+        let mut joined = String::new();
+        loop {
+            let (part, next, more) = inventory_chunk(&text, offset, 96000).unwrap();
+            assert!(next > offset);
+            if offset == 0 {
+                assert!(next > 24000);
+            }
+            assert!(json!(json!(part).to_string()).to_string().len() <= 96006);
+            joined.push_str(&part);
+            offset = next;
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(joined, text);
+        assert!(inventory_chunk(&text, offset + 1, 96000).is_err());
+        assert_eq!(
+            inventory_chunk(&"a".repeat(100000), 0, 96000).unwrap().1,
+            96000
+        );
+    }
 
     #[test]
     fn the_source_list_is_paged_and_complete() {

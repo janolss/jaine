@@ -375,6 +375,10 @@ pub(crate) struct RunView {
     pub(crate) step: Option<String>,
     pub(crate) instruction_version: String,
     pub(crate) source_manifest_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) new_repository_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approved_repository_name: Option<String>,
     pub(crate) agent: AgentChoice,
     pub(crate) repository_id: Option<String>,
     pub(crate) pending_decision: Option<PendingDecision>,

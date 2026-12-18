@@ -32,7 +32,7 @@ with higher priority exists. Copy the generated `AGENT_TOKEN` to the plugin's co
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | `8787` | Listening port on `127.0.0.1`. |
-| `AGENT_TOKEN` | `dev-change-me` | Bearer token for the API. The default is public; the web UIs refuse it. |
+| `AGENT_TOKEN` | required for manual startup | Use a unique random token. Empty values, whitespace, non-printable or non-ASCII characters, more than 4096 bytes and `dev-change-me` are rejected. Generate with `python3 -c "import secrets; print(secrets.token_hex(32))"` or run setup. |
 | `JAINE_CORS_ORIGIN` | unset | One exact, canonical HTTP(S) origin allowed to call the API from a browser, e.g. `http://127.0.0.1:3000`. See [CORS](#cors). |
 | `RUST_LOG` | `info` | Log filter. See [diagnostics](diagnostics.md#logging). |
 
@@ -46,8 +46,8 @@ with higher priority exists. Copy the generated `AGENT_TOKEN` to the plugin's co
 | `OLLAMA_TIMEOUT_MS` | `900000` | Timeout per Ollama request, including loading the model. Long on purpose: local models are slow and G1 analysis is a batch job. |
 | `JAINE_IMS_INFERENCE` | Unset | Optional JSON with IMS timeout and context reporting overrides by provider and model. |
 | `JAINE_IMS_TOOLS` | Unset | `full` loads every modelM8 tool into IMS requests, to compare with the selection by phase. |
-| `JAINE_DEBUG_LOG` | Off | `1` writes `debug.log` in the data directory: calls to modelM8 and Ollama, what IMS runs send and get back, and requests to the agent. Keys and tokens are left out; document and model content is not, so it is off by default. See [diagnostics](diagnostics.md#what-a-request-holds). |
-| `JAINE_DEBUG_LOG_FULL` | Off | With `JAINE_DEBUG_LOG=1`, includes fast successful IMS polling and the redacted Ollama request bodies for IMS. |
+| `JAINE_DEBUG_LOG` | Off | `1` writes operation names, timestamps, selected numeric metrics and hashed correlation IDs to `debug.log`. See [diagnostics](diagnostics.md#what-a-request-holds). |
+| `JAINE_DEBUG_LOG_FULL` | Off | With `JAINE_DEBUG_LOG=1`, enables content logging for the first 15 minutes after manual launch. May include sensitive text. The tray clears this option. |
 | `MAX_TOOL_ROUNDS` | `6` | Tool rounds per turn in the tool loop (12 in web mode; doubled for Copilot). |
 | `SOURCE_GROUNDED` | `true` | `false` uses the generic tool loop instead of the source-grounded mode. See [chat](chat.md#the-three-answering-paths). |
 
@@ -166,7 +166,8 @@ MODELM8_TRANSPORT=bundled
 JAINE_WEB_MODELM8_KEY=true
 JAINE_PERSIST_SESSIONS=false
 TWO_C8_BASE_URL=https://example.com/mt-backend
-AGENT_TOKEN=replace-with-a-unique-secret
+# Fill this in with a freshly generated private value
+AGENT_TOKEN=
 ```
 
 The backend must be HTTPS without credentials, query or fragment; plain HTTP is
@@ -269,3 +270,10 @@ Set `JAINE_IMS_INFERENCE` in the agent process environment. Each model inherits 
 - `firstResponseMs` limits waiting for response body data. In adapters that deliver only a complete reply, this limits waiting for the reply. `idleMs` applies after body data has been observed and measures the time between observed data chunks. Both are opt-in. A buffered reply can be silent while inference is progressing.
 - `contextLimit` is the operator's statement of the context window. It does not configure the model; the [context budget](diagnostics.md#context-budget) uses it when the provider reports no limit of its own. Missing measurements appear as null. What the provider itself reports is described in [diagnostics](diagnostics.md#context-limits).
 - IMS retries a temporary unavailable or rate-limit error once when the iteration has time left. A deadline or persistent provider error leaves the run blocked at its saved state. Fortsätt starts reconciliation before new work. Stopping cancels the local provider wait. An already dispatched write remains subject to write-outcome tracking and read-back.
+
+## Ollama response limits
+
+The client counts incoming bytes even without Content-Length. A response may
+contain at most 32 MiB, an individual stream line 4 MiB and a chat HTTP error
+body 64 KiB. An oversized response ends that request. Check the configured
+endpoint and reduce output or tool-result sizes before retrying.

@@ -38,7 +38,7 @@ jobs:
           node-version: "26"
 
       - name: Test web client
-        run: node --test web/simple.test.cjs
+        run: node --test web/simple.test.cjs web/ims-run.test.cjs
 
       - name: Set up Python
         uses: actions/setup-python@v5

@@ -3,7 +3,7 @@
 The agent's browser interface is available at `/simple/` when started with
 `jaine-agent web`. It is in Swedish, talks only to the agent on `127.0.0.1`,
 keeps the agent token and conversation in page memory (not browser storage),
-refuses the default token `dev-change-me`, and only answers requests with
+uses a fresh token at startup and only answers requests with
 `Host: 127.0.0.1:<port>`.
 
 The macOS package starts the same interface with *Starta JAIne.command* and the

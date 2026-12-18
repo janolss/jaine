@@ -367,3 +367,15 @@ the 2c8 API key.
 The `/v1/chats…` endpoints are also available under `/simple/chats…`; the web
 view and the plugin share the same saved chats. See
 [storage](storage.md#saved-chats) for what is saved.
+
+## Run history pages
+
+`GET /v1/ims/runs?projectId=…&limit=25` returns `runs` with `runId`, `step`,
+`state` and `createdAt`, plus `next`. Pass the URL-encoded `next` value as
+`before` until `next` is null. Limits are clamped to 1–100. The ordering is
+descending by creation time and then ID. Fetch the individual run for details.
+Omitting both paging parameters retains the existing full list response.
+
+Chat validation, conflict and missing-source failures use HTTP 400, 409 and
+404 respectively. Service failures use 503. Clients should branch on status,
+independently of the wording of `error`.

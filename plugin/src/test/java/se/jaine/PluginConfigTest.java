@@ -21,6 +21,7 @@ final class PluginConfigTest {
     field.setAccessible(true);
     Object previous = field.get(null);
     try {
+      assertThrows(IllegalArgumentException.class, () -> JaineConfig.connect("http://127.0.0.1", "dev-change-me"));
       JaineConfig.connect("http://127.0.0.1:1234/", "synthetic-token");
       assertEquals("http://127.0.0.1:1234", JaineConfig.connection().baseUrl());
       assertEquals("synthetic-token", JaineConfig.connection().token());
@@ -56,7 +57,7 @@ final class PluginConfigTest {
       System.clearProperty("jaine.agent.baseUrl");
       System.clearProperty("jaine.agent.token");
       System.setProperty("jaine.agent.file", file.toString());
-      assertEquals("dev-change-me", JaineConfig.connection().token(), "no file: the packaged defaults");
+      assertEquals("", JaineConfig.connection().token(), "no file: the packaged defaults");
 
       java.nio.file.Files.writeString(file, alive);
       java.nio.file.Files.setPosixFilePermissions(file, java.util.Set.of(
@@ -69,7 +70,7 @@ final class PluginConfigTest {
           java.nio.file.attribute.PosixFilePermission.OWNER_READ,
           java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
           java.nio.file.attribute.PosixFilePermission.GROUP_READ));
-      assertEquals("dev-change-me", JaineConfig.connection().token(), "a file others can read is not trusted");
+      assertEquals("", JaineConfig.connection().token(), "a file others can read is not trusted");
 
       for (String bad : new String[] {
           alive.replace("http://127.0.0.1:4321", "http://example.test"),
@@ -80,7 +81,7 @@ final class PluginConfigTest {
         java.nio.file.Files.setPosixFilePermissions(file, java.util.Set.of(
             java.nio.file.attribute.PosixFilePermission.OWNER_READ,
             java.nio.file.attribute.PosixFilePermission.OWNER_WRITE));
-        assertEquals("dev-change-me", JaineConfig.connection().token(), bad);
+        assertEquals("", JaineConfig.connection().token(), bad);
       }
 
       java.nio.file.Files.writeString(file, alive);
@@ -162,7 +163,7 @@ final class PluginConfigTest {
     try (InputStream config = JaineConfig.class.getResourceAsStream("/jaine.properties")) {
       assertNotNull(config);
       assertArrayEquals(("jaine.agent.baseUrl=http://127.0.0.1:8787\n"
-          + "jaine.agent.token=dev-change-me\n").getBytes(StandardCharsets.UTF_8), config.readAllBytes(),
+          + "jaine.agent.token=\n").getBytes(StandardCharsets.UTF_8), config.readAllBytes(),
           "Configure the agent at run time, not in the packaged configuration");
     }
   }

@@ -135,6 +135,7 @@ async fn visible_run(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
+    new_repository_name: Option<String>,
     project_id: String,
     idempotency_key: String,
     source_manifest_id: String,
@@ -231,12 +232,13 @@ pub(crate) async fn create(
             reasoning_effort: body.reasoning_effort,
             reasoning_by_phase: body.reasoning_by_phase,
         };
-        store.create_run(
+        store.create_run_with_target(
             &body.project_id,
             &body.idempotency_key,
             &body.source_manifest_id,
             &instruction,
             &agent,
+            body.new_repository_name.as_deref(),
         )
     })
     .await;
@@ -268,6 +270,8 @@ pub(crate) async fn create(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListQuery {
     project_id: String,
+    limit: Option<usize>,
+    before: Option<String>,
 }
 
 pub(crate) async fn list(
@@ -286,8 +290,27 @@ pub(crate) async fn list(
         return response;
     }
     let store = engine.store.clone();
-    match tokio::task::spawn_blocking(move || store.list(&query.project_id)).await {
-        Ok(Ok(runs)) => respond(StatusCode::OK, json!({"runs": runs})),
+    let before = if let Some(cursor) = query.before {
+        let Some((at, id)) = cursor
+            .split_once(':')
+            .and_then(|(at, id)| Some((at.parse::<i64>().ok()?, id)))
+            .filter(|(_, id)| !id.is_empty() && id.len() <= 128 && query.limit.is_some())
+        else {
+            return respond(StatusCode::BAD_REQUEST, json!({"error":"Invalid cursor"}));
+        };
+        Some((at, id.to_owned()))
+    } else {
+        None
+    };
+    match tokio::task::spawn_blocking(move || match query.limit {
+        Some(limit) => store.summaries(&query.project_id, before, limit.clamp(1, 100)),
+        None => store
+            .list(&query.project_id)
+            .map(|runs| json!({"runs":runs})),
+    })
+    .await
+    {
+        Ok(Ok(page)) => respond(StatusCode::OK, page),
         Ok(Err(error)) => error_response(error, None),
         Err(_) => respond(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -475,10 +498,17 @@ pub(crate) async fn artifact(
         return response;
     }
     let store = engine.store.clone();
-    match tokio::task::spawn_blocking(move || store.artifact(&run_id, &artifact_id)).await {
-        Ok(Ok(Some((meta, content, sources)))) => respond(
+    match tokio::task::spawn_blocking(move || {
+        let details = store.current_source_details(&run_id, &artifact_id)?;
+        store
+            .artifact(&run_id, &artifact_id)
+            .map(|result| result.map(|(meta, content, sources)| (meta, content, sources, details)))
+    })
+    .await
+    {
+        Ok(Ok(Some((meta, content, sources, details)))) => respond(
             StatusCode::OK,
-            json!({"artifact": meta, "content": content, "sourceRefs": sources}),
+            json!({"artifact": meta, "content": content, "sourceRefs": sources,"currentSourceCoverage":details}),
         ),
         Ok(Ok(None)) => respond(
             StatusCode::NOT_FOUND,

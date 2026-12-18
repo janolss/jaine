@@ -1563,3 +1563,30 @@ test("old messages have no invented time, notices have no controls and denied cl
   await copy.click();
   assert.match(elements["app-feedback-text"].textContent, /Kunde inte kopiera/);
 });
+
+test("JAIne web and tray use in-page controls instead of blocking browser dialogs", () => {
+  const forbidden = /(?:\b(?:alert|confirm|prompt)|\[\s*["'`](?:alert|confirm|prompt)["'`]\s*\])\s*(?:\?\.)?\s*\(/;
+  for (const root of [__dirname, path.resolve(__dirname, "../../tray/ui")]) {
+    for (const file of fs.readdirSync(root, { recursive: true })) {
+      if (!/\.(?:m?js|html|tsx?)$/.test(file)) continue;
+      const source = fs.readFileSync(path.join(root, file), "utf8");
+      const match = forbidden.exec(source);
+      if (match) assert.fail(`${file}:${source.slice(0, match.index).split("\n").length} uses a blocking dialog. Use inline feedback or explicit page actions.`);
+    }
+  }
+});
+
+test("JSON in an answer is shown as written in a block, also next to a list", async () => {
+  const { context, ready } = harness([]);
+  await ready;
+  const json = "{\n  \"processes\": [\n    {\"id\": \"a\", \"note\": \"**inte fet** och `inte kod`\"}\n  ]\n}";
+  const body = context.document.createElement("div");
+  context.renderText(body, `- Registret:\n${json}\nKlart.`);
+  const block = body.children.find(child => child.children?.[0]?.textContent === json);
+  assert.ok(block, "the JSON is one block, as written");
+  assert.equal(JSON.parse(block.children[0].textContent).processes[0].note, "**inte fet** och `inte kod`");
+  const prose = context.document.createElement("div");
+  context.renderText(prose, "- punkt\n[1] och [två] är text");
+  assert.ok(prose.children.some(child => child.children?.[0]?.nodeText && child.children[0].textContent.startsWith("[1] och")),
+    "brackets in text stay text");
+});

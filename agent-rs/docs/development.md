@@ -332,3 +332,25 @@ on macOS (agent distribution, then `JAIne.app` and `.dmg`) and
   Windows package.
 - The tray app's Windows location of the Modeling Tool `ext` folder is assumed
   and not confirmed.
+
+## Local storage measurements
+
+From the agent directory, run the opt-in measurements on an idle machine.
+
+```sh
+cargo +1.100.0 test --locked measure_storage -- --ignored --nocapture --test-threads=1
+```
+
+Each case warms up five times and reports median and p95 in microseconds
+for 100 samples. Compare the same build profile and disk on both revisions.
+
+- Session writes include the writer acknowledgement and file sync. Small records
+  are updated beside 1, 16 and 48 MiB of unrelated synthetic data.
+- IMS queries read the first 25 summaries from an in-memory SQLite fixture with
+  10, 100 and 1,000 runs that share a creation timestamp.
+- Web history lists cached summaries after 1, 50 and 500 chats of 256 turns.
+  The last case also checks that only 50 associations remain.
+
+These timings exclude HTTP, concurrent workload and provider inference. They
+are diagnostics without pass/fail latency thresholds. Use the same scenarios
+under concurrent load when tuning queueing or changing the storage format.

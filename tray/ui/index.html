@@ -42,17 +42,25 @@
       <label class="check"><input id="codex-enabled" type="checkbox"> Aktivera Codex</label>
       <small>Codex är inte stabil för IMS: leverantörens egna verktyg (kommandokörning, filändringar med mera) går inte att stänga av helt. En IMS-körning kan därför inte garanteras använda enbart JAIne:s verktyg. Aktivera bara om du förstår risken.</small>
       <div class="row"><span id="codex-status"></span><button id="codex-login" type="button">Logga in med ChatGPT</button></div>
-      <div id="codex-sandbox-row" class="row" hidden><button id="codex-sandbox" type="button">Förbered Windows-sandlådan</button><span id="codex-sandbox-status" role="status"></span></div>
+      <div id="codex-sandbox-row" hidden>
+        <details id="codex-sandbox-options">
+          <summary>Förbered Windows-sandlådan</summary>
+          <p>Detta kan ändra lokala sandlådeinställningar och behörigheter.</p>
+          <button id="codex-sandbox" type="button">Godkänn och förbered</button>
+        </details>
+        <span id="codex-sandbox-status" role="status"></span>
+      </div>
     </section>
 
     <section>
       <h2>Program</h2>
+      <p id="settings-warning" role="status" hidden>Inställningarna kunde inte läsas. Uppdateringskontrollen är avstängd. Kontrollera dina val och ändra en inställning för att spara igen.</p>
       <label class="check"><input id="autostart" type="checkbox"> Starta JAIne vid inloggning</label>
       <label class="check"><input id="notify" type="checkbox"> Visa notis när JAIne slutar fungera</label>
       <label class="check"><input id="check-updates" type="checkbox"> Sök efter uppdateringar</label>
       <small>Appen frågar var sjätte timme github.com om det finns en ny version. Om rutan är avbockad skickas inget.</small>
       <label class="check"><input id="debug-log" type="checkbox"> Debugloggning</label>
-      <small>När den är på skriver agenten ner varje anrop: vart det går och med vilken data, även innehåll från dokument och modeller. Loggen visas i JAIne under Inställningar. Ändringen startar om agenten. Slå av den när du är klar.</small>
+      <small>Loggar tekniska uppgifter om anrop. Ändringen startar om agenten. Äldre loggar kan innehålla dokumenttext.</small>
       <div class="row"><button id="open-log" type="button">Öppna loggfil</button><button id="clear-log" type="button">Nollställ loggen</button></div>
       <div class="row"><button id="restart" type="button">Starta om agenten</button></div>
     </section>

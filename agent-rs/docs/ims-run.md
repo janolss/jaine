@@ -130,7 +130,6 @@ confirmations appear as notices, see [the web UI](web-ui.md#notices).
 
 ## Debugging
 
-With `JAINE_DEBUG_LOG=1` the agent writes `debug.log`, including what a run
-sends to its model and gets back; see [diagnostics](diagnostics.md#what-a-request-holds).
+With `JAINE_DEBUG_LOG=1` the agent writes technical metadata to `debug.log`. For temporary content logging see [diagnostics](diagnostics.md#what-a-request-holds).
 `python3 scripts/ims_run_metrics.py [db] [runId-prefix]` sums the timings of
 a run from its store.

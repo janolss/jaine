@@ -233,8 +233,8 @@ While JAIne runs in web mode, the plugin finds the agent by itself through
 `agent.json` in the data directory (see the table above) and uses the same 2c8
 connection and saved chats. For an agent started otherwise, use **Anslut agent**
 (connect agent) in the plugin, or set the system property `jaine.agent.token` to
-the agent's `AGENT_TOKEN`; the JAR itself only contains the development token
-`dev-change-me`.
+the agent's `AGENT_TOKEN`. The JAR contains no token. Replace any previous
+development token by running setup or generating a private value.
 
 ## Known limitations
 

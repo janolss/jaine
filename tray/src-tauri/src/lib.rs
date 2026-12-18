@@ -33,6 +33,7 @@ struct View {
     label: String,
     /// Why the agent is not working, when it is not.
     problem: Option<String>,
+    settings_warning: bool,
     settings: Option<Settings>,
     notify: bool,
     check_updates: bool,
@@ -47,6 +48,7 @@ struct App {
     restarting: Mutex<()>,
     root: Mutex<Option<PathBuf>>,
     settings: Mutex<TraySettings>,
+    settings_warning: Mutex<bool>,
     /// Why the agent could not be started, until it has been.
     start_error: Mutex<Option<String>>,
 }
@@ -150,6 +152,7 @@ fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
             phase,
             label: phase.label().to_string(),
             problem,
+            settings_warning: *state.settings_warning.lock().unwrap(),
             settings,
             notify,
             check_updates,
@@ -313,6 +316,7 @@ fn set_options(
         debug_log,
     };
     tray_settings::save(&data_dir(&app), &settings)?;
+    *state.settings_warning.lock().unwrap() = false;
     let changed = state.settings.lock().unwrap().debug_log != debug_log;
     *state.settings.lock().unwrap() = settings;
     if changed {
@@ -380,12 +384,14 @@ pub fn run() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+            let (options, warning) = tray_settings::load(&data_dir(&handle));
             let state = Arc::new(App {
                 agent: Supervisor::default(),
                 view: Mutex::new(View {
                     phase: Phase::Starting,
                     label: Phase::Starting.label().into(),
                     problem: None,
+                    settings_warning: warning,
                     settings: None,
                     notify: true,
                     check_updates: true,
@@ -394,7 +400,8 @@ pub fn run() {
                 }),
                 restarting: Mutex::new(()),
                 root: Mutex::new(None),
-                settings: Mutex::new(tray_settings::load(&data_dir(&handle))),
+                settings: Mutex::new(options),
+                settings_warning: Mutex::new(warning),
                 start_error: Mutex::new(None),
             });
             app.manage(state.clone());

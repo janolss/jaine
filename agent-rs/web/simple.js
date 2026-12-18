@@ -713,6 +713,43 @@ function diagram(source) {
   return block;
 }
 
+// The end of the JSON object or array that starts at `start`, or -1 when there is none.
+function jsonEnd(text, start) {
+  const closers = [];
+  let inString = false;
+  for (let at = start; at < text.length; at++) {
+    const char = text[at];
+    if (inString) {
+      if (char === "\\") at++;
+      else if (char === "\"") inString = false;
+    } else if (char === "\"") {
+      inString = true;
+    } else if (char === "{" || char === "[") {
+      closers.push(char === "{" ? "}" : "]");
+    } else if (char === "}" || char === "]") {
+      if (closers.pop() !== char) return -1;
+      if (!closers.length) return at + 1;
+    }
+  }
+  return -1;
+}
+
+// JSON that starts a line and ends one, as lines[at..=last], is shown as written, in a block: as
+// text lines its indentation would be lost and `code` or **bold** in a string would be read.
+function jsonBlock(lines, at) {
+  if (!/^\s*[{[]/.test(lines[at])) return null;
+  const rest = lines.slice(at).join("\n");
+  const start = rest.search(/[{[]/);
+  const end = jsonEnd(rest, start);
+  if (end < 0 || !/^[ \t]*(?:\n|$)/.test(rest.slice(end))) return null;
+  try {
+    JSON.parse(rest.slice(start, end));
+  } catch {
+    return null;
+  }
+  return { text: rest.slice(start, end), last: at + (rest.slice(0, end).match(/\n/g) || []).length };
+}
+
 function renderText(body, text, markdown = true) {
   const lines = String(text).split("\n");
   if (!markdown || !lines.some((line, at) => FENCE.test(line) || LIST_ITEM.test(line) || HEADING.test(line) ||
@@ -746,6 +783,14 @@ function renderText(body, text, markdown = true) {
       paragraph = null;
       list = null;
       at = end - 1;
+      continue;
+    }
+    const json = jsonBlock(lines, at);
+    if (json) {
+      blocks.push(codeBlock(json.text));
+      paragraph = null;
+      list = null;
+      at = json.last;
       continue;
     }
     const item = LIST_ITEM.exec(line);

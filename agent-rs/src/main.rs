@@ -60,10 +60,7 @@ struct AppState {
 }
 
 fn auth_ok(header: Option<&str>, token: &str) -> bool {
-    match header {
-        Some(h) => h == format!("Bearer {}", token),
-        None => false,
-    }
+    config::valid_token(token) && header.and_then(|h| h.strip_prefix("Bearer ")) == Some(token)
 }
 
 fn browser_pat<'a>(headers: &'a HeaderMap, config: &config::Config) -> Result<Option<&'a str>, ()> {
@@ -750,49 +747,22 @@ fn chat_response(
     decisions: Vec<approvals::Record>,
     session_approval: Option<bool>,
 ) -> Response {
-    if let Some(err) = &result.error
-        && let Some(msg) = err.strip_prefix("__VALIDATION__:")
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "sessionId": result.session_id,
-                "reply": "",
-                "toolsUsed": [],
-                "error": msg,
-            })),
-        )
-            .into_response();
-    }
-
-    if let Some(err) = &result.error
-        && let Some(msg) = err.strip_prefix("__SESSION_CONFLICT__:")
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "sessionId": result.session_id,
-                "reply": "",
-                "toolsUsed": [],
-                "error": msg,
-            })),
-        )
-            .into_response();
-    }
-
-    if let Some(err) = &result.error
-        && let Some(msg) = err.strip_prefix("__SOURCE_NOT_FOUND__:")
-    {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "sessionId": result.session_id,
-                "reply": "",
-                "toolsUsed": [],
-                "error": msg,
-            })),
-        )
-            .into_response();
+    if let Some(error) = &result.error {
+        let status = match error {
+            chat::ChatError::Validation(_) => Some(StatusCode::BAD_REQUEST),
+            chat::ChatError::Conflict(_) => Some(StatusCode::CONFLICT),
+            chat::ChatError::SourceNotFound(_) => Some(StatusCode::NOT_FOUND),
+            chat::ChatError::Service(_) => None,
+        };
+        if let Some(status) = status {
+            return (
+                status,
+                Json(
+                    json!({"sessionId":result.session_id,"reply":"","toolsUsed":[],"error":error}),
+                ),
+            )
+                .into_response();
+        }
     }
 
     let mut body = json!({
@@ -2049,6 +2019,12 @@ async fn main() {
         })
     };
 
+    if !config::valid_token(&config.agent_token) {
+        eprintln!(
+            "jaine-agent: set a private AGENT_TOKEN (generate one with python3 -c \"import secrets; print(secrets.token_hex(32))\") or run setup"
+        );
+        std::process::exit(1);
+    }
     if debuglog::start(paths::user_directories().data.as_deref()) {
         debuglog::hide(&config.agent_token);
         if let Ok(key) = std::env::var("TWO_C8_API_KEY") {

@@ -230,6 +230,7 @@ async fn live_prepare_phase_with_ollama_and_modelm8() {
             };
             Ok(AgentContext {
                 mission_text: mission.into(),
+                sources: vec![],
                 manifest_summary: listed,
                 tools: vec![
                     serde_json::json!({"type": "function", "function": {"name": "ims_source_read", "description": "Read a source", "parameters": {"type": "object", "properties": {"sourceId": {"type": "string"}}}}}),

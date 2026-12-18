@@ -30,8 +30,10 @@ const CORRECTIONS: [&str; 8] = [
     "update_canvas_edges",
     "move_canvas_vertices",
 ];
-const OVERVIEW: [&str; 10] = [
+const OVERVIEW: [&str; 12] = [
     "create_process_map",
+    "create_symbol",
+    "reuse_symbol",
     "describe_process_map",
     "get_detail_process_scope",
     "validate_process_map_bridges",
@@ -184,13 +186,14 @@ impl Toolset {
         }
         Some(json!({"type": "function", "function": {
             "name": ACTIVATE,
-            "description": format!("Load the schemas of more modelM8 tools so that you can call them. Available: {}", others.join(", ")),
+            "description": format!("Only load missing tools from this catalogue. If a tool is already in your tool list, call it directly instead. Catalogue: {}", others.join(", ")),
             "parameters": {"type": "object", "properties": {"names": {"type": "array", "items": {"type": "string"}}}, "required": ["names"]}
         }}))
     }
 
     /// What is sent with the next request.
     pub(super) fn schemas(&self) -> Value {
+        // Keep the prefix stable during recovery. The agent enforces the pause at dispatch.
         let find = |wanted: &String| self.allowed.iter().find(|t| name(t) == wanted).cloned();
         let mut tools = self.own.clone();
         tools.extend(self.definition());
@@ -236,10 +239,17 @@ mod tests {
     #[test]
     fn what_a_build_needs_late_is_loaded_from_the_start() {
         let at_start = |phase| {
-            let allowed = ["find_models", "delete_canvas_edge", "get_navigation_tree"]
+            let allowed = ["find_models", "delete_canvas_edge", "get_navigation_tree", "create_symbol", "reuse_symbol"]
                 .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {}}, BASE_FOR: if name == "find_models" { json!(["explore", "review"]) } else { json!([]) }}))
                 .to_vec();
             let tools = Toolset::new(allowed, vec![], phase, Mode::Fresh, &[], false);
+            for name in ["create_symbol", "reuse_symbol"] {
+                assert!(loaded_ahead(name));
+                assert_eq!(
+                    tools.is_active(name),
+                    phase == Phase::Write { pilot: false }
+                );
+            }
             (
                 tools.is_active("delete_canvas_edge"),
                 tools.is_active("get_navigation_tree"),

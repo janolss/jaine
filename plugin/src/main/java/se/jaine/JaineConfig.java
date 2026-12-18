@@ -65,9 +65,10 @@ public final class JaineConfig {
       AgentConnection announced = announcedAgent();
       if (announced != null) return announced;
     }
+    String token = get("jaine.agent.token", "");
     return new AgentConnection(
         get("jaine.agent.baseUrl", "http://127.0.0.1:8787").replaceAll("/$", ""),
-        get("jaine.agent.token", "dev-change-me"));
+        token.equals("dev-change-me") ? "" : token);
   }
 
   private static final ObjectMapper JSON = new ObjectMapper();
@@ -167,7 +168,7 @@ public final class JaineConfig {
   }
 
   private static AgentConnection validated(String baseUrl, String token) {
-    if (baseUrl == null || token == null || token.isEmpty() || token.length() > 4096
+    if (baseUrl == null || token == null || token.isEmpty() || token.equals("dev-change-me") || token.length() > 4096
         || !token.chars().allMatch(ch -> ch >= 0x21 && ch <= 0x7e))
       throw new IllegalArgumentException("Ange agentadress och token.");
     URI uri;

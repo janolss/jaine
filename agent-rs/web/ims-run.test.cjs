@@ -47,7 +47,6 @@ function harness(responses, search = "?projectId=p&runId=r") {
     },
     setTimeout: fn => { timers.push(fn); return timers.length; },
     clearTimeout() {},
-    confirm: () => true,
     URLSearchParams,
     TextEncoder,
     Date,
@@ -726,4 +725,95 @@ test("a run that is not finished shows no totals", async () => {
   await flush();
   assert.ok(!h.calls.some(call => call.url.endsWith("/statistics")));
   assert.equal(h.node("statistics").hidden, true);
+});
+
+test("a blocked pilot can start fresh with the same sources and no old target or mandate", async () => {
+  const previous = { ...view(7, 1, "blocked"), repositoryId: "old", approvedRepositoryName: "T8",
+    lastCheckpoint: { checkpointId: "cp" }, sourceManifestId: "manifest-1",
+    agent: { provider: "ollama", model: "model", reasoningEffort: "low" }, mandate: { repositoryId: "old" } };
+  const h = harness([
+    response(previous),
+    response({ models: [] }),
+    response({ manifestId: "manifest-1", projectId: "p", sources: [] }),
+    response({ events: [event(1, "run.failed")], gap: false }),
+    response({ runId: "fresh", newRepositoryName: "T8" }),
+  ]);
+  await flush();
+  assert.equal(h.node("fresh-target").hidden, false);
+  assert.match(h.node("resume-guidance").textContent, /samma repo/);
+  h.node("fresh-name").value = " T8 ";
+  await h.node("fresh-start").onclick();
+  const post = h.calls.find(c => c.options.method === "POST");
+  assert.equal(post.url, "/v1/ims/runs");
+  assert.deepEqual(JSON.parse(post.options.body), { projectId: "p", sourceManifestId: "manifest-1",
+    provider: "ollama", model: "model", reasoningEffort: "low", newRepositoryName: "T8", idempotencyKey: "unique-key" });
+  assert.match(h.context.location.href, /runId=fresh/);
+});
+
+const ID = "5d49559b-1c34-46d0-8e24-e48593f6c39d";
+// A register as the agent saves it: identifiers in sourceIds and a \n inside a string.
+const REGISTER = `{\n  "processes": [\n    {"id": "a", "kind": "grouping", "sourceIds": ["${ID}", "${ID}"]},\n` +
+  `    {"id": "b", "kind": "detail", "sourceIds": ["${ID}"], "note": "rad1\\nrad2"}\n  ]\n}`;
+
+test("an artifact of JSON is shown whole, with its identifiers, and still parses", async () => {
+  const waiting = {
+    ...view(4, 1, "waitingForDecision"),
+    artifacts: [{ artifactId: "artifact-1", name: "register", version: 9 }],
+    pendingDecision: { decisionId: "d", title: "Förberedelser", evidenceRevision: 4, evidence: ["artifact-1"] },
+  };
+  const h = harness([
+    response(waiting),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+    response({ artifact: { artifactId: "artifact-1", name: "register", version: 9 }, sourceRefs: [], content: REGISTER }),
+  ]);
+  await flush();
+  await h.node("decision-detail").children[3].onclick();
+  const shown = h.node("artifact-detail").children[2].textContent;
+  assert.equal(shown, REGISTER);
+  assert.equal(JSON.parse(shown).processes[0].sourceIds.length, 2);
+});
+
+test("identifiers leave the text but stay in JSON, after text on a line and over several lines", async () => {
+  const { context } = harness([response(view(1, 0)), response({ events: [], gap: false })]);
+  await flush();
+  const inline = `{"sourceIds":["${ID}"]}`;
+  assert.equal(context.noIds(`Registret (${ID}) är sparat: ${inline} klart`), `Registret är sparat: ${inline} klart`);
+  assert.equal(context.noIds(REGISTER), REGISTER);
+  assert.equal(context.noIds(`Svar: ${REGISTER}\nModellen (id: ${ID}) är klar.`), `Svar: ${REGISTER}\nModellen är klar.`);
+  assert.equal(context.noIds(`Se [1] och {"a": [1]} samt [modellen] (${ID}).`), "Se [1] och {\"a\": [1]} samt [modellen].");
+  assert.doesNotMatch(context.noIds(`Början: {"id": "${ID}", "namn": "a"`), new RegExp(ID));
+});
+
+test("JSON in the decision text is shown as written in a block and keeps its identifiers", async () => {
+  const waiting = {
+    ...view(4, 1, "waitingForDecision"),
+    pendingDecision: { decisionId: "d", title: "Förberedelser", evidenceRevision: 4,
+      summary: `**Omfattning**\\n- L0 (${ID})\n\n${REGISTER}\nKlart.`, evidence: [] },
+  };
+  const h = harness([response(waiting), response({ events: [event(1, "decision.requested")], gap: false })]);
+  await flush();
+  const body = h.node("decision-detail").children[1];
+  const text = element => element.children?.length ? element.children.map(text).join("") : element.textContent || "";
+  const block = body.children.find(child => child.children?.[0]?.textContent === REGISTER);
+  assert.ok(block, "the register is one block, as written");
+  assert.equal(JSON.parse(block.children[0].textContent).processes[1].note, "rad1\nrad2");
+  assert.doesNotMatch(body.children.filter(child => child !== block).map(text).join(""), new RegExp(ID));
+});
+
+test("run history follows the encoded cursor and preserves the first page", async () => {
+  const h = harness([
+    response({ providers: [{ id: "ollama", enabled: true }] }),
+    response({ runs: [{ runId: "first" }], next: "42:first" }),
+    response({ models: [{ id: "m", name: "M" }] }),
+    response({ runs: [{ runId: "last" }], next: null }),
+  ], "?projectId=p");
+  await flush();
+  const items = h.node("previous-runs").children;
+  const more = items[2];
+  more.remove = () => items.splice(items.indexOf(more), 1);
+  await more.onclick();
+  assert.match(h.calls.at(-1).url, /limit=25&before=42%3Afirst$/);
+  assert.equal(items.length, 3);
+  assert.match(items[1].children[0].href, /runId=first/);
+  assert.match(items[2].children[0].href, /runId=last/);
 });
