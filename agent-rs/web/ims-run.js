@@ -22,10 +22,67 @@ function addInline(parent, text) {
 }
 
 // Identifiers mean nothing to the person reading: UUIDs go, with the brackets and the label around them.
+// In JSON an identifier is a value, and without it the JSON no longer parses ("sourceIds": [,]),
+// so JSON that holds one is kept as it is (as in chat.rs, without_ids).
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 function noIds(text) {
   const found = new RegExp(`(?<![0-9a-z-])${UUID}(?![0-9a-z-])`, "i");
   if (!found.test(text)) return text;
+  return outsideJson(text, idsOutOfText, json => found.test(json));
+}
+
+// Changes the text around the JSON in it; JSON for which `keep` says yes stays as it is.
+function outsideJson(text, change, keep = () => true) {
+  let out = "";
+  let last = 0;
+  for (const [from, to] of jsonSpans(text)) {
+    if (!keep(text.slice(from, to))) continue;
+    out += change(text.slice(last, from)) + text.slice(from, to);
+    last = to;
+  }
+  return out + change(text.slice(last));
+}
+
+// The end of the JSON object or array that starts at `start`, or -1 when there is none.
+function jsonEnd(text, start) {
+  const closers = [];
+  let inString = false;
+  for (let at = start; at < text.length; at++) {
+    const char = text[at];
+    if (inString) {
+      if (char === "\\") at++;
+      else if (char === "\"") inString = false;
+    } else if (char === "\"") {
+      inString = true;
+    } else if (char === "{" || char === "[") {
+      closers.push(char === "{" ? "}" : "]");
+    } else if (char === "}" || char === "]") {
+      if (closers.pop() !== char) return -1;
+      if (!closers.length) return at + 1;
+    }
+  }
+  return -1;
+}
+
+// The JSON objects and arrays in the text, also after text on a line or over several lines.
+function jsonSpans(text) {
+  const spans = [];
+  for (let at = 0; at < text.length; at++) {
+    if (text[at] !== "{" && text[at] !== "[") continue;
+    const end = jsonEnd(text, at);
+    if (end < 0) continue;
+    try {
+      JSON.parse(text.slice(at, end));
+    } catch {
+      continue;
+    }
+    spans.push([at, end]);
+    at = end - 1;
+  }
+  return spans;
+}
+
+function idsOutOfText(text) {
   return text
     .replace(new RegExp(`\\s*[(\\[]\\s*(?:(?:uuid|id)\\s*[:=]?\\s*)?${UUID}\\s*[)\\]]`, "gi"), "")
     .replace(new RegExp(`(?:[A-Za-zÅÄÖåäö]*[iI]d|uuid)\\s*[:=]\\s*["'\`]?${UUID}["'\`]?`, "gi"), "")
@@ -35,11 +92,35 @@ function noIds(text) {
     .replace(/\(\s*\)/g, "");
 }
 
+// JSON that starts a line and ends one, as lines[at..=last]: it is shown as written, in a block.
+function jsonBlock(lines, at) {
+  if (!/^\s*[{[]/.test(lines[at])) return null;
+  const rest = lines.slice(at).join("\n");
+  const start = rest.search(/[{[]/);
+  const end = jsonEnd(rest, start);
+  if (end < 0 || !/^[ \t]*(?:\n|$)/.test(rest.slice(end))) return null;
+  try {
+    JSON.parse(rest.slice(start, end));
+  } catch {
+    return null;
+  }
+  return { text: rest.slice(start, end), last: at + (rest.slice(0, end).match(/\n/g) || []).length };
+}
+
+function codeBlock(source) {
+  const block = document.createElement("pre");
+  const code = document.createElement("code");
+  code.textContent = source;
+  block.append(code);
+  return block;
+}
+
 function renderText(body, text) {
   text = noIds(String(text));
   // Some models write the two characters \n instead of a line break. Real breaks can stand in the
   // same text, since JAIne appends its own notes, so they do not tell whether this happened.
-  text = text.replaceAll("\\n", "\n");
+  // Inside JSON \n is part of a string and stays.
+  text = outsideJson(text, part => part.replaceAll("\\n", "\n"));
   const lines = text.split("\n");
   if (!lines.some(line => LIST_ITEM.test(line) || HEADING.test(line) || new RegExp(INLINE.source).test(line))) {
     body.textContent = text;
@@ -49,7 +130,16 @@ function renderText(body, text) {
   const blocks = [];
   let paragraph = null;
   let list = null;
-  for (const line of lines) {
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at];
+    const json = jsonBlock(lines, at);
+    if (json) {
+      blocks.push(codeBlock(json.text));
+      paragraph = null;
+      list = null;
+      at = json.last;
+      continue;
+    }
     const item = LIST_ITEM.exec(line);
     const heading = HEADING.exec(line);
     if (item) {

@@ -727,3 +727,53 @@ test("a run that is not finished shows no totals", async () => {
   assert.ok(!h.calls.some(call => call.url.endsWith("/statistics")));
   assert.equal(h.node("statistics").hidden, true);
 });
+
+const ID = "5d49559b-1c34-46d0-8e24-e48593f6c39d";
+// A register as the agent saves it: identifiers in sourceIds and a \n inside a string.
+const REGISTER = `{\n  "processes": [\n    {"id": "a", "kind": "grouping", "sourceIds": ["${ID}", "${ID}"]},\n` +
+  `    {"id": "b", "kind": "detail", "sourceIds": ["${ID}"], "note": "rad1\\nrad2"}\n  ]\n}`;
+
+test("an artifact of JSON is shown whole, with its identifiers, and still parses", async () => {
+  const waiting = {
+    ...view(4, 1, "waitingForDecision"),
+    artifacts: [{ artifactId: "artifact-1", name: "register", version: 9 }],
+    pendingDecision: { decisionId: "d", title: "Förberedelser", evidenceRevision: 4, evidence: ["artifact-1"] },
+  };
+  const h = harness([
+    response(waiting),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+    response({ artifact: { artifactId: "artifact-1", name: "register", version: 9 }, sourceRefs: [], content: REGISTER }),
+  ]);
+  await flush();
+  await h.node("decision-detail").children[3].onclick();
+  const shown = h.node("artifact-detail").children[2].textContent;
+  assert.equal(shown, REGISTER);
+  assert.equal(JSON.parse(shown).processes[0].sourceIds.length, 2);
+});
+
+test("identifiers leave the text but stay in JSON, after text on a line and over several lines", async () => {
+  const { context } = harness([response(view(1, 0)), response({ events: [], gap: false })]);
+  await flush();
+  const inline = `{"sourceIds":["${ID}"]}`;
+  assert.equal(context.noIds(`Registret (${ID}) är sparat: ${inline} klart`), `Registret är sparat: ${inline} klart`);
+  assert.equal(context.noIds(REGISTER), REGISTER);
+  assert.equal(context.noIds(`Svar: ${REGISTER}\nModellen (id: ${ID}) är klar.`), `Svar: ${REGISTER}\nModellen är klar.`);
+  assert.equal(context.noIds(`Se [1] och {"a": [1]} samt [modellen] (${ID}).`), "Se [1] och {\"a\": [1]} samt [modellen].");
+  assert.doesNotMatch(context.noIds(`Början: {"id": "${ID}", "namn": "a"`), new RegExp(ID));
+});
+
+test("JSON in the decision text is shown as written in a block and keeps its identifiers", async () => {
+  const waiting = {
+    ...view(4, 1, "waitingForDecision"),
+    pendingDecision: { decisionId: "d", title: "Förberedelser", evidenceRevision: 4,
+      summary: `**Omfattning**\\n- L0 (${ID})\n\n${REGISTER}\nKlart.`, evidence: [] },
+  };
+  const h = harness([response(waiting), response({ events: [event(1, "decision.requested")], gap: false })]);
+  await flush();
+  const body = h.node("decision-detail").children[1];
+  const text = element => element.children?.length ? element.children.map(text).join("") : element.textContent || "";
+  const block = body.children.find(child => child.children?.[0]?.textContent === REGISTER);
+  assert.ok(block, "the register is one block, as written");
+  assert.equal(JSON.parse(block.children[0].textContent).processes[1].note, "rad1\nrad2");
+  assert.doesNotMatch(body.children.filter(child => child !== block).map(text).join(""), new RegExp(ID));
+});

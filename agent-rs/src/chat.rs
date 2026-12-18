@@ -2421,8 +2421,64 @@ fn is_uuid_at(bytes: &[u8], at: usize) -> bool {
             .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+/// JSON objects and arrays in the text that hold an identifier, as byte ranges. There the
+/// identifier is a value, and without it the JSON no longer parses: `"sourceIds": ["…", "…"]`
+/// would become `"sourceIds": [,]`. Finds JSON anywhere, also after text on the same line or
+/// over several lines.
+fn json_with_ids(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if matches!(bytes[at], b'{' | b'[') {
+            let mut values = serde_json::Deserializer::from_str(&text[at..])
+                .into_iter::<serde::de::IgnoredAny>();
+            if let Some(Ok(_)) = values.next() {
+                let end = at + values.byte_offset();
+                if (at..end).any(|i| is_uuid_at(bytes, i)) {
+                    spans.push(at..end);
+                }
+                at = end;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    spans
+}
+
 /// Takes away UUIDs from text for a person, with the brackets and the label ("id:") around them.
+/// JSON that holds an identifier is kept as it is (see `json_with_ids`).
 pub(crate) fn without_ids(text: &str) -> String {
+    const OPEN: char = '\u{E000}';
+    const CLOSE: char = '\u{E001}';
+    let spans = if text.contains([OPEN, CLOSE]) {
+        Vec::new()
+    } else {
+        json_with_ids(text)
+    };
+    if spans.is_empty() {
+        return without_ids_in_text(text);
+    }
+    // Each JSON value stands in as a marker without identifiers, spaces or punctuation, so the
+    // tidying around the identifiers that go leaves it as it is.
+    let marker = |n: usize| format!("{OPEN}{n}{CLOSE}");
+    let mut masked = String::with_capacity(text.len());
+    let mut last = 0;
+    for (n, span) in spans.iter().enumerate() {
+        masked.push_str(&text[last..span.start]);
+        masked.push_str(&marker(n));
+        last = span.end;
+    }
+    masked.push_str(&text[last..]);
+    let mut out = without_ids_in_text(&masked);
+    for (n, span) in spans.iter().enumerate() {
+        out = out.replacen(&marker(n), &text[span.clone()], 1);
+    }
+    out
+}
+
+fn without_ids_in_text(text: &str) -> String {
     // A table holds data from 2c8, such as addresses that an identifier is part of, and a
     // code block or diagram stops working if its text is tidied.
     let fence = |line: &str| line.trim_start().starts_with("```");
@@ -2444,7 +2500,7 @@ pub(crate) fn without_ids(text: &str) -> String {
                 let kept = if in_block || marker || line.starts_with('|') || json_line(line) {
                     line.to_string()
                 } else {
-                    without_ids(line)
+                    without_ids_in_text(line)
                 };
                 in_block ^= marker;
                 kept
@@ -3309,6 +3365,60 @@ mod without_ids_tests {
     }
 
     const ID: &str = "5d49559b-1c34-46d0-8e24-e48593f6c39d";
+
+    /// Every JSON value that the text holds parses after the identifiers are taken away.
+    fn json_values(text: &str) -> Vec<serde_json::Value> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at < text.len() {
+            if text[at..].starts_with(['{', '[']) {
+                let mut values = serde_json::Deserializer::from_str(&text[at..])
+                    .into_iter::<serde_json::Value>();
+                if let Some(Ok(value)) = values.next() {
+                    found.push(value);
+                    at += values.byte_offset();
+                    continue;
+                }
+            }
+            at += text[at..].chars().next().unwrap().len_utf8();
+        }
+        found
+    }
+
+    #[test]
+    fn json_after_text_on_the_same_line_keeps_its_identifiers() {
+        let json = format!(r#"{{"id":"a","sourceIds":["{ID}","{ID}"]}}"#);
+        let out = without_ids(&format!("Registret: {json} och modellen ({ID}) är klar."));
+        assert_eq!(out, format!("Registret: {json} och modellen är klar."));
+    }
+
+    #[test]
+    fn pretty_json_over_several_lines_keeps_its_identifiers() {
+        let json = serde_json::to_string_pretty(&serde_json::json!({
+            "processes": [{"id": "a", "sourceIds": [ID, ID]}, {"id": "b", "sourceIds": []}],
+            "note": "Modellen (id: x) är (klar)"
+        }))
+        .unwrap();
+        let text = format!("- Registret ({ID}) är sparat: {json}\n- Nästa steg");
+        let out = without_ids(&text);
+        assert_eq!(out, format!("- Registret är sparat: {json}\n- Nästa steg"));
+        assert_eq!(json_values(&out).len(), 1);
+    }
+
+    #[test]
+    fn json_without_identifiers_and_brackets_in_prose_are_unchanged() {
+        let text = format!("Se [1] och {{\"a\": [1, 2]}} samt [modellen] ({ID}).");
+        assert_eq!(
+            without_ids(&text),
+            "Se [1] och {\"a\": [1, 2]} samt [modellen]."
+        );
+    }
+
+    #[test]
+    fn unfinished_json_loses_only_what_text_would() {
+        let text = format!("Början: {{\"id\": \"{ID}\", \"namn\": \"a\"");
+        assert!(!without_ids(&text).contains(ID));
+    }
 
     #[test]
     fn identifiers_go_with_their_brackets_and_labels() {
