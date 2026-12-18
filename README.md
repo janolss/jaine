@@ -1,23 +1,39 @@
 # JAIne
 
 JAIne is an AI assistant for 2c8 Modeling Tool. A user asks questions about, or
-asks for changes to, the process models in a 2c8 repository; a local agent
-answers by reading and writing the models through
-[modelM8](https://github.com/janolss/modelM8), an MCP server for the 2c8 Open API.
+asks for changes to, the process models in a 2c8 repository. A local agent with
+its own harness answers using a model of the user's choice, and reads and writes
+the models through [modelM8](https://github.com/janolss/modelM8), an MCP server
+for the 2c8 Open API that also holds the 2c8 knowledge. What makes JAIne JAIne is
+the workflow on top, with the user approving every change.
 
+```mermaid
+flowchart LR
+  Plugin["Modeling Tool plugin"] -->|HTTP| Flow
+  Web["Agent web UI"] -->|HTTP| Flow
+  Tray["Tray app"] -.->|starts| Agent
+
+  subgraph Agent["jaine-agent"]
+    direction TB
+    Flow["Agent and workflow<br/>IMS run, gate, journal"]
+    Harness["Harness<br/>tool loop, context, approvals"]
+    Adapters["Model adapters"]
+    Flow --> Harness --> Adapters
+  end
+
+  Adapters --> Model["Ollama, GitHub Copilot<br/>or Codex"]
+  Harness ==>|MCP| M8["modelM8<br/>tools, write guard, knowledge"]
+  M8 -->|REST| Backend["2c8 backend"]
 ```
-Modeling Tool plugin ─┐
-                      ├─HTTP─▶ jaine-agent ──MCP──▶ modelM8 ──REST──▶ 2c8 backend
-agent web UI ─────────┘             │
-                                    └──▶ Ollama or GitHub Copilot
-```
+
+Which modules belong to which layer is described in [layers](docs/layers.md).
 
 | Component | Directory | Description |
 |---|---|---|
 | Agent | [`agent-rs/`](agent-rs/README.md) | Rust HTTP service with the chat API, the model providers, the tool loop, [IMS runs](agent-rs/docs/ims-run.md), local storage and its built-in web UI. |
 | Plugin | [`plugin/`](plugin/README.md) | Extension Framework (OSGi) bundle that adds a **JAIne** chat sidebar to Modeling Tool. |
 | Tray app | [`tray/`](tray/README.md) | Menu-bar (macOS) and notification-area (Windows) app that starts the agent, holds the 2c8 and Copilot settings and updates itself. |
-| Background | [`docs/`](docs/) | Original architecture sketch, PoC plan and tool notes. |
+| Background | [`docs/`](docs/) | Architecture, layers, PoC plan and tool notes. |
 
 ## Supported platforms
 
