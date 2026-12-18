@@ -799,3 +799,21 @@ test("JSON in the decision text is shown as written in a block and keeps its ide
   assert.equal(JSON.parse(block.children[0].textContent).processes[1].note, "rad1\nrad2");
   assert.doesNotMatch(body.children.filter(child => child !== block).map(text).join(""), new RegExp(ID));
 });
+
+test("run history follows the encoded cursor and preserves the first page", async () => {
+  const h = harness([
+    response({ providers: [{ id: "ollama", enabled: true }] }),
+    response({ runs: [{ runId: "first" }], next: "42:first" }),
+    response({ models: [{ id: "m", name: "M" }] }),
+    response({ runs: [{ runId: "last" }], next: null }),
+  ], "?projectId=p");
+  await flush();
+  const items = h.node("previous-runs").children;
+  const more = items[2];
+  more.remove = () => items.splice(items.indexOf(more), 1);
+  await more.onclick();
+  assert.match(h.calls.at(-1).url, /limit=25&before=42%3Afirst$/);
+  assert.equal(items.length, 3);
+  assert.match(items[1].children[0].href, /runId=first/);
+  assert.match(items[2].children[0].href, /runId=last/);
+});

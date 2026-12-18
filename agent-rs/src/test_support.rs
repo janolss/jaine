@@ -173,3 +173,18 @@ pub(crate) fn assert_private_file(path: impl AsRef<Path>) {
     let file = std::fs::File::open(path).unwrap();
     assert!(crate::platform::private_fs::is_private_file(&file));
 }
+
+/// Opt-in local comparison, never a wall-clock acceptance threshold in CI.
+pub(crate) fn sample_storage(label: &str, mut work: impl FnMut()) {
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        work();
+    }
+    for _ in 0..100 {
+        let start = std::time::Instant::now();
+        work();
+        samples.push(start.elapsed().as_micros());
+    }
+    samples.sort_unstable();
+    println!("{label}: median={} us p95={} us", samples[49], samples[94]);
+}

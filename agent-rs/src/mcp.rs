@@ -229,12 +229,8 @@ impl StdioConnection {
         for (name, value) in &spec.extra_env {
             process.env(name, value);
         }
-        if crate::debuglog::enabled()
-            && let Some(path) = crate::debuglog::path()
-        {
-            // modelM8 adds the 2c8 requests it makes to the same file.
-            process.env("MODELM8_DEBUG_LOG", path);
-        }
+        // A child writing directly would bypass redaction and the content deadline.
+        process.env_remove("MODELM8_DEBUG_LOG");
         ProcessTree::prepare(&mut process);
         process
             .stdin(Stdio::piped())

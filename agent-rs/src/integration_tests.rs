@@ -1261,7 +1261,10 @@ async fn rejected_provider_chat_creates_no_session_record() {
     }))
     .unwrap();
     let response = crate::chat::handle_chat(&config, &request, None, None).await;
-    assert!(response.error.unwrap().starts_with("__SESSION_CONFLICT__:"));
+    assert!(matches!(
+        response.error,
+        Some(crate::chat::ChatError::Conflict(_))
+    ));
     assert!(
         crate::sessions::read_model_selection(&session)
             .unwrap()
@@ -9362,5 +9365,39 @@ fn remove_server_data(root: impl AsRef<std::path::Path>) {
     let removed = std::fs::remove_dir_all(root);
     if !cfg!(windows) {
         removed.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn chat_status_depends_on_kind_not_words() {
+    use crate::chat::{ChatError, ChatResponse};
+    for (error, status) in [
+        (ChatError::Validation("same".into()), 400),
+        (ChatError::Conflict("same".into()), 409),
+        (ChatError::SourceNotFound("same".into()), 404),
+        (ChatError::Service("same".into()), 503),
+    ] {
+        let response = crate::chat_response(
+            crate::chat_stats::Response {
+                chat: ChatResponse {
+                    session_id: "s".into(),
+                    reply: String::new(),
+                    tools_used: vec![],
+                    error: Some(error),
+                },
+                sent_at: 0,
+                created_at: 0,
+                stats: None,
+            },
+            vec![],
+            None,
+        );
+        assert_eq!(response.status().as_u16(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "same");
+        assert_eq!(body["sessionId"], "s");
     }
 }

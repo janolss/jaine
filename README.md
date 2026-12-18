@@ -45,7 +45,8 @@ updates itself. See the [tray app](tray/README.md).
 
 ```bash
 cd agent-rs
-cp .env.example .env   # set AGENT_TOKEN and the modelM8/Ollama settings
+cp .env.example .env   # edit the modelM8/Ollama settings and fill in AGENT_TOKEN
+python3 -c "import secrets; print(secrets.token_hex(32))"  # generate a private token
 cargo run --release
 ```
 

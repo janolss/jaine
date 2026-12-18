@@ -179,7 +179,7 @@ pub async fn run(check_ollama: bool, check_modelm8: bool) -> bool {
         );
     }
     report.check(
-        !config.agent_token.trim().is_empty() && config.agent_token.trim() != "dev-change-me",
+        crate::config::valid_token(&config.agent_token),
         "agent token is configured",
         "AGENT_TOKEN is empty or the development default; set a private token",
     );

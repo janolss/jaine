@@ -1,11 +1,4 @@
-//! Debug log: one JSON line per call, so a problem can be traced afterwards.
-//!
-//! Off unless the agent was started with `JAINE_DEBUG_LOG=1` (the tray sets it from its
-//! settings). When on, `debug.log` in the data folder records what is called, where it goes and
-//! with which data: calls to modelM8 with arguments and result, requests to Ollama, what an IMS
-//! run sends its model and gets back with every tool call, and requests to the agent itself. Keys and tokens never reach the file; the content of documents and
-//! models does, which is why it is off by default.
-
+//! Metadata by default when enabled. Content requires a separate, time-limited opt-in.
 use serde_json::{Map, Value, json};
 use std::{
     io::Write,
@@ -23,7 +16,7 @@ static ACTIVE: OnceLock<LogState> = OnceLock::new();
 struct LogState {
     path: Option<PathBuf>,
     enabled: bool,
-    full: bool,
+    full_until: Option<std::time::Instant>,
     secrets: Mutex<Vec<String>>,
     write: Mutex<()>,
 }
@@ -33,7 +26,11 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn full() -> bool {
-    ACTIVE.get().is_some_and(|active| active.full)
+    ACTIVE.get().is_some_and(|active| {
+        active
+            .full_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+    })
 }
 
 /// Sets up logging. A second call is ignored.
@@ -43,8 +40,9 @@ pub(crate) fn start(data: Option<&Path>) -> bool {
     let _ = ACTIVE.set(LogState {
         path: data.map(|dir| dir.join(FILE)),
         enabled,
-        full: std::env::var("JAINE_DEBUG_LOG_FULL")
-            .is_ok_and(|value| matches!(value.as_str(), "1" | "true")),
+        full_until: std::env::var("JAINE_DEBUG_LOG_FULL")
+            .is_ok_and(|value| matches!(value.as_str(), "1" | "true"))
+            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(900)),
         secrets: Mutex::new(Vec::new()),
         write: Mutex::new(()),
     });
@@ -56,7 +54,7 @@ pub(crate) fn start(data: Option<&Path>) -> bool {
 
 /// A value that must never be written, such as the agent token.
 pub(crate) fn hide(secret: &str) {
-    if secret.len() >= 8
+    if !secret.is_empty()
         && let Some(active) = ACTIVE.get()
         && let Ok(mut secrets) = active.secrets.lock()
         && !secrets.iter().any(|known| known == secret)
@@ -90,12 +88,19 @@ fn clean(value: &Value, secrets: &[String]) -> Value {
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(key, inner)| {
-                    let inner = if secret_key(key) && inner.is_string() {
+                    let inner = if secret_key(key) && !inner.is_number() && !inner.is_boolean() {
                         json!("***")
                     } else {
                         clean(inner, secrets)
                     };
-                    (key.clone(), inner)
+                    let key = if secrets.iter().any(|secret| key.contains(secret))
+                        || key.to_ascii_lowercase().contains("bearer ")
+                    {
+                        "***".to_owned()
+                    } else {
+                        key.clone()
+                    };
+                    (key, inner)
                 })
                 .collect::<Map<_, _>>(),
         ),
@@ -107,13 +112,19 @@ fn clean(value: &Value, secrets: &[String]) -> Value {
             for secret in secrets {
                 text = text.replace(secret.as_str(), "***");
             }
-            if let Some(at) = text.find("Bearer ") {
-                let start = at + "Bearer ".len();
-                let end = text[start..]
-                    .find(char::is_whitespace)
-                    .map_or(text.len(), |n| start + n);
-                text.replace_range(at..end, "Bearer ***");
+            let lower = text.to_ascii_lowercase();
+            let mut output = String::new();
+            let mut cursor = 0;
+            while let Some(offset) = lower[cursor..].find("bearer ") {
+                let at = cursor + offset;
+                output.push_str(&text[cursor..at]);
+                output.push_str("Bearer ***");
+                let rest = text[at + 7..].trim_start();
+                cursor =
+                    text.len() - rest.len() + rest.find(char::is_whitespace).unwrap_or(rest.len());
             }
+            output.push_str(&text[cursor..]);
+            let text = output;
             Value::String(if text.chars().count() > MAX_STRING {
                 let kept: String = text.chars().take(MAX_STRING).collect();
                 format!("{kept}…[+{} tecken]", text.chars().count() - MAX_STRING)
@@ -125,13 +136,49 @@ fn clean(value: &Value, secrets: &[String]) -> Value {
     }
 }
 
+fn fields_for_log(fields: &Value, secrets: &[String], content: bool) -> Value {
+    if content {
+        return clean(fields, secrets);
+    }
+    let mut meta = Map::new();
+    for key in ["ms", "bytes", "status", "durationMs", "count", "elapsedMs"] {
+        if let Some(n) = fields[key].as_u64() {
+            meta.insert(key.into(), json!(n));
+        }
+    }
+    for key in ["requestId", "runId", "toolCallId"] {
+        if let Some(value) = fields[key].as_str() {
+            use sha2::Digest;
+            let hash = sha2::Sha256::digest(value.as_bytes());
+            meta.insert(
+                key.into(),
+                json!(format!(
+                    "{:016x}",
+                    u64::from_be_bytes(hash[..8].try_into().unwrap())
+                )),
+            );
+        }
+    }
+    Value::Object(meta)
+}
+
+#[test]
+fn metadata_never_includes_free_text() {
+    let v = json!({"body":"document Bearer one and bearer two", "ms":42});
+    assert_eq!(fields_for_log(&v, &[], false), json!({"ms":42}));
+    assert_eq!(
+        fields_for_log(&v, &[], true)["body"],
+        "document Bearer *** and Bearer ***"
+    );
+}
+
 /// Writes one line. Does nothing when logging is off. Never fails the caller.
 pub(crate) fn log(kind: &str, fields: Value) {
     let Some(active) = ACTIVE.get().filter(|active| active.enabled) else {
         return;
     };
     let Some(path) = &active.path else { return };
-    let secrets = active.secrets.lock().map(|s| s.clone()).unwrap_or_default();
+    let content = full();
     let mut entry = Map::new();
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -140,7 +187,12 @@ pub(crate) fn log(kind: &str, fields: Value) {
     entry.insert("time".into(), json!(timestamp(millis)));
     entry.insert("source".into(), json!("agent"));
     entry.insert("kind".into(), json!(kind));
-    if let Value::Object(map) = clean(&fields, &secrets) {
+    let cleaned = if content && let Ok(secrets) = active.secrets.lock() {
+        fields_for_log(&fields, &secrets, true)
+    } else {
+        fields_for_log(&fields, &[], false)
+    };
+    if let Value::Object(map) = cleaned {
         entry.extend(map);
     }
     let mut line = Value::Object(entry).to_string();

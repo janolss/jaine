@@ -12,6 +12,7 @@ function show(view) {
   $("status").className = "status " + view.phase;
   $("problem").hidden = !view.problem;
   $("problem").textContent = view.problem || "";
+  $("settings-warning").hidden = !view.settingsWarning;
   const two = (view.settings || {}).twoC8 || {};
   // Fields are filled once, so that typing is never overwritten by a refresh.
   if (!filled && view.settings) {

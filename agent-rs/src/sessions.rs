@@ -149,7 +149,7 @@ impl SessionRecord {
             })
             && !(self.repository_id.is_some() && self.repository_unbound)
     }
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             turns: Vec::new(),
             archived_turns: Vec::new(),
@@ -178,7 +178,7 @@ impl SessionRecord {
 }
 struct Sessions {
     map: HashMap<String, SessionRecord>,
-    disk: Option<crate::session_disk::Disk>,
+    disk: Option<crate::session_disk::Writer>,
     failed: bool,
     extended_history: bool,
 }
@@ -219,8 +219,7 @@ pub fn enable_persistence(data: &std::path::Path, extended_history: bool) -> Res
         record.age_at_load = age;
         true
     });
-    guard.disk = Some(disk);
-    guard.disk.as_ref().unwrap().save(&guard.map)?;
+    guard.disk = Some(crate::session_disk::Writer::start(disk, &guard.map)?);
     guard.extended_history = extended_history;
     Ok(())
 }
@@ -234,25 +233,78 @@ fn expired(rec: &SessionRecord, now: Instant) -> bool {
             .saturating_add(rec.age_at_load)
             > SESSION_TTL
 }
-fn update<T>(f: impl FnOnce(&mut Sessions) -> T) -> Result<T, String> {
+// Serialize mutations (including lease changes), but allow read-only access
+// to the last committed version while the writer syncs the next one.
+static MUTATION: Mutex<()> = Mutex::new(());
+fn update<T>(id: &str, f: impl FnOnce(&mut Sessions) -> T) -> Result<T, String> {
+    let _mutation = MUTATION.lock().expect("session mutation poisoned");
     let mut guard = sessions();
     if guard.failed {
         return Err("session storage unavailable; restart required".into());
     }
-    let before = if guard.disk.is_some() {
-        Some(guard.map.clone())
+    let now = Instant::now();
+    let mut removed: Vec<_> = guard
+        .map
+        .iter()
+        .filter(|(_, r)| expired(r, now))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let Some(writer) = guard.disk.clone() else {
+        for key in &removed {
+            guard.map.remove(key);
+        }
+        let existed = guard.map.contains_key(id);
+        let result = f(&mut guard);
+        if existed && !guard.map.contains_key(id) {
+            removed.push(id.to_owned());
+        }
+        crate::saved_chats::forget(&removed);
+        return Ok(result);
+    };
+    let mut staged = Sessions {
+        map: HashMap::new(),
+        disk: None,
+        failed: false,
+        extended_history: guard.extended_history,
+    };
+    if let Some(record) = guard.map.get(id).filter(|r| !expired(r, now)) {
+        staged.map.insert(id.to_owned(), record.clone());
+    }
+    let result = f(&mut staged);
+    let next = staged.map.remove(id);
+    debug_assert!(staged.map.is_empty());
+    let changed = next.as_ref() != guard.map.get(id);
+    if !changed && removed.is_empty() {
+        return Ok(result);
+    }
+    if changed && next.is_none() {
+        removed.push(id.to_owned());
+    }
+    drop(guard);
+    let put = if changed {
+        next.clone().map(|record| (id.to_owned(), record))
     } else {
         None
     };
-    prune_expired(&mut guard, Instant::now());
-    let result = f(&mut guard);
-    if before.as_ref().is_some_and(|before| *before != guard.map)
-        && let Err(error) = guard.disk.as_ref().unwrap().save(&guard.map)
+    let persist = || writer.save(removed.clone(), put);
+    let saved = if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {
-        guard.map = before.unwrap();
-        // A rename may already have succeeded; require restart to reconcile disk state.
-        guard.failed = true;
-        return Err(format!("session storage failed: {error}"));
+        tokio::task::block_in_place(persist)
+    } else {
+        persist()
+    };
+    let mut guard = sessions();
+    if let Err(error) = saved {
+        guard.failed = error.uncertain;
+        return Err(format!("session storage failed: {}", error.message));
+    }
+    for key in &removed {
+        guard.map.remove(key);
+    }
+    crate::saved_chats::forget(&removed);
+    if let Some(record) = next {
+        guard.map.insert(id.to_owned(), record);
     }
     Ok(result)
 }
@@ -280,6 +332,7 @@ pub struct ChatLease {
 
 impl Drop for ChatLease {
     fn drop(&mut self) {
+        let _mutation = MUTATION.lock().expect("session mutation poisoned");
         let mut guard = sessions();
         if let Some(record) = guard.map.get_mut(&self.id)
             && record.generation == self.generation
@@ -297,7 +350,7 @@ pub enum ChatBindingError {
 }
 
 pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBindingError> {
-    let generation = update(|s| -> Result<uuid::Uuid, ChatBindingError> {
+    let generation = update(id, |s| -> Result<uuid::Uuid, ChatBindingError> {
         let record = s
             .map
             .entry(id.to_owned())
@@ -361,7 +414,7 @@ pub fn bind_existing_provider_chat(
     provider_id: &str,
     binding: &ProviderBinding,
 ) -> Result<Option<ChatLease>, String> {
-    let generation = update(|s| {
+    let generation = update(id, |s| {
         let Some(record) = s.map.get_mut(id) else {
             return Ok(None);
         };
@@ -394,6 +447,7 @@ pub fn bind_existing_process_review(
     id: &str,
     repository_id: &str,
 ) -> Result<Option<ChatLease>, String> {
+    let _mutation = MUTATION.lock().expect("session mutation poisoned");
     let mut guard = sessions();
     if guard.failed {
         return Err("session storage unavailable; restart required".into());
@@ -421,7 +475,9 @@ pub fn bind_existing_process_review(
 }
 
 pub fn get_session_turns(id: &str) -> Result<Vec<ChatTurn>, String> {
-    update(|s| s.map.get(id).map(|r| r.turns.clone()).unwrap_or_default())
+    update(id, |s| {
+        s.map.get(id).map(|r| r.turns.clone()).unwrap_or_default()
+    })
 }
 
 pub fn read_session_turns(id: &str) -> Result<Option<Vec<ChatTurn>>, String> {
@@ -548,7 +604,9 @@ fn discovery_page(
     (ids.into_iter().map(str::to_owned).collect(), next)
 }
 pub fn get_model_selection(id: &str) -> Result<Option<ModelSelection>, String> {
-    update(|s| s.map.get(id).and_then(|r| r.model_selection.clone()))
+    update(id, |s| {
+        s.map.get(id).and_then(|r| r.model_selection.clone())
+    })
 }
 pub fn read_model_selection(id: &str) -> Result<Option<Option<ModelSelection>>, String> {
     let guard = sessions();
@@ -591,7 +649,7 @@ pub(crate) fn model_writes_blocked(id: &str) -> Result<bool, String> {
 }
 
 pub(crate) fn block_model_writes(id: &str) -> Result<(), String> {
-    update(|sessions| {
+    update(id, |sessions| {
         let record = sessions.map.get_mut(id).ok_or("session not found")?;
         record.model_writes_blocked = true;
         record.touch();
@@ -602,7 +660,7 @@ pub(crate) fn block_model_writes(id: &str) -> Result<(), String> {
 type FrozenProjectBinding = (Option<String>, bool);
 
 pub(crate) fn freeze_project_binding(id: &str) -> Result<Option<FrozenProjectBinding>, String> {
-    update(|sessions| {
+    update(id, |sessions| {
         let record = sessions.map.get_mut(id)?;
         record.project_binding_frozen = true;
         record.touch();
@@ -628,7 +686,7 @@ pub fn bind_project(
     if !valid_project_id(project_id) {
         return Err("invalid project ID".into());
     }
-    update(|s| {
+    update(id, |s| {
         let Some(record) = s.map.get_mut(id).filter(|r| r.generation == generation) else {
             return BindProject::NotFound;
         };
@@ -655,7 +713,7 @@ pub fn model_selection_or_default(
     id: &str,
     default: ModelSelection,
 ) -> Result<ModelSelection, String> {
-    update(|s| {
+    update(id, |s| {
         if let Some(selection) = s.map.get(id).and_then(|rec| rec.model_selection.clone()) {
             return Ok(selection);
         }
@@ -682,7 +740,7 @@ pub fn set_model_selection_authenticated(
     selection.validate().map_err(str::to_string)?;
     let registered =
         crate::provider::registered_provider(&selection.provider).ok_or("Unknown provider")?;
-    update(|s| {
+    update(id, |s| {
         if registered.requires_binding() && !s.map.contains_key(id) {
             return Err("Session authentication unavailable".into());
         }
@@ -750,8 +808,8 @@ pub fn create_model_session(
     if registered.requires_binding() != binding.is_some() {
         return Err("Invalid provider authentication".into());
     }
-    update(|s| {
-        let id = uuid::Uuid::new_v4().to_string();
+    let id = uuid::Uuid::new_v4().to_string();
+    update(&id, |s| {
         if s.map.contains_key(&id) {
             return Err("Session collision".to_string());
         }
@@ -761,11 +819,11 @@ pub fn create_model_session(
         record.model_selection = Some(selection);
         record.provider_binding = binding;
         s.map.insert(id.clone(), record);
-        Ok(id)
+        Ok(id.clone())
     })?
 }
 pub fn provider_binding_matches(id: &str, binding: &ProviderBinding) -> Result<bool, String> {
-    update(|s| {
+    update(id, |s| {
         s.map
             .get(id)
             .is_some_and(|r| r.provider_binding.as_ref() == Some(binding))
@@ -773,7 +831,7 @@ pub fn provider_binding_matches(id: &str, binding: &ProviderBinding) -> Result<b
 }
 
 pub fn clear_copilot_config(id: &str, repository_id: &str) -> Result<bool, String> {
-    update(|s| {
+    update(id, |s| {
         let Some(record) = s.map.get_mut(id) else {
             return Ok(false);
         };
@@ -801,7 +859,7 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
         role,
         content: content.to_owned(),
     };
-    update(|s| {
+    update(id, |s| {
         let rec = s
             .map
             .entry(id.to_string())
@@ -828,7 +886,7 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
 
 /// Gives a new session the latest turns of an earlier chat. They are not saved again.
 pub fn seed_session_turns(id: &str, turns: &[ChatTurn]) -> Result<(), String> {
-    update(|s| {
+    update(id, |s| {
         let record = s.map.get_mut(id).ok_or("session not found")?;
         record.turns = turns[turns.len().saturating_sub(CONTEXT_TURNS)..]
             .iter()
@@ -855,7 +913,7 @@ pub fn read_session_binding(id: &str) -> Result<Option<(String, ModelSelection)>
         .and_then(|rec| Some((rec.repository_id.clone()?, rec.model_selection.clone()?))))
 }
 pub fn get_session_source(id: &str, repository_id: &str) -> Result<Option<Source>, String> {
-    update(|s| {
+    update(id, |s| {
         let rec = s.map.get_mut(id)?;
         if rec
             .source
@@ -869,7 +927,7 @@ pub fn get_session_source(id: &str, repository_id: &str) -> Result<Option<Source
     })
 }
 pub fn set_session_source(id: &str, source: Option<Source>) -> Result<(), String> {
-    update(|s| {
+    update(id, |s| {
         let rec = s
             .map
             .entry(id.to_string())
@@ -880,10 +938,12 @@ pub fn set_session_source(id: &str, source: Option<Source>) -> Result<(), String
     })
 }
 pub fn pending_role_process(id: &str) -> Result<bool, String> {
-    update(|s| s.map.get(id).is_some_and(|r| r.pending_role_process))
+    update(id, |s| {
+        s.map.get(id).is_some_and(|r| r.pending_role_process)
+    })
 }
 pub fn set_pending_role_process(id: &str, pending: bool) -> Result<(), String> {
-    update(|s| {
+    update(id, |s| {
         if let Some(rec) = s.map.get_mut(id) {
             rec.pending_role_process = pending;
             rec.touch();
@@ -891,7 +951,7 @@ pub fn set_pending_role_process(id: &str, pending: bool) -> Result<(), String> {
     })
 }
 pub fn clear_session(id: &str) -> Result<(), String> {
-    update(|s| {
+    update(id, |s| {
         s.map.remove(id);
     })
 }
@@ -910,7 +970,7 @@ mod tests {
             None,
         )
         .unwrap();
-        update(|sessions| {
+        update(&id, |sessions| {
             sessions.map.get_mut(&id).unwrap().workflow_binding =
                 Some(serde_json::json!({"runId": "old", "phase": "pilot"}));
         })
@@ -1842,7 +1902,15 @@ mod persistence_tests {
                 let mut guard = sessions();
                 guard.map.get_mut("expired").unwrap().updated_at =
                     SystemTime::now() - SESSION_TTL - Duration::from_secs(1);
-                guard.disk.as_ref().unwrap().save(&guard.map).unwrap();
+                guard
+                    .disk
+                    .as_ref()
+                    .unwrap()
+                    .save(
+                        vec![],
+                        Some(("expired".into(), guard.map["expired"].clone())),
+                    )
+                    .unwrap();
             }
             "read-expired" => {
                 assert!(read_project("expired").unwrap().is_none());
@@ -2364,4 +2432,40 @@ mod persistence_tests {
         }
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+#[ignore = "local storage timings"]
+fn measure_storage_session_write() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("storage-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    // Use a standalone store to avoid changing other tests' global sessions.
+    let (disk, _) = crate::session_disk::Disk::open(&root.join("Data")).unwrap();
+    let writer = crate::session_disk::Writer::start(disk, &HashMap::new()).unwrap();
+    let mut previous = 0;
+    for size in [1, 16, 48] {
+        for n in previous..size {
+            let mut record = SessionRecord::new();
+            record.source = Some(Source {
+                repository_id: "r".into(),
+                kind: SourceKind::Role,
+                id: "s".into(),
+                title: "x".repeat(1024 * 1024),
+            });
+            writer.save(vec![], Some((n.to_string(), record))).unwrap();
+        }
+        previous = size;
+        crate::test_support::sample_storage(
+            &format!("small session write alongside {size} MiB"),
+            || {
+                writer
+                    .save(vec![], Some(("current".into(), SessionRecord::new())))
+                    .unwrap();
+            },
+        );
+    }
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
 }

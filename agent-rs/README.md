@@ -85,8 +85,8 @@ curl -s -H "Authorization: Bearer $AGENT_TOKEN" -H "Content-Type: application/js
 - Every API call except `/health` and the web UI assets requires
   `Authorization: Bearer <AGENT_TOKEN>`. Anyone with the token has full access to
   all sessions, projects and repositories the agent can reach; there is no
-  per-user isolation. Use a unique secret token, never the default
-  `dev-change-me` (the web UIs refuse to work with it).
+  per-user isolation. Manual startup requires a private token. Run `jaine-agent setup`
+  to generate one. Web mode generates a fresh token on every start.
 - The agent listens on `127.0.0.1` only. That is not a protection against other
   local processes or a stolen token.
 - Calls that change 2c8 always need explicit user approval, and only clients that

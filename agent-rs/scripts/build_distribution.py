@@ -33,7 +33,7 @@ ARCHIVE_MTIME = 946684800  # 2000-01-01T00:00:00Z
 ZIP_DATE_TIME = (2000, 1, 1, 0, 0, 0)
 PLUGIN_CLASSES = ("AgentClient", "ChangeFollower", "JaineChatPanel", "JaineConfig", "JaineIcon",
                   "JaineSidebar", "MentionPopup")
-STOCK_CONFIG = b"jaine.agent.baseUrl=http://127.0.0.1:8787\njaine.agent.token=dev-change-me\n"
+STOCK_CONFIG = b"jaine.agent.baseUrl=http://127.0.0.1:8787\njaine.agent.token=\n"
 MAX_JAR_SIZE = 16 * 1024 * 1024
 SHADED_ROOT = "se/jaine/internal/jackson/"
 SHADED_CLASSES = {

@@ -1154,12 +1154,16 @@ if (!projectId || !token) {
   $("state").textContent = "Nytt uppdrag";
   $("connection").textContent = "Välj källmapp för en ny körning.";
   loadProviders().catch(showError);
-  request(`/v1/ims/runs?projectId=${encodeURIComponent(projectId)}`).then(data => {
+  async function loadRuns(before = "") {
+    const suffix = before ? "&before=" + encodeURIComponent(before) : "";
+    const data = await request("/v1/ims/runs?projectId=" + encodeURIComponent(projectId) + "&limit=25" + suffix);
     if (!Array.isArray(data.runs)) throw new Error("Ogiltig körningslista");
     if (!data.runs.length) return;
-    const heading = document.createElement("h3");
-    heading.textContent = "Tidigare körningar";
-    $("previous-runs").append(heading);
+    if (!before) {
+      const heading = document.createElement("h3");
+      heading.textContent = "Tidigare körningar";
+      $("previous-runs").append(heading);
+    }
     for (const previous of data.runs) {
       const link = document.createElement("a");
       link.href = `/simple/ims-run?projectId=${encodeURIComponent(projectId)}&runId=${encodeURIComponent(previous.runId)}${params.get("ims") === "run" ? "&ims=run" : ""}#${encodeURIComponent(token)}`;
@@ -1168,5 +1172,16 @@ if (!projectId || !token) {
       line.append(link);
       $("previous-runs").append(line);
     }
-  }).catch(showError);
+    if (data.next) {
+      const more = document.createElement("button");
+      more.textContent = "Visa fler körningar";
+      more.onclick = async () => {
+        more.disabled = true;
+        try { await loadRuns(data.next); more.remove(); }
+        catch (error) { more.disabled = false; showError(error); }
+      };
+      $("previous-runs").append(more);
+    }
+  }
+  loadRuns().catch(showError);
 }

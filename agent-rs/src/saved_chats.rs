@@ -95,6 +95,7 @@ pub(crate) type HoldsSecret = Box<dyn Fn(&str) -> bool + Send>;
 /// The saved chat of a session. The file is what is true once it is written, so a
 /// chat removed meanwhile, also by another agent, is not written back.
 struct Tracked {
+    store: Store,
     path: PathBuf,
     model: String,
     /// The chat until it has been written for the first time.
@@ -107,8 +108,27 @@ struct Tracked {
 /// holds it may take the lock of the sessions, never the other way around.
 static TRACKED: LazyLock<Mutex<HashMap<String, Tracked>>> = LazyLock::new(Default::default);
 
+// The session lock can be taken inside TRACKED. Queue retirements instead
+// of taking the locks in the opposite order during expiry or deletion.
+static RETIRED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(crate) fn forget(ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    RETIRED.lock().unwrap().extend_from_slice(ids);
+    if let Ok(mut map) = TRACKED.try_lock() {
+        drain_retired(&mut map);
+    }
+}
+fn drain_retired(map: &mut HashMap<String, Tracked>) {
+    for id in RETIRED.lock().unwrap().drain(..) {
+        map.remove(&id);
+    }
+}
 fn tracked() -> MutexGuard<'static, HashMap<String, Tracked>> {
-    TRACKED.lock().expect("saved chats lock poisoned")
+    let mut map = TRACKED.lock().expect("saved chats lock poisoned");
+    drain_retired(&mut map);
+    map
 }
 
 fn now() -> u64 {
@@ -145,6 +165,7 @@ pub(crate) fn recorder() -> Recorder {
 impl Recorder {
     /// Adds the turn to the saved chat of the session, if saving is on for it.
     pub(crate) fn record(mut self, session: &str, turn: &ChatTurn) {
+        drain_retired(&mut self.0);
         let Some(entry) = self.0.get_mut(session) else {
             return;
         };
@@ -161,7 +182,8 @@ impl Recorder {
         if !write(&entry.path, &chat) {
             entry.unwritten = first.then_some(chat);
         } else if first {
-            prune(entry.path.parent());
+            let store = entry.store.clone();
+            store.prune(&mut self.0, &chat.id);
         }
     }
 }
@@ -206,19 +228,6 @@ fn files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Removes the least recently used chats above the limit.
-fn prune(dir: Option<&Path>) {
-    let Some(dir) = dir else { return };
-    let mut chats: Vec<_> = files(dir)
-        .into_iter()
-        .filter_map(|path| Some((read(&path)?.updated, path)))
-        .collect();
-    chats.sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
-    for (_, path) in chats.into_iter().skip(MAX_CHATS) {
-        let _ = remove(&path);
-    }
-}
-
 /// Removes a chat and what interrupted writes of it left behind. Whether the
 /// chat was there.
 fn remove(path: &Path) -> Result<bool, String> {
@@ -243,14 +252,34 @@ fn remove(path: &Path) -> Result<bool, String> {
 }
 
 #[derive(Clone)]
+pub(crate) struct Summary {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub provider: String,
+    pub updated: u64,
+    pub turns: usize,
+    repository_id: String,
+    backend: String,
+}
+struct Cached {
+    modified: SystemTime,
+    length: u64,
+    summary: Summary,
+}
+type Index = HashMap<PathBuf, Cached>;
+
+#[derive(Clone)]
 pub(crate) struct Store {
     dir: PathBuf,
+    index: std::sync::Arc<Mutex<Index>>,
 }
 
 impl Store {
     pub(crate) fn new(data: &Path) -> Self {
         Self {
             dir: data.join("web-chats"),
+            index: Default::default(),
         }
     }
 
@@ -277,12 +306,73 @@ impl Store {
         }
     }
 
-    /// Saved chats for one repository at one 2c8 address, newest first.
-    pub(crate) fn list(&self, repository_id: &str, backend: &str) -> Vec<SavedChat> {
-        let _tracked = tracked();
-        let mut chats: Vec<_> = files(&self.dir)
+    /// Rebuild on demand from private files. Recheck permissions even on hits.
+    /// Writers replace files atomically, so listing can use its own lock.
+    fn summary(index: &mut Index, path: &Path) -> Option<Summary> {
+        let file = crate::session_disk::open_private(path, false).ok()?;
+        let meta = file.metadata().ok()?;
+        let modified = meta.modified().ok()?;
+        let length = meta.len();
+        if let Some(hit) = index.get(path)
+            && hit.modified == modified
+            && hit.length == length
+        {
+            return Some(hit.summary.clone());
+        }
+        let chat = read(path)?;
+        let summary = Summary {
+            id: chat.id,
+            title: chat.title,
+            model: chat.model,
+            provider: chat.provider,
+            updated: chat.updated,
+            turns: chat.turns.len(),
+            repository_id: chat.repository_id,
+            backend: chat.backend,
+        };
+        if index.len() < MAX_CHATS || index.contains_key(path) {
+            index.insert(
+                path.to_owned(),
+                Cached {
+                    modified,
+                    length,
+                    summary: summary.clone(),
+                },
+            );
+        }
+        Some(summary)
+    }
+
+    /// Prefer the just-written chat when several timestamps share a second.
+    fn prune(&self, tracked: &mut HashMap<String, Tracked>, current: &str) {
+        let paths = files(&self.dir);
+        if paths.len() <= MAX_CHATS {
+            return;
+        }
+        let mut index = self.index.lock().expect("chat index poisoned");
+        let mut chats: Vec<_> = paths
+            .into_iter()
+            .filter_map(|path| {
+                let summary = Self::summary(&mut index, &path)?;
+                Some((summary.id == current, summary.updated, path))
+            })
+            .collect();
+        chats.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, _, path) in chats.into_iter().skip(MAX_CHATS) {
+            if remove(&path).is_ok() {
+                index.remove(&path);
+                tracked.retain(|_, entry| entry.path != path);
+            }
+        }
+    }
+
+    pub(crate) fn list(&self, repository_id: &str, backend: &str) -> Vec<Summary> {
+        let paths = files(&self.dir);
+        let mut index = self.index.lock().expect("chat index poisoned");
+        index.retain(|path, _| paths.contains(path));
+        let mut chats: Vec<_> = paths
             .iter()
-            .filter_map(|path| read(path))
+            .filter_map(|path| Self::summary(&mut index, path))
             .filter(|chat| chat.repository_id == repository_id && chat.backend == backend)
             .collect();
         chats.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
@@ -325,12 +415,14 @@ impl Store {
             if !write(&path, &chat) {
                 return Err("could not save the chat".into());
             }
-            prune(Some(&self.dir));
+            self.prune(&mut tracked, &chat.id);
         }
         let id = chat.id.clone();
+        drain_retired(&mut tracked);
         tracked.insert(
             session.to_owned(),
             Tracked {
+                store: self.clone(),
                 path,
                 model: chat.model.clone(),
                 unwritten: unwritten.then_some(chat),
@@ -359,9 +451,11 @@ impl Store {
             write(&path, &chat);
         }
         tracked.retain(|_, entry| entry.path != path);
+        drain_retired(&mut tracked);
         tracked.insert(
             session.to_owned(),
             Tracked {
+                store: self.clone(),
                 path,
                 model: model.to_owned(),
                 unwritten: None,
@@ -378,6 +472,7 @@ impl Store {
             return Ok(false);
         };
         let removed = remove(&path)?;
+        self.index.lock().unwrap().remove(&path);
         tracked.retain(|_, entry| entry.path != path);
         Ok(removed)
     }
@@ -400,6 +495,7 @@ impl Store {
                 std::fs::remove_file(path).map_err(|error| error.to_string())?;
             }
         }
+        self.index.lock().unwrap().clear();
         // Also chats not written yet. A chat that could not be removed goes on.
         tracked.retain(|_, entry| entry.path.parent() != Some(&self.dir));
         Ok(())
@@ -697,6 +793,29 @@ mod tests {
     }
 
     #[test]
+    fn retired_sessions_do_not_keep_saving() {
+        let data = directory("retired");
+        let store = Store::new(&data);
+        store.set_enabled(true).unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        crate::sessions::append_session_turn(&session, TurnRole::User, "first").unwrap();
+        let id = store
+            .track(
+                &session,
+                chat("r", "b"),
+                || vec![user("first")],
+                nothing_secret(),
+            )
+            .unwrap();
+        crate::sessions::clear_session(&session).unwrap();
+        assert!(!tracked().contains_key(&session));
+        record(&session, &user("second"));
+        assert_eq!(store.read(&id).unwrap().turns.len(), 1);
+        store.delete_all().unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn limits_drop_the_oldest_turns_and_chats_and_skip_damaged_files() {
         let data = directory("limits");
         let store = Store::new(&data);
@@ -730,6 +849,13 @@ mod tests {
         }
         assert_eq!(store.list("r", "b").len(), MAX_CHATS);
         assert!(store.read(&id).is_none());
+        assert!(
+            tracked()
+                .values()
+                .filter(|entry| entry.path.parent() == Some(&dir))
+                .count()
+                <= MAX_CHATS
+        );
 
         // Damaged, renamed and readable-by-others files are ignored.
         let listed = store.list("r", "b");
@@ -747,6 +873,41 @@ mod tests {
         assert_eq!(store.list("r", "b").len(), MAX_CHATS - 3);
         store.delete_all().unwrap();
         assert!(files(&dir).is_empty());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    #[ignore = "local storage timings"]
+    fn measure_storage_web_history() {
+        let data = directory("timing");
+        let store = Store::new(&data);
+        store.set_enabled(true).unwrap();
+        for n in 1..=500 {
+            let session = uuid::Uuid::new_v4().to_string();
+            store
+                .track(
+                    &session,
+                    chat("r", "b"),
+                    || vec![user("sample"); 256],
+                    nothing_secret(),
+                )
+                .unwrap();
+            if n == 1 || n == 50 || n == 500 {
+                crate::test_support::sample_storage(
+                    &format!("web history after {n} chats"),
+                    || {
+                        assert_eq!(store.list("r", "b").len(), n.min(MAX_CHATS));
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            tracked()
+                .values()
+                .filter(|entry| entry.path.parent() == Some(&store.dir))
+                .count(),
+            MAX_CHATS
+        );
+        store.delete_all().unwrap();
         std::fs::remove_dir_all(data).unwrap();
     }
 }

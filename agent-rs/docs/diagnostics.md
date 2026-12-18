@@ -156,7 +156,19 @@ Outside inventory, a missing `ims_source_read` offset defaults to zero on the fi
 
 `representation` says what was measured. For Ollama it is the messages and tools exactly as they are in the request body. For other providers it is JAIne's own messages, before the adapter reshapes them.
 
-The debug log has the data itself, for every provider:
+With `JAINE_DEBUG_LOG=1`, the agent records timestamps, operation names,
+numeric metrics and hashed correlation IDs. It prevents the modelM8 child from
+writing directly to that file. The tray enables only this metadata mode.
+
+For a short diagnostic run start the agent manually with both `JAINE_DEBUG_LOG=1`
+and `JAINE_DEBUG_LOG_FULL=1`. The file can include document contents, prompts,
+tool results and replies for 15 minutes after startup. After that it returns to
+metadata automatically. Remove the full setting before restarting. Known keys
+and bearer credentials are masked but arbitrary secrets in free text may remain.
+Review both files before sharing and clear them afterwards. This setting is
+independent of the console tracing filters above.
+
+Entries in full mode include
 
 | Entry | Content |
 |---|---|
@@ -167,13 +179,13 @@ The debug log has the data itself, for every provider:
 
 Strings are cut at 200 000 characters. The file is rotated to `debug.log.1` at 100 MB; "Nollställ loggen" empties both.
 
-The run keeps only the latest request's roles, tool names, sizes and SHA-256 digests, never its text. With debug logging enabled, `ims.prompt` lists them for each request, at most 200 messages and 200 tools.
+The run keeps only the latest request's roles, tool names, sizes and SHA-256 digests, never its text. In full mode, `ims.prompt` lists them for each request, at most 200 messages and 200 tools.
 
 Equal fingerprints show that JAIne sent the same input. The provider's template can still render a different token prefix, so a cache miss with an unchanged prefix has another cause or an unknown one.
 
 ### Model server errors
 
-When Ollama answers an IMS request with an error, `provider.finished` and the `ims.inference` entry of the debug log carry what the server said, clipped, as `errorDetail`. The text is never part of the error message of the ordinary chat. Some models make Ollama answer HTTP 500 when the model's own tool call cannot be parsed (for example `gemma4 tool call parsing failed`). JAIne then gives the call back to the model with the reason, up to three times in a row, and only then stops the run. Ollama's own log (`~/.ollama/logs/server.log`) holds the model's complete text.
+When Ollama answers an IMS request with an error, `provider.finished` and, in full mode, the `ims.inference` entry of the debug log carry what the server said, clipped, as `errorDetail`. The text is never part of the error message of the ordinary chat. Some models make Ollama answer HTTP 500 when the model's own tool call cannot be parsed (for example `gemma4 tool call parsing failed`). JAIne then gives the call back to the model with the reason, up to three times in a row, and only then stops the run. Ollama's own log (`~/.ollama/logs/server.log`) holds the model's complete text.
 
 ## IMS work state events
 
@@ -186,4 +198,4 @@ These events are in the run's event log next to `provider.finished` and `tool.co
 
 ## Codex messages
 
-With the debug log on, every message Codex's app-server sends is written as `codex.message` with its values, including the `turn/completed` message and its error when a turn does not complete. Streaming deltas are skipped unless the full log is on. JAIne's own error text for the user is unchanged.
+During full logging, every message Codex's app-server sends is written as `codex.message` with its values, including the `turn/completed` message and its error when a turn does not complete. Streaming deltas are skipped unless the full log is on. JAIne's own error text for the user is unchanged.

@@ -42,7 +42,9 @@ class Scenarios:
         self.temporary.cleanup()
 
     def new_root(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=ROOT)
+        # A binary below the Cargo manifest directory reads the developer's
+        # .env ahead of this test's private user configuration.
+        self.temporary = tempfile.TemporaryDirectory(dir=ROOT.parent)
         self.root = Path(self.temporary.name)
         self.bin = self.root / "install/bin" / f"jaine-agent{EXE}"
         self.bin.parent.mkdir(parents=True)

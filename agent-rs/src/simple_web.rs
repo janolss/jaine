@@ -851,14 +851,21 @@ async fn list_chats(
         return unavailable("Chattar kan inte sparas på den här datorn");
     };
     let chats: Vec<_> = match (chats_for(&state), &query.repository_id) {
-        (Some((store, backend)), Some(repository)) => store
-            .list(repository, &backend)
-            .into_iter()
-            .map(|chat| {
-                json!({"id":chat.id,"title":chat.title,"provider":chat.provider,
-                    "model":chat.model,"updated":chat.updated,"turns":chat.turns.len()})
-            })
-            .collect(),
+        (Some((store, backend)), Some(repository)) => {
+            let store = store.clone();
+            let repository = repository.clone();
+            let Ok(page) =
+                tokio::task::spawn_blocking(move || store.list(&repository, &backend)).await
+            else {
+                return unavailable("Chatthistoriken kunde inte läsas");
+            };
+            page.into_iter()
+                .map(|chat| {
+                    json!({"id":chat.id,"title":chat.title,"provider":chat.provider,
+                    "model":chat.model,"updated":chat.updated,"turns":chat.turns})
+                })
+                .collect()
+        }
         _ => Vec::new(),
     };
     reply(

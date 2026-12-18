@@ -7,7 +7,7 @@ encryption; protect the disk and any backups.
 
 | What | Where (under the data directory) | Enabled |
 |---|---|---|
-| [Sessions](#sessions) | `sessions/sessions.json` | `JAINE_PERSIST_SESSIONS=true`, otherwise memory only |
+| [Sessions](#sessions) | `sessions/sessions.json` and `sessions/record-*.json` | `JAINE_PERSIST_SESSIONS=true`, otherwise memory only |
 | [Projects](#projects) | `projects/` | On first project API call |
 | [IMS runs](#ims-runs) | `ims-runs/ims-runs.sqlite3` | On first run creation |
 | [IMS source manifests](#ims-source-manifests) | `ims-sources/<project>/<manifest>/` | When a run is prepared |
@@ -68,7 +68,17 @@ computer. `icacls <path>` shows the access list of a file.
 ## Sessions
 
 By default sessions are kept in memory only. With `JAINE_PERSIST_SESSIONS=true`
-they are saved as one snapshot. Saved are the
+a single writer stores each session in a private file. The version 2 manifest
+`sessions.json` maps IDs to generated file names. On first startup the agent
+imports a version 1 snapshot and atomically replaces it with the manifest.
+**Before upgrading**, stop the agent and back up the entire `sessions` directory.
+For rollback restore that backup with the agent stopped. Older binaries cannot
+read version 2. Keep the directory permissions intact.
+
+The writer syncs each new record before publishing the manifest. It acknowledges
+the update after the manifest swap and directory sync. Readers see the previous
+committed version during a write. Unreferenced record files are collected after
+commit or at the next successful open. Saved are the
 session text, bound repository, provider and model, linked project, selected
 source and a pending follow-up question. Only one agent process may use the
 storage at a time.
@@ -82,8 +92,10 @@ storage at a time.
   history API. Messages longer than 6 000 UTF-16 units are truncated. When there
   is no room for two more messages, a new chat is refused before any model or
   tool is called.
-- The whole snapshot is limited to 64 MiB. A larger or corrupt snapshot stops
-  the start.
+- The combined record size and the manifest each have a 64 MiB limit. A quota
+  error leaves the previous data available. Clear unneeded sessions and retry.
+  Uncertain publication or directory sync failures require restart. Missing,
+  oversized or invalid referenced files stop startup.
 - Storage marked as extended cannot be opened with extended history turned off,
   and older agent versions cannot read newer snapshots. Back up before upgrading
   and never downgrade against the same storage.
@@ -197,6 +209,11 @@ them.
   starts at the next write. Older agents cannot read the current format.
 
 ## Saved chats
+
+The web history list caches only summaries in memory. It checks private file
+access and compares modification time and length on each listing. Removing or
+expiring a session releases its automatic saving association. A saved file
+survives session expiry until explicit deletion or history pruning.
 
 The simple web UI can save chats when the user ticks *Spara chattar på den här
 datorn* (save chats on this computer) in its settings. Saving is off by default.

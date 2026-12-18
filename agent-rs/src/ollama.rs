@@ -102,6 +102,56 @@ impl ProviderError for OllamaError {
     }
 }
 
+const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+const MAX_LINE: usize = 4 * 1024 * 1024;
+const MAX_ERROR: usize = 64 * 1024;
+
+fn check_size(previous: usize, extra: usize, limit: usize) -> Result<(), OllamaError> {
+    if previous.saturating_add(extra) > limit {
+        return Err(OllamaError::InvalidResponse(
+            "Svaret från Ollama är för stort".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, OllamaError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        check_size(bytes.len(), chunk.len(), limit)?;
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn bounded_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, OllamaError> {
+    serde_json::from_slice(&bounded_body(response, MAX_RESPONSE).await?)
+        .map_err(|_| OllamaError::InvalidResponse("Ogiltigt JSON-svar från Ollama".into()))
+}
+
+fn check_lines(pending: usize, chunk: &[u8]) -> Result<(), OllamaError> {
+    let mut len = pending;
+    for part in chunk.split(|b| *b == b'\n') {
+        check_size(len, part.len(), MAX_LINE)?;
+        len = 0;
+    }
+    Ok(())
+}
+
+#[test]
+fn response_budgets_are_independent() {
+    assert!(check_lines(MAX_LINE - 1, b"x\ny").is_ok());
+    assert!(check_lines(MAX_LINE, b"x").is_err());
+    assert!(check_size(MAX_RESPONSE, 2, MAX_RESPONSE).is_err());
+    assert!(check_size(0, MAX_ERROR + 1, MAX_ERROR).is_err());
+    assert!(check_size(0, MAX_RESPONSE, MAX_RESPONSE).is_ok());
+}
+
 pub struct OllamaClient {
     client: reqwest::Client,
     timeout: Duration,
@@ -256,7 +306,7 @@ impl OllamaClient {
             .timeout(SHOW_TIMEOUT)
             .json(&json!({"model": model}));
         let details: Option<Value> = match request.send().await {
-            Ok(response) if response.status().is_success() => response.json().await.ok(),
+            Ok(response) if response.status().is_success() => bounded_json(response).await.ok(),
             _ => None,
         };
         let Some(details) = details else {
@@ -287,7 +337,7 @@ impl OllamaClient {
         if !response.status().is_success() {
             return None;
         }
-        response.json().await.ok()
+        bounded_json(response).await.ok()
     }
 
     async fn get_json(&self, path: &str) -> Option<Value> {
@@ -408,7 +458,7 @@ impl OllamaClient {
         struct Models {
             models: Vec<Model>,
         }
-        let body: Models = self.models_response().await?.json().await?;
+        let body: Models = bounded_json(self.models_response().await?).await?;
         if body.models.iter().any(|model| model.name.is_empty()) {
             return Err(OllamaError::InvalidResponse(
                 "Ollama /api/tags returned an empty model name".into(),
@@ -438,7 +488,7 @@ impl LlmProvider for OllamaClient {
             #[serde(default)]
             models: Vec<Model>,
         }
-        let body: Models = self.models_response().await?.json().await?;
+        let body: Models = bounded_json(self.models_response().await?).await?;
         Ok(body
             .models
             .into_iter()
@@ -515,6 +565,7 @@ impl LlmProvider for OllamaClient {
             if !chunk.is_empty() {
                 observe(InferenceEvent::ResponseData);
             }
+            check_size(body.len(), chunk.len(), MAX_RESPONSE)?;
             body.extend_from_slice(&chunk);
         }
         if crate::debuglog::enabled() {
@@ -799,7 +850,7 @@ impl OllamaClient {
         let mut pending = Vec::new();
         // With debug logging on, every line the server sent is kept, so a reply that
         // came out empty can still be examined.
-        let mut raw = crate::debuglog::enabled().then(Vec::<String>::new);
+        let mut raw = crate::debuglog::full().then(Vec::<String>::new);
         let mut raw_bytes = 0usize;
         let log_raw = |raw: &Option<Vec<String>>, outcome: &str| {
             if let Some(lines) = raw {
@@ -809,6 +860,7 @@ impl OllamaClient {
                 );
             }
         };
+        let mut total = 0;
         loop {
             let chunk = match response.chunk().await {
                 Ok(Some(chunk)) => chunk,
@@ -818,6 +870,9 @@ impl OllamaClient {
                     return Err(error.into());
                 }
             };
+            check_size(total, chunk.len(), MAX_RESPONSE)?;
+            total += chunk.len();
+            check_lines(pending.len(), &chunk)?;
             // Only the new bytes can hold a line's end.
             let mut searched = pending.len();
             pending.extend_from_slice(&chunk);
@@ -853,7 +908,7 @@ impl OllamaClient {
     }
 
     async fn post_chat(&self, request: &Value) -> Result<ChatResponse, OllamaError> {
-        Ok(self.open_chat(request, None).await?.json().await?)
+        bounded_json(self.open_chat(request, None).await?).await
     }
 
     async fn open_chat(
@@ -880,7 +935,7 @@ impl OllamaClient {
                 )));
             }
         }
-        let full_log = observed.is_none() || crate::debuglog::full();
+        let full_log = crate::debuglog::full();
         if full_log && crate::debuglog::enabled() {
             crate::debuglog::log(
                 "ollama.request",
@@ -890,7 +945,7 @@ impl OllamaClient {
         let response = self.client.execute(wire_request)
             .await
             .inspect_err(|error| {
-                if full_log {
+                if crate::debuglog::enabled() {
                     crate::debuglog::log("ollama.error", json!({"url": "/api/chat", "error": http_error_description(error), "ms": started.elapsed().as_millis() as u64}));
                 }
             })?;
@@ -898,14 +953,15 @@ impl OllamaClient {
         if let Some((observe, _)) = observed {
             observe(InferenceEvent::ResponseHeaders);
         }
-        if full_log {
+        if crate::debuglog::enabled() {
             crate::debuglog::log(
                 "ollama.response",
                 json!({"url": "/api/chat", "status": status.as_u16(), "ms": started.elapsed().as_millis() as u64}),
             );
         }
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            let text =
+                String::from_utf8_lossy(&bounded_body(response, MAX_ERROR).await?).into_owned();
             let said = serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|body| body["error"].as_str().map(str::to_owned))

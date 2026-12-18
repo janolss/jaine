@@ -84,13 +84,45 @@ pub struct ChatRequest {
     pub warmups: Option<crate::warmup::Warmups>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ChatError {
+    Validation(String),
+    Conflict(String),
+    SourceNotFound(String),
+    Service(String),
+}
+
+impl std::ops::Deref for ChatError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Validation(s)
+            | Self::Conflict(s)
+            | Self::SourceNotFound(s)
+            | Self::Service(s) => s,
+        }
+    }
+}
+
+impl From<String> for ChatError {
+    fn from(value: String) -> Self {
+        Self::Service(value)
+    }
+}
+impl From<&str> for ChatError {
+    fn from(value: &str) -> Self {
+        Self::Service(value.into())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatResponse {
     pub session_id: String,
     pub reply: String,
     pub tools_used: Vec<String>,
-    pub error: Option<String>,
+    pub error: Option<ChatError>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2128,7 +2160,7 @@ async fn handle_chat_rule_based(
             session_id: session_id.to_string(),
             reply: String::new(),
             tools_used: Vec::new(),
-            error: Some(e.to_string()),
+            error: Some(e.to_string().into()),
         },
     }
 }
@@ -2154,7 +2186,7 @@ async fn resolve_project_source(
     let Some(source) = req.project_source.as_ref() else {
         return Ok(None);
     };
-    let fail = |error: String| ChatResponse {
+    let fail = |error: ChatError| ChatResponse {
         session_id: session_id.to_string(),
         reply: String::new(),
         tools_used: vec![],
@@ -2162,16 +2194,17 @@ async fn resolve_project_source(
     };
     let project = match crate::sessions::read_project(session_id) {
         Ok(Some((_, Some(project)))) => project,
-        Ok(_) => return Err(fail(
-            "__SESSION_CONFLICT__:Bind a local project to this session before using its sources"
-                .into(),
-        )),
-        Err(error) => return Err(fail(error)),
+        Ok(_) => {
+            return Err(fail(ChatError::Conflict(
+                "Bind a local project to this session before using its sources".into(),
+            )));
+        }
+        Err(error) => return Err(fail(error.into())),
     };
     if project != source.project_id {
-        return Err(fail(
-            "__SESSION_CONFLICT__:Selected source does not belong to this session's project".into(),
-        ));
+        return Err(fail(ChatError::Conflict(
+            "Selected source does not belong to this session's project".into(),
+        )));
     }
     let Some(data) = data else {
         return Err(fail("Local project storage unavailable".into()));
@@ -2185,10 +2218,10 @@ async fn resolve_project_source(
     .await
     {
         Ok(Some(content)) => Ok(Some((source.source_id.clone(), content))),
-        Ok(None) => Err(fail(
-            "__SOURCE_NOT_FOUND__:Selected local source was not found".into(),
-        )),
-        Err(error) => Err(fail(error)),
+        Ok(None) => Err(fail(ChatError::SourceNotFound(
+            "Selected local source was not found".into(),
+        ))),
+        Err(error) => Err(fail(error.into())),
     }
 }
 
@@ -2210,9 +2243,9 @@ async fn handle_legacy_copilot_turn(turn: ProviderTurn<'_>) -> ChatResponse {
             session_id,
             reply: String::new(),
             tools_used: vec![],
-            error: Some(
-                "__SESSION_CONFLICT__:Local project sources are unavailable in Copilot chat".into(),
-            ),
+            error: Some(ChatError::Conflict(
+                "Local project sources are unavailable in Copilot chat".into(),
+            )),
         };
     }
     let Some(copilot) = config.copilot.clone() else {
@@ -2276,7 +2309,7 @@ async fn handle_provider_turn(
             session_id: turn.session_id.clone(),
             reply: String::new(),
             tools_used: vec![],
-            error: Some(registered.agent_error(&error)),
+            error: Some(registered.agent_error(&error).into()),
         };
     }
     if registered.legacy_text_only() {
@@ -2294,7 +2327,7 @@ async fn handle_provider_turn(
         gated,
         lease,
     } = turn;
-    let fail = |error: String| ChatResponse {
+    let fail = |error: ChatError| ChatResponse {
         session_id: session_id.clone(),
         reply: String::new(),
         tools_used: vec![],
@@ -2305,16 +2338,18 @@ async fn handle_provider_turn(
     }
     if registered.requires_binding() {
         if gated || request.expected_provider.as_deref() != Some(registered.id()) {
-            return fail("__SESSION_CONFLICT__:Provider session unavailable".into());
+            return fail(ChatError::Conflict("Provider session unavailable".into()));
         }
         let matches = binding
             .as_ref()
             .map(|binding| crate::sessions::provider_binding_matches(&session_id, binding));
         if !matches!(matches, Some(Ok(true))) {
             return fail(
-                registered.agent_error(&crate::grounded::GroundedError::Session(
-                    "Provider session configuration unavailable".into(),
-                )),
+                registered
+                    .agent_error(&crate::grounded::GroundedError::Session(
+                        "Provider session configuration unavailable".into(),
+                    ))
+                    .into(),
             );
         }
     }
@@ -2383,12 +2418,14 @@ async fn handle_provider_turn(
     .await;
     match result {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) => fail(registered.agent_error(&error)),
+        Ok(Err(error)) => fail(registered.agent_error(&error).into()),
         Err(_) => fail(
-            registered.agent_error(&crate::grounded::GroundedError::Planner(
-                ProviderErrorKind::Other,
-                "Provider execution failed".into(),
-            )),
+            registered
+                .agent_error(&crate::grounded::GroundedError::Planner(
+                    ProviderErrorKind::Other,
+                    "Provider execution failed".into(),
+                ))
+                .into(),
         ),
     }
 }
@@ -2581,7 +2618,7 @@ async fn handle_chat_with_ids(
             session_id: req.session_id.clone().unwrap_or_default(),
             reply: String::new(),
             tools_used: Vec::new(),
-            error: Some(format!("__VALIDATION__:{}", e)),
+            error: Some(ChatError::Validation(e.to_string())),
         };
     }
     let session_id = req
@@ -2609,9 +2646,9 @@ async fn handle_chat_with_ids(
                 session_id,
                 reply: String::new(),
                 tools_used: vec![],
-                error: Some(
-                    "__SESSION_CONFLICT__:Provider session unavailable; start a new session".into(),
-                ),
+                error: Some(ChatError::Conflict(
+                    "Provider session unavailable; start a new session".into(),
+                )),
             };
         }
         Ok(selection) => selection.flatten(),
@@ -2624,7 +2661,7 @@ async fn handle_chat_with_ids(
                     if req.expected_provider.as_deref() == Some("copilot-2c8-grounded") {
                         crate::copilot::GroundedFailure::Session.message().into()
                     } else {
-                        error
+                        error.into()
                     },
                 ),
             };
@@ -2654,18 +2691,25 @@ async fn handle_chat_with_ids(
     let _lease = match binding {
         Ok(lease) => lease,
         Err(error) => {
-            let error = match (gated, error) {
+            let error: ChatError = match (gated, error) {
                 (true, crate::sessions::ChatBindingError::Storage(error))
-                    if error == "session history is full; start a new session" => error,
+                    if error == "session history is full; start a new session" =>
+                {
+                    error.into()
+                }
                 (true, _) => "modelM8 web key start is not ready".into(),
-                (false, crate::sessions::ChatBindingError::Conflict) => "__SESSION_CONFLICT__:Session belongs to another repository; start a new session".into(),
-                (false, crate::sessions::ChatBindingError::Legacy) => "__SESSION_CONFLICT__:Legacy session repository is unknown; start a new session".into(),
+                (false, crate::sessions::ChatBindingError::Conflict) => ChatError::Conflict(
+                    "Session belongs to another repository; start a new session".into(),
+                ),
+                (false, crate::sessions::ChatBindingError::Legacy) => ChatError::Conflict(
+                    "Legacy session repository is unknown; start a new session".into(),
+                ),
                 (false, crate::sessions::ChatBindingError::Storage(_))
                     if req.expected_provider.as_deref() == Some("copilot-2c8-grounded") =>
                 {
                     crate::copilot::GroundedFailure::Session.message().into()
                 }
-                (false, crate::sessions::ChatBindingError::Storage(error)) => error,
+                (false, crate::sessions::ChatBindingError::Storage(error)) => error.into(),
             };
             return ChatResponse {
                 session_id,
@@ -2691,9 +2735,9 @@ async fn handle_chat_with_ids(
             session_id,
             reply: String::new(),
             tools_used: vec![],
-            error: Some(
-                "__SESSION_CONFLICT__:Provider session unavailable; start a new session".into(),
-            ),
+            error: Some(ChatError::Conflict(
+                "Provider session unavailable; start a new session".into(),
+            )),
         };
     }
     let _lease = match selection {
@@ -2731,7 +2775,7 @@ async fn handle_chat_with_ids(
                 session_id,
                 reply: String::new(),
                 tools_used: vec![],
-                error: Some(error),
+                error: Some(error.into()),
             };
         }
         _ => _lease,
@@ -2752,7 +2796,7 @@ async fn handle_chat_with_ids(
                     session_id,
                     reply: String::new(),
                     tools_used: Vec::new(),
-                    error: Some(error),
+                    error: Some(error.into()),
                 };
             }
         }
@@ -2764,9 +2808,9 @@ async fn handle_chat_with_ids(
             session_id,
             reply: String::new(),
             tools_used: vec![],
-            error: Some(
-                "__VALIDATION__:Selected local project sources require a model provider".into(),
-            ),
+            error: Some(ChatError::Validation(
+                "Selected local project sources require a model provider".into(),
+            )),
         };
     }
     let source_context =
@@ -2779,7 +2823,7 @@ async fn handle_chat_with_ids(
             session_id,
             reply: String::new(),
             tools_used: vec![],
-            error: Some(error.to_string()),
+            error: Some(error.to_string().into()),
         };
     }
     if config.source_grounded && source_context.is_none() && !web_test_tools(config) {
@@ -2791,7 +2835,7 @@ async fn handle_chat_with_ids(
                 session_id,
                 reply: String::new(),
                 tools_used: Vec::new(),
-                error: Some(error),
+                error: Some(error.into()),
             },
         };
     }
@@ -2812,7 +2856,7 @@ async fn handle_chat_with_ids(
             session_id,
             reply: String::new(),
             tools_used: Vec::new(),
-            error: Some(error),
+            error: Some(error.into()),
         },
     }
 }

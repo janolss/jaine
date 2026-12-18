@@ -270,6 +270,8 @@ pub(crate) async fn create(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListQuery {
     project_id: String,
+    limit: Option<usize>,
+    before: Option<String>,
 }
 
 pub(crate) async fn list(
@@ -288,8 +290,27 @@ pub(crate) async fn list(
         return response;
     }
     let store = engine.store.clone();
-    match tokio::task::spawn_blocking(move || store.list(&query.project_id)).await {
-        Ok(Ok(runs)) => respond(StatusCode::OK, json!({"runs": runs})),
+    let before = if let Some(cursor) = query.before {
+        let Some((at, id)) = cursor
+            .split_once(':')
+            .and_then(|(at, id)| Some((at.parse::<i64>().ok()?, id)))
+            .filter(|(_, id)| !id.is_empty() && id.len() <= 128 && query.limit.is_some())
+        else {
+            return respond(StatusCode::BAD_REQUEST, json!({"error":"Invalid cursor"}));
+        };
+        Some((at, id.to_owned()))
+    } else {
+        None
+    };
+    match tokio::task::spawn_blocking(move || match query.limit {
+        Some(limit) => store.summaries(&query.project_id, before, limit.clamp(1, 100)),
+        None => store
+            .list(&query.project_id)
+            .map(|runs| json!({"runs":runs})),
+    })
+    .await
+    {
+        Ok(Ok(page)) => respond(StatusCode::OK, page),
         Ok(Err(error)) => error_response(error, None),
         Err(_) => respond(
             StatusCode::SERVICE_UNAVAILABLE,
