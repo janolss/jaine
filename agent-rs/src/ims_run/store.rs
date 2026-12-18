@@ -1949,9 +1949,7 @@ impl Store {
         let (decision, _) = self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
             if row.instruction_version == "ims-plan-v3" {
                 validate_plan_decision(tx, row, request, purpose)?;
-                if purpose==Some("pilot_review") {
-                    approval::reject_repeat(tx,row,request)?;
-                }
+                approval::check_transition(tx,row,request,purpose)?;
                 validate_forked_pilot(tx, row, purpose)?;
             }
             check_target(tx, row, request.repository_id.as_deref(), identity.map(|i| i.name.as_str()), request.new_repository.as_ref(), purpose)?;
@@ -4422,12 +4420,6 @@ fn validate_plan_decision(
     {
         return Err(StoreError::Invalid("the existing pilot belongs to a different repository; start a new run for another target".into()));
     }
-    // A later preparation review would take the build mandate away, whether answered yes or no.
-    if purpose == "preparation_review"
-        && tx.query_row("SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved' AND json_extract(request, '$.purpose')='build_write')", [&row.run_id], |r| r.get::<_, bool>(0))?
-    {
-        return Err(StoreError::Invalid("the preparation is approved and the build is under way: do not ask for a preparation review again. Go on with ims_work_item; if a write is refused for lack of a mandate, ask with purpose build_write".into()));
-    }
     if purpose == "preparation_review" {
         coverage::check(tx, &row.run_id)?;
     }
@@ -4465,7 +4457,7 @@ fn validate_plan_decision(
             [&row.run_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let build_started: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved' AND json_extract(request, '$.purpose')='build_write')", [&row.run_id], |r| r.get(0))?;
+        let build_started = approval::build_started(tx, row)?;
         if row.forked_from.is_none() && !build_started && (total != 1 || verified != 1) {
             return Err(StoreError::Invalid("pilot review requires one verified pilot model: run review_process_model on the pilot, which registers it".into()));
         }
@@ -4950,6 +4942,22 @@ fn pending<'a>(row: &'a Row, decision_id: Option<&str>) -> Result<&'a PendingDec
     }
 }
 
+impl PendingDecision {
+    fn as_request(&self) -> DecisionRequest {
+        DecisionRequest {
+            title: self.title.clone(),
+            summary: self.summary.clone(),
+            evidence: self.evidence.clone(),
+            repository_id: self.repository_id.clone(),
+            classes: self.classes.clone(),
+            area: self.area.clone(),
+            new_repository: self.new_repository.clone(),
+            languages: self.languages.clone(),
+            options: self.options.clone(),
+        }
+    }
+}
+
 fn approve(
     tx: &Transaction,
     row: &mut Row,
@@ -4966,18 +4974,9 @@ fn approve(
         decision.purpose.as_deref(),
     )?;
     if row.instruction_version == "ims-plan-v3" {
-        let request = DecisionRequest {
-            title: decision.title.clone(),
-            summary: decision.summary.clone(),
-            evidence: decision.evidence.clone(),
-            repository_id: decision.repository_id.clone(),
-            classes: decision.classes.clone(),
-            area: decision.area.clone(),
-            new_repository: decision.new_repository.clone(),
-            languages: decision.languages.clone(),
-            options: Vec::new(),
-        };
+        let request = decision.as_request();
         validate_plan_decision(tx, row, &request, decision.purpose.as_deref())?;
+        approval::check_transition(tx, row, &request, decision.purpose.as_deref())?;
         validate_forked_pilot(tx, row, decision.purpose.as_deref())?;
         if decision.purpose.as_deref() == Some("pilot_write") {
             let title = pilot_title(tx, row)?;

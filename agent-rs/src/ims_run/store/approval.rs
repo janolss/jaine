@@ -2,13 +2,17 @@
 //! record must never cause the agent to ask for the same approval twice.
 use super::*;
 
-fn last_answer(tx: &Transaction, run: &str) -> Result<Option<(PendingDecision, i64)>, StoreError> {
+fn last_answer(
+    tx: &Transaction,
+    run: &str,
+    purpose: &str,
+) -> Result<Option<(PendingDecision, i64)>, StoreError> {
     let answer: Option<(String, String, Option<i64>)> = tx
         .query_row(
             "SELECT request,status,resolved_at FROM decisions WHERE run_id=?1
-         AND json_extract(request,'$.purpose')='pilot_review' AND status IN ('approved','changesRequested')
+         AND json_extract(request,'$.purpose')=?2 AND status IN ('approved','changesRequested')
          ORDER BY requested_at DESC,rowid DESC LIMIT 1",
-            [run],
+            params![run, purpose],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -24,25 +28,18 @@ fn last_answer(tx: &Transaction, run: &str) -> Result<Option<(PendingDecision, i
 }
 
 fn current(tx: &Transaction, row: &Row) -> Result<Option<PendingDecision>, StoreError> {
-    let Some((answer, at)) = last_answer(tx, &row.run_id)? else {
+    let Some((answer, at)) = last_answer(tx, &row.run_id, "pilot_review")? else {
         return Ok(None);
     };
-    let items = plan_items(tx, row)?;
-    for item in ["repository_setup", "pilot_build"] {
-        if !items.iter().any(|i| {
-            i.id == item
-                && i.status == "done"
-                && i.artifact_id
-                    .as_ref()
-                    .is_some_and(|id| answer.evidence.contains(id))
-        }) {
-            return Ok(None);
-        }
+    if !same_evidence(tx, row, &answer, "pilot_review")? {
+        return Ok(None);
     }
     // A changed target, a later write or an unknown outcome needs its own assessment.
     let changed: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM operations WHERE run_id=?1 AND class!='lock'
          AND (state IN ('intent','unknown') OR (finished_at>?2 AND
+         (touches IS NULL OR EXISTS(SELECT 1 FROM json_each(touches) WHERE value=
+             (SELECT model_id FROM pilot_scope WHERE run_id=?1))) AND
          (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1))))",
         params![row.run_id,at], |r|r.get(0),
     )?;
@@ -57,25 +54,152 @@ fn current(tx: &Transaction, row: &Row) -> Result<Option<PendingDecision>, Store
     Ok(Some(answer))
 }
 
-pub(super) fn reject_repeat(
+// A mandate may be reused only within its actual scope. A narrower description
+// supplied by the agent does not restrict an existing unrestricted mandate.
+fn covers(m: &Mandate, repo: Option<&str>, classes: &[ToolClass], area: Option<&str>) -> bool {
+    !m.revision_only
+        && repo == Some(m.repository_id.as_str())
+        && (m.area.is_none() || m.area.as_deref() == area)
+        && classes.iter().all(|c| m.classes.contains(c))
+}
+
+fn same_evidence(
+    tx: &Transaction,
+    row: &Row,
+    answer: &PendingDecision,
+    purpose: &str,
+) -> Result<bool, StoreError> {
+    let items = plan_items(tx, row)?;
+    for item in required_items(purpose).unwrap_or_default() {
+        if !items.iter().any(|i| {
+            i.id == *item
+                && i.status == "done"
+                && i.artifact_id
+                    .as_ref()
+                    .is_some_and(|id| answer.evidence.contains(id))
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn build_started(tx: &Transaction, row: &Row) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved'
+         AND json_extract(request,'$.purpose')='build_write')",
+        [&row.run_id],
+        |r| r.get(0),
+    )?)
+}
+
+// Check the transition when asking AND when answering. Never apply this to
+// use of an existing mandate: validating a write is not a request for a new one.
+pub(super) fn check_transition(
     tx: &Transaction,
     row: &Row,
     request: &DecisionRequest,
+    purpose: Option<&str>,
 ) -> Result<(), StoreError> {
-    if request
-        .repository_id
-        .as_ref()
-        .is_some_and(|id| Some(id) != row.repository_id.as_ref())
+    let Some(purpose) = purpose else {
+        return Ok(());
+    };
+    let refuse = |why: &str| Err(StoreError::Invalid(why.into()));
+    // A later preparation review would take the build mandate away, whether answered yes or no.
+    if purpose == "preparation_review" && build_started(tx, row)? {
+        return Err(StoreError::Invalid("the preparation is approved and the build is under way: do not ask for a preparation review again. Go on with ims_work_item; if a write is refused for lack of a mandate, ask with purpose build_write".into()));
+    }
+    if purpose == "pilot_write" {
+        if build_started(tx, row)? {
+            return refuse(
+                "The build has already been approved. Never request pilot_write for work items. Continue the current item using the build mandate. Only request build_write if the existing mandate no longer covers the work.",
+            );
+        }
+        if current(tx, row)?.is_some() {
+            return refuse(
+                "The pilot is already approved. Use build_write for the remaining work, not pilot_write.",
+            );
+        }
+    }
+    if request.new_repository.is_some()
+        || request
+            .repository_id
+            .as_ref()
+            .is_some_and(|id| Some(id) != row.repository_id.as_ref())
     {
         return Ok(());
     }
-    if let Some(answer) = current(tx, row)? {
-        return Err(StoreError::Invalid(format!(
-            "pilot_review already approved on the current evidence ({}). Do not ask again. pilot_approval is the record of that decision. Document outstanding feedback if needed, then request build_write for the remaining work.",
-            answer.decision_id
-        )));
+    let Some((answer, _)) = last_answer(tx, &row.run_id, purpose)? else {
+        return Ok(());
+    };
+    if !same_evidence(tx, row, &answer, purpose)? {
+        return Ok(());
     }
-    Ok(())
+    match purpose {
+        "preparation_review"
+            if request.repository_id == answer.repository_id && answer.new_repository.is_none() =>
+        {
+            refuse(
+                "The preparation is already approved on these versions. Continue to the next outstanding step.",
+            )
+        }
+        "pilot_write" | "build_write"
+            if row.mandate.as_ref().is_some_and(|m| {
+                m.decision_id == answer.decision_id
+                    && covers(
+                        m,
+                        request.repository_id.as_deref(),
+                        &request.classes,
+                        request.area.as_deref(),
+                    )
+            }) =>
+        {
+            refuse(
+                "The current mandate already covers these writes. Call the working tool directly. Do not ask for permission per work item.",
+            )
+        }
+        "pilot_review" if current(tx, row)?.is_some() => refuse(&format!(
+            "pilot_review already approved on the current evidence ({}). Do not ask again. Document outstanding feedback if needed. Use the existing build mandate or request build_write if missing.",
+            answer.decision_id
+        )),
+        "delivery_review" if delivery_approval_current(tx, row)? => {
+            refuse("The current delivery is already approved. Finish with ims_complete.")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn covered_build(
+    tx: &Transaction,
+    row: &Row,
+    p: &PendingDecision,
+) -> Result<Option<String>, StoreError> {
+    let Some(m) = &row.mandate else {
+        return Ok(None);
+    };
+    if !matches!(p.purpose.as_deref(), Some("pilot_write" | "build_write"))
+        || p.classes.is_empty()
+        || !covers(m, p.repository_id.as_deref(), &p.classes, p.area.as_deref())
+    {
+        return Ok(None);
+    }
+    let Some((answer, _)) = last_answer(tx, &row.run_id, "build_write")? else {
+        return Ok(None);
+    };
+    if answer.decision_id != m.decision_id
+        || answer.repository_id != row.repository_id
+        || p.repository_id != row.repository_id
+        || p.languages != answer.languages
+        || p.repository_name != answer.repository_name
+    {
+        return Ok(None);
+    }
+    // A changed pilot, stale plan or missing evidence must not be auto-resolved.
+    match validate_plan_decision(tx, row, &answer.as_request(), Some("build_write")) {
+        Ok(()) => Ok(Some(answer.decision_id)),
+        Err(StoreError::Invalid(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 // Only retire an unambiguous duplicate left by an older agent. Keep its audit
@@ -89,29 +213,43 @@ pub(super) fn retire_duplicate(
         return Ok(());
     };
     if row.instruction_version != "ims-plan-v3"
-        || p.purpose.as_deref() != Some("pilot_review")
-        || !p.classes.is_empty()
         || p.new_repository.is_some()
         || !p.options.is_empty()
         || p.kind_change.is_some()
-        || row.mandate.is_some()
         || unresolved_count(tx, &row.run_id)? != 0
     {
         return Ok(());
     }
-    let Some(answer) = current(tx, row)? else {
-        return Ok(());
+    let (approved_id, message) = if let Some(id) = covered_build(tx, row, p)? {
+        (
+            id,
+            "Dubblett borttagen. Det befintliga byggmandatet gäller fortfarande.",
+        )
+    } else {
+        if p.purpose.as_deref() != Some("pilot_review")
+            || !p.classes.is_empty()
+            || row.mandate.is_some()
+        {
+            return Ok(());
+        }
+        let Some(answer) = current(tx, row)? else {
+            return Ok(());
+        };
+        if p.repository_id != answer.repository_id
+            || p.languages != answer.languages
+            || p.area != answer.area
+            || !answer.evidence.iter().all(|id| p.evidence.contains(id))
+            || p.evidence
+                .iter()
+                .any(|id| id != &answer.decision_id && !answer.evidence.contains(id))
+        {
+            return Ok(());
+        }
+        (
+            answer.decision_id,
+            "Dubblett borttagen. Det tidigare pilotgodkännandet gäller fortfarande.",
+        )
     };
-    if p.repository_id != answer.repository_id
-        || p.languages != answer.languages
-        || p.area != answer.area
-        || !answer.evidence.iter().all(|id| p.evidence.contains(id))
-        || p.evidence
-            .iter()
-            .any(|id| id != &answer.decision_id && !answer.evidence.contains(id))
-    {
-        return Ok(());
-    }
     let retired = tx.execute(
         "UPDATE decisions SET status='superseded',resolved_at=?3
          WHERE run_id=?1 AND decision_id=?2 AND status='pending'",
@@ -123,8 +261,8 @@ pub(super) fn retire_duplicate(
     events.push(ev(
         "decision.superseded",
         Level::Info,
-        "Dubblett borttagen. Det tidigare pilotgodkännandet gäller fortfarande.",
-        json!({"decisionId":p.decision_id,"approvedDecisionId":answer.decision_id}),
+        message,
+        json!({"decisionId":p.decision_id,"approvedDecisionId":approved_id}),
     ));
     row.pending_decision = None;
     Ok(())
@@ -198,6 +336,25 @@ pub(super) fn record(
     Ok(())
 }
 
+#[test]
+fn duplicate_mandates_require_the_same_target_permissions_and_scope() {
+    let mut m = Mandate {
+        decision_id: "grant".into(),
+        repository_id: "repo".into(),
+        classes: vec![ToolClass::Create],
+        area: Some("A".into()),
+        revision_only: false,
+    };
+    let create = [ToolClass::Create];
+    assert!(covers(&m, Some("repo"), &create, Some("A")));
+    assert!(!covers(&m, Some("other"), &create, Some("A")));
+    assert!(!covers(&m, Some("repo"), &[ToolClass::Modify], Some("A")));
+    assert!(!covers(&m, Some("repo"), &create, None));
+    assert!(!covers(&m, Some("repo"), &create, Some("B")));
+    m.revision_only = true;
+    assert!(!covers(&m, Some("repo"), &create, Some("A")));
+}
+
 #[cfg(test)]
 impl Store {
     pub(crate) fn bind_test_pilot(&self, run: &str, model: &str) {
@@ -211,13 +368,17 @@ impl Store {
         .unwrap();
     }
 
-    pub(crate) fn simulate_pending_repeat(&self, run: &str) {
+    pub(crate) fn simulate_pending_repeat(&self, run: &str, purpose: &str) {
         self.mutate(run,|tx,row|{
-            let (mut duplicate,_)=last_answer(tx,run)?.unwrap();
+            let (mut duplicate,_)=last_answer(tx,run,purpose)?.unwrap();
             duplicate.evidence.push(duplicate.decision_id.clone());
             duplicate.decision_id=Uuid::new_v4().to_string();
             duplicate.requested_at=now_ms();
-            tx.execute("DELETE FROM plan_evidence WHERE run_id=?1 AND item_id='pilot_approval'",[run])?;
+            if purpose=="pilot_review" {
+                tx.execute("DELETE FROM plan_evidence WHERE run_id=?1 AND item_id='pilot_approval'",[run])?;
+            } else {
+                duplicate.area=Some("Next item".into());
+            }
             tx.execute("INSERT INTO decisions(decision_id,run_id,request,evidence_revision,status,requested_at)
                 VALUES(?1,?2,?3,?4,'pending',?5)",params![duplicate.decision_id,run,json_text(&duplicate),row.revision,duplicate.requested_at])?;
             row.pending_decision=Some(duplicate);

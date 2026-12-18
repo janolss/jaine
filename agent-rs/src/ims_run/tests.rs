@@ -576,10 +576,31 @@ fn a_preparation_review_is_refused_once_the_build_is_approved() {
         languages: vec![],
         options: Vec::new(),
     };
+    let repeated = store
+        .request_decision_with_identity(&run, epoch, &review, None, Some("preparation_review"))
+        .unwrap_err();
+    assert!(repeated.to_string().contains("already approved"));
+    // A changed preparation can be reviewed again until the build is approved.
+    let revised = store
+        .save_artifact(
+            &run,
+            epoch,
+            "preparation",
+            "analysis",
+            "Ändrat underlag",
+            &json!([]),
+        )
+        .unwrap();
+    store
+        .record_plan_evidence(&run, epoch, "preparation", &revised.artifact_id)
+        .unwrap();
+    let review = DecisionRequest {
+        evidence: store.decision_evidence(&run, "preparation_review").unwrap(),
+        ..review
+    };
     let ask = |epoch| {
         store.request_decision_with_identity(&run, epoch, &review, None, Some("preparation_review"))
     };
-    // Before the build is approved it may be asked again.
     let first = ask(epoch).unwrap();
     let mut approve = cmd(
         "again",
@@ -6303,6 +6324,16 @@ mod delivery_after_build {
         let mut approve = cmd("approve-delivery", view.revision, CommandKind::Approve);
         approve.decision_id = Some(asked.decision_id);
         store.command(RUN, &approve).unwrap();
+        let repeat = store
+            .request_decision_with_identity(
+                RUN,
+                store.current_epoch(RUN).unwrap(),
+                &delivery_request(&store),
+                None,
+                Some("delivery_review"),
+            )
+            .unwrap_err();
+        assert!(repeat.to_string().contains("already approved"), "{repeat}");
         let after =
             super::context::next_decision(&store, &store.view(RUN).unwrap().unwrap()).unwrap();
         assert!(
@@ -6879,7 +6910,7 @@ fn legacy_duplicate_is_retired_at_start_or_resume_but_the_first_request_survives
             pending.decision_id
         );
         approve_review(&store, &run, &pending);
-        store.simulate_pending_repeat(&run);
+        store.simulate_pending_repeat(&run, "pilot_review");
         if stop {
             store
                 .command(&run, &cmd("stop", 0, CommandKind::Stop))
@@ -6895,5 +6926,80 @@ fn legacy_duplicate_is_retired_at_start_or_resume_but_the_first_request_survives
             .finish_reconcile(&run, store.current_epoch(&run).unwrap())
             .unwrap();
         assert_ready_for_build_request(&store, &run, &pending.decision_id);
+    }
+}
+#[test]
+fn active_build_survives_repeated_requests_and_legacy_pilot_write() {
+    let (store, run, _, first) = pilot_review_fixture("phase-order");
+    approve_review(&store, &run, &first);
+    assert_ready_for_build_request(&store, &run, &first.decision_id);
+    let waiting = store.view(&run).unwrap().unwrap();
+    let mut approve = cmd("approve-build", waiting.revision, CommandKind::Approve);
+    approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
+    store.command(&run, &approve).unwrap();
+    let before = store.mandate(&run).unwrap().unwrap();
+    for purpose in ["pilot_write", "build_write"] {
+        let request = DecisionRequest {
+            title: "Another item".into(),
+            summary: "Create model".into(),
+            repository_id: Some(REPO.into()),
+            evidence: store.decision_evidence(&run, purpose).unwrap(),
+            area: Some("Next item".into()),
+            new_repository: None,
+            classes: vec![ToolClass::Create],
+            languages: vec![],
+            options: vec![],
+        };
+        let err = store
+            .request_decision_with_identity(
+                &run,
+                store.current_epoch(&run).unwrap(),
+                &request,
+                None,
+                Some(purpose),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(if purpose == "pilot_write" {
+                "Never request pilot_write"
+            } else {
+                "already covers"
+            }),
+            "{err}"
+        );
+        let view = store.view(&run).unwrap().unwrap();
+        assert_eq!(view.state, RunState::Running);
+        assert!(view.pending_decision.is_none());
+        assert_eq!(view.mandate.as_ref(), Some(&before));
+        store.simulate_pending_repeat(&run, purpose);
+        let pending = store.view(&run).unwrap().unwrap();
+        let mut stale = cmd(
+            "cannot-approve-duplicate",
+            pending.revision,
+            CommandKind::Approve,
+        );
+        stale.decision_id = Some(pending.pending_decision.unwrap().decision_id);
+        assert!(store.command(&run, &stale).is_err());
+        if purpose == "build_write" {
+            store
+                .command(&run, &cmd("stop-build", 0, CommandKind::Stop))
+                .unwrap();
+        }
+        store.recover_on_start().unwrap();
+        let stopped = store.view(&run).unwrap().unwrap();
+        assert_eq!(stopped.state, RunState::Stopped);
+        store
+            .command(&run, &cmd(purpose, stopped.revision, CommandKind::Resume))
+            .unwrap();
+        let resumed = store
+            .finish_reconcile(&run, store.current_epoch(&run).unwrap())
+            .unwrap();
+        assert_eq!(resumed.mandate.as_ref(), Some(&before));
+        assert!(resumed.pending_decision.is_none());
+        assert!(
+            context::next_decision(&store, &resumed)
+                .unwrap()
+                .contains("Continue the active work item")
+        );
     }
 }

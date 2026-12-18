@@ -747,6 +747,18 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
             .join(", ")
     };
     let mut out = format!("Next decision: {purpose}");
+    if *purpose == "delivery_review"
+        && view.mandate.as_ref().is_some_and(|m| {
+            !m.revision_only
+                && history.iter().any(|d| {
+                    d["decision"]["decisionId"] == m.decision_id
+                        && d["decision"]["purpose"] == "build_write"
+                        && d["status"] == "approved"
+                })
+        })
+    {
+        out.push_str("\nThe approved build_write mandate applies across work items within its scope. Continue the active work item directly. Do not request pilot_write, pilot_review or separate permission per item. Request delivery_review only after the remaining work and checks are complete.");
+    }
     if *purpose == "build_write" {
         out.push_str("\nThe user already approved the pilot. Do not request pilot_review again for the same version.");
         if requirements.iter().all(|r| r.status == "satisfied") {
