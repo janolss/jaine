@@ -131,4 +131,7 @@ isolation; one agent per user is the intended setup.
 - Publishing profiles and web publishing.
 - A multi-user agent.
 
+How the modules sort into model, harness, agent and domain layers is described
+in [layers](layers.md).
+
 The original PoC plan is kept in [history/poc-plan.md](history/poc-plan.md).
