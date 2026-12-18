@@ -701,6 +701,28 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
             .iter()
             .any(|d| d["status"] == "approved" && d["decision"]["purpose"] == purpose)
     };
+    let latest_pilot = history
+        .iter()
+        .rev()
+        .find(|d| d["decision"]["purpose"] == "pilot_review");
+    if !approved("build_write")
+        && let Some(review) = latest_pilot
+    {
+        let covers = |id: &str| {
+            view.plan_items.iter().any(|item| {
+                item.id == id
+                    && item.status == "done"
+                    && item.artifact_id.as_ref().is_some_and(|a| {
+                        review["decision"]["evidence"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(|v| v == a))
+                    })
+            })
+        };
+        if review["status"] != "approved" || !covers("pilot_build") || !covers("repository_setup") {
+            return Some("Next decision: pilot_review. Address feedback and register current pilot and repository evidence before requesting review of the revised pilot.".into());
+        }
+    }
     let Some(purpose) = super::store::DECISION_ORDER
         .iter()
         .find(|purpose| !approved(purpose))
@@ -709,7 +731,13 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
         return Some("All five decisions are approved, the delivery included. Nothing is left to build, review, search or ask. Finish now: read the delivery artifact if you need its text, then call ims_complete with a short final report (target repository, models and navigation, coverage, source tracing, checks run, open findings). Do not review, search or write again.".to_owned());
     };
     let requirements = store.readiness(&view.run_id, purpose).ok()?;
-    let name = |r: &super::store::Requirement| r.id.replace('_', " ");
+    let name = |r: &super::store::Requirement| {
+        if r.id == "pilot_approval" {
+            "pilot_approval (documentation of the existing decision)".to_owned()
+        } else {
+            r.id.replace('_', " ")
+        }
+    };
     let list = |status: &str| {
         requirements
             .iter()
@@ -719,6 +747,14 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
             .join(", ")
     };
     let mut out = format!("Next decision: {purpose}");
+    if *purpose == "build_write" {
+        out.push_str("\nThe user already approved the pilot. Do not request pilot_review again for the same version.");
+        if requirements.iter().all(|r| r.status == "satisfied") {
+            out.push_str(" The pilot_approval record is registered. Request build_write with repositoryId and classes for the remaining work. Wait for authorization before building.");
+        } else {
+            out.push_str(" Read the decision history and messages. Save the pilot_approval JSON documenting feedback and outcomes, register it with ims_record_plan_item, then ask for build_write.");
+        }
+    }
     let (done, stale, missing) = (list("satisfied"), list("stale"), list("missing"));
     if !done.is_empty() {
         out.push_str(&format!("\n  evidence in place: {done}"));
@@ -994,7 +1030,9 @@ pub(super) fn brief(
     if let Some(next) = next_decision(store, view) {
         parts.push(("nextDecision", next));
     }
-    if let Some(list) = work_items(store, view) {
+    if view.mandate.is_some()
+        && let Some(list) = work_items(store, view)
+    {
         parts.push(("workItems", list));
     }
 

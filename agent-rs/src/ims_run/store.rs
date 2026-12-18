@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::*;
 
+mod approval;
 mod coverage;
 mod work;
 pub(crate) use work::WorkItem;
@@ -1948,6 +1949,9 @@ impl Store {
         let (decision, _) = self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
             if row.instruction_version == "ims-plan-v3" {
                 validate_plan_decision(tx, row, request, purpose)?;
+                if purpose==Some("pilot_review") {
+                    approval::reject_repeat(tx,row,request)?;
+                }
                 validate_forked_pilot(tx, row, purpose)?;
             }
             check_target(tx, row, request.repository_id.as_deref(), identity.map(|i| i.name.as_str()), request.new_repository.as_ref(), purpose)?;
@@ -2343,7 +2347,7 @@ impl Store {
                     })?
                     .collect::<Result<_, _>>()?;
                 let decisions: Vec<Value> = tx
-                    .prepare("SELECT decision_id, status FROM decisions WHERE run_id = ?1 AND status != 'pending' ORDER BY requested_at")?
+                    .prepare("SELECT decision_id, status FROM decisions WHERE run_id = ?1 AND status NOT IN ('pending','superseded') ORDER BY requested_at")?
                     .query_map([&row.run_id], |r| {
                         Ok(json!({"decisionId": r.get::<_, String>(0)?, "status": r.get::<_, String>(1)?}))
                     })?
@@ -3068,8 +3072,13 @@ impl Store {
                 )?;
                 match row.state {
                     RunState::WaitingForDecision => {
-                        // The decision is durable; nothing needs to run until it is answered.
-                        Ok(((), vec![]))
+                        let mut events=Vec::new();
+                        approval::retire_duplicate(tx,row,&mut events)?;
+                        if !events.is_empty() {
+                            approval::record(tx,row,&mut events)?;
+                            events.extend(confirm_stop(tx,row)?);
+                        }
+                        Ok(((),events))
                     }
                     _ => {
                         let unknown = unresolved_count(tx, &row.run_id)?;
@@ -3111,7 +3120,7 @@ impl Store {
         self.tx(|tx| {
             Ok(tx
                 .query_row(
-                    "SELECT status, COALESCE(note,'') FROM decisions WHERE run_id = ?1 AND status != 'pending'
+                    "SELECT status, COALESCE(note,'') FROM decisions WHERE run_id = ?1 AND status NOT IN ('pending','superseded')
                      ORDER BY resolved_at DESC, rowid DESC LIMIT 1",
                     [run_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3205,7 +3214,7 @@ fn also_shown_in(tx: &Transaction, run_id: &str, flow: &str) -> Result<Vec<Strin
 fn decisions_of(tx: &Transaction, run_id: &str) -> Result<Vec<Value>, StoreError> {
     let mut query = tx.prepare(
         "SELECT request, status, COALESCE(note, '') FROM decisions
-         WHERE run_id = ?1 AND status != 'pending' ORDER BY resolved_at, rowid",
+         WHERE run_id = ?1 AND status NOT IN ('pending','superseded') ORDER BY resolved_at, rowid",
     )?;
     let rows = query.query_map([run_id], |row| {
         let request: String = row.get(0)?;
@@ -3679,7 +3688,7 @@ fn approved_evidence(
     item: &str,
 ) -> Result<bool, StoreError> {
     let artifact = current_evidence(tx, row, item)?;
-    let mut query = tx.prepare("SELECT request, status FROM decisions WHERE run_id = ?1 ORDER BY requested_at DESC, rowid DESC")?;
+    let mut query = tx.prepare("SELECT request, status FROM decisions WHERE run_id = ?1 AND status!='superseded' ORDER BY requested_at DESC, rowid DESC")?;
     let decisions = query.query_map([&row.run_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
@@ -4916,13 +4925,17 @@ fn resume(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> 
     row.worker_epoch += 1;
     row.state = RunState::Reconciling;
     row.stop_info = None;
+    let mut events = Vec::new();
+    approval::retire_duplicate(tx, row, &mut events)?;
+    approval::record(tx, row, &mut events)?;
     let unresolved = unresolved_count(tx, &row.run_id)?;
-    Ok(vec![ev(
+    events.push(ev(
         "resume.requested",
         Level::Info,
         "Fortsätt begärt; tillståndet verifieras före nytt arbete",
         json!({"unresolvedWrites": unresolved}),
-    )])
+    ));
+    Ok(events)
 }
 
 fn pending<'a>(row: &'a Row, decision_id: Option<&str>) -> Result<&'a PendingDecision, StoreError> {
@@ -5061,12 +5074,22 @@ fn approve(
     row.pending_decision = None;
     row.state = RunState::Running;
     row.worker_epoch += 1;
-    Ok(vec![ev(
+    let mut events = vec![ev(
         "decision.approved",
         Level::Info,
         decision.title,
         json!({"decisionId": decision.decision_id, "classes": decision.classes, "repositoryId": decision.repository_id}),
-    )])
+    )];
+    if decision.purpose.as_deref() == Some("pilot_review") {
+        // A previous record identifies a different decision. Preserve its artifact
+        // in history, but never use it as evidence of the new approval.
+        tx.execute(
+            "DELETE FROM plan_evidence WHERE run_id=?1 AND item_id='pilot_approval'",
+            [&row.run_id],
+        )?;
+        approval::record(tx, row, &mut events)?;
+    }
+    Ok(events)
 }
 
 fn request_changes(

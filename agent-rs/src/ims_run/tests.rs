@@ -6706,3 +6706,194 @@ fn fresh_target_never_accepts_an_existing_repository_or_inherits_permissions() {
         .unwrap();
     assert_eq!(store.reserved_by(REPO).unwrap(), Some(old));
 }
+
+fn pilot_review_fixture(key: &str) -> (Arc<Store>, String, DecisionRequest, PendingDecision) {
+    let (store, run, epoch) = approved_pilot(key);
+    store.bind_test_pilot(&run, OTHER);
+    store
+        .record_model(&run, epoch, OTHER, "Pilot", true)
+        .unwrap();
+    store.record_model_review(&run, epoch, OTHER, 0, 0).unwrap();
+    let mut evidence = vec![];
+    for item in ["repository_setup", "pilot_build"] {
+        let artifact = store
+            .save_artifact(
+                &run,
+                epoch,
+                item,
+                "evidence",
+                &json!({"pilotModelId":OTHER}).to_string(),
+                &json!([]),
+            )
+            .unwrap();
+        store
+            .record_plan_evidence(&run, epoch, item, &artifact.artifact_id)
+            .unwrap();
+        evidence.push(artifact.artifact_id);
+    }
+    let request = DecisionRequest {
+        title: "Pilot".into(),
+        summary: "Granska".into(),
+        repository_id: Some(REPO.into()),
+        evidence,
+        area: None,
+        new_repository: None,
+        classes: vec![],
+        languages: vec![],
+        options: vec![],
+    };
+    let pending = store
+        .request_decision_with_identity(&run, epoch, &request, None, Some("pilot_review"))
+        .unwrap();
+    (store, run, request, pending)
+}
+
+fn approve_review(store: &Store, run: &str, pending: &PendingDecision) {
+    let mut command = cmd(
+        "approve-review",
+        store.view(run).unwrap().unwrap().revision,
+        CommandKind::Approve,
+    );
+    command.decision_id = Some(pending.decision_id.clone());
+    store.command(run, &command).unwrap();
+}
+
+fn assert_ready_for_build_request(store: &Store, run: &str, approved: &str) {
+    let view = store.view(run).unwrap().unwrap();
+    assert!(view.mandate.is_none() && view.pending_decision.is_none());
+    let hint = context::next_decision(store, &view).unwrap();
+    assert!(
+        hint.contains("Next decision: build_write")
+            && hint.contains("already approved")
+            && hint.contains("record is registered"),
+        "{hint}"
+    );
+    let evidence = store.decision_evidence(run, "build_write").unwrap();
+    let content = store.artifact(run, &evidence[0]).unwrap().unwrap().1;
+    let record: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(record["pilotReviewDecisionId"], approved);
+    assert_eq!(record["decisions"], json!([]));
+    let build = DecisionRequest {
+        title: "Bygg".into(),
+        summary: "Bygg".into(),
+        repository_id: view.repository_id,
+        evidence,
+        area: None,
+        new_repository: None,
+        classes: vec![ToolClass::Create, ToolClass::Modify],
+        languages: vec![],
+        options: vec![],
+    };
+    store
+        .request_decision_with_identity(
+            run,
+            store.current_epoch(run).unwrap(),
+            &build,
+            None,
+            Some("build_write"),
+        )
+        .unwrap();
+    assert!(store.mandate(run).unwrap().is_none());
+}
+
+#[test]
+fn unchanged_pilot_is_approved_once_and_recorded_without_granting_a_build() {
+    let (store, run, mut request, pending) = pilot_review_fixture("auto-review");
+    approve_review(&store, &run, &pending);
+    request.evidence.push(pending.decision_id.clone());
+    let err = store
+        .request_decision_with_identity(
+            &run,
+            store.current_epoch(&run).unwrap(),
+            &request,
+            None,
+            Some("pilot_review"),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("already approved"), "{err}");
+    assert_ready_for_build_request(&store, &run, &pending.decision_id);
+}
+
+#[test]
+fn revised_pilot_needs_a_new_decision_and_a_matching_record() {
+    let (store, run, mut request, first) = pilot_review_fixture("revision");
+    approve_review(&store, &run, &first);
+    let epoch = store.current_epoch(&run).unwrap();
+    let revised = store
+        .save_artifact(
+            &run,
+            epoch,
+            "pilot_build",
+            "evidence",
+            &json!({"pilotModelId":OTHER,"revision":2}).to_string(),
+            &json!([]),
+        )
+        .unwrap();
+    store
+        .record_plan_evidence(&run, epoch, "pilot_build", &revised.artifact_id)
+        .unwrap();
+    assert!(
+        context::next_decision(&store, &store.view(&run).unwrap().unwrap())
+            .unwrap()
+            .starts_with("Next decision: pilot_review")
+    );
+    request.evidence[1] = revised.artifact_id;
+    let second = store
+        .request_decision_with_identity(&run, epoch, &request, None, Some("pilot_review"))
+        .unwrap();
+    let mut approve = cmd(
+        "approve-revision",
+        store.view(&run).unwrap().unwrap().revision,
+        CommandKind::Approve,
+    );
+    approve.decision_id = Some(second.decision_id.clone());
+    store.command(&run, &approve).unwrap();
+    assert_ready_for_build_request(&store, &run, &second.decision_id);
+}
+
+#[test]
+fn pilot_comments_need_documentation_even_if_the_user_approved() {
+    let (store, run, _, pending) = pilot_review_fixture("comment-review");
+    store
+        .post_message(&run, "comment", "Gäller även övriga processer")
+        .unwrap();
+    approve_review(&store, &run, &pending);
+    assert!(store.decision_evidence(&run, "build_write").is_err());
+    let hint = context::next_decision(&store, &store.view(&run).unwrap().unwrap()).unwrap();
+    assert!(hint.contains("documenting feedback"));
+}
+
+#[test]
+fn legacy_duplicate_is_retired_at_start_or_resume_but_the_first_request_survives() {
+    for stop in [false, true] {
+        let (store, run, _, pending) = pilot_review_fixture("legacy-repeat");
+        store.recover_on_start().unwrap();
+        assert_eq!(
+            store
+                .view(&run)
+                .unwrap()
+                .unwrap()
+                .pending_decision
+                .unwrap()
+                .decision_id,
+            pending.decision_id
+        );
+        approve_review(&store, &run, &pending);
+        store.simulate_pending_repeat(&run);
+        if stop {
+            store
+                .command(&run, &cmd("stop", 0, CommandKind::Stop))
+                .unwrap();
+        }
+        store.recover_on_start().unwrap();
+        let view = store.view(&run).unwrap().unwrap();
+        assert_eq!(view.state, RunState::Stopped);
+        store
+            .command(&run, &cmd("resume", view.revision, CommandKind::Resume))
+            .unwrap();
+        store
+            .finish_reconcile(&run, store.current_epoch(&run).unwrap())
+            .unwrap();
+        assert_ready_for_build_request(&store, &run, &pending.decision_id);
+    }
+}

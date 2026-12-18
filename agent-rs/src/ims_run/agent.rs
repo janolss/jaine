@@ -665,6 +665,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             | "userDecisions"
                             | "phaseInstructions"
                             | "nextSource"
+                            | "nextDecision"
                     )
                 })
                 .cloned()
