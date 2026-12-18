@@ -3146,6 +3146,7 @@ pub(crate) mod agent_loop {
         pub(crate) seen: Mutex<Vec<String>>,
         /// Every request's messages, serialized one by one.
         pub(crate) requests: Mutex<Vec<Vec<String>>>,
+        schemas: Mutex<Vec<Value>>,
         /// The reasoning levels the run asked for, in order.
         pub(crate) efforts: Mutex<Vec<Option<String>>>,
         /// The models the run moved to, in order.
@@ -3160,6 +3161,7 @@ pub(crate) mod agent_loop {
                 script: Mutex::new(rounds.into()),
                 seen: Mutex::new(vec![]),
                 requests: Mutex::new(vec![]),
+                schemas: Mutex::new(vec![]),
                 efforts: Mutex::new(vec![]),
                 models: Mutex::new(vec![]),
                 during_first: Mutex::new(None),
@@ -3182,7 +3184,8 @@ pub(crate) mod agent_loop {
         async fn list_models(&self) -> Result<Vec<String>, Scripted404> {
             Ok(vec!["m".into()])
         }
-        async fn send(&self, messages: &[Message], _tools: &Value) -> Result<Message, Scripted404> {
+        async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, Scripted404> {
+            self.schemas.lock().unwrap().push(tools.clone());
             self.requests.lock().unwrap().push(
                 messages
                     .iter()
@@ -3595,7 +3598,10 @@ pub(crate) mod agent_loop {
             _: &str,
             args: Map<String, Value>,
         ) -> Result<String, String> {
-            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let offset = args
+                .get("offset")
+                .and_then(Value::as_u64)
+                .ok_or("missing offset")?;
             let next = (offset == 0).then_some(8000);
             Ok(json!({"sourceId":"it", "name":"IT-Practice.docx", "offset":offset, "text":"avsnitt", "nextOffset":next, "hasMore":next.is_some()}).to_string())
         }
@@ -3910,7 +3916,7 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
-    async fn redundant_activations_restart_once_and_only_raise_the_phase_setting_for_one_request() {
+    async fn redundant_activations_keep_the_prefix_and_only_restart_if_redirection_fails() {
         for stuck in [false, true] {
             let store = store();
             let backend = Mock::new(Mode::Ok);
@@ -3929,7 +3935,8 @@ pub(crate) mod agent_loop {
                     json!({"names":["propose_model_from_text"]}),
                 )
             };
-            let mut script = vec![vec![activate()]];
+            let read = || ("ims_source_read", json!({"sourceId":"it"}));
+            let mut script = vec![vec![activate()], vec![read()]];
             for _ in 0..3 {
                 script.push(vec![
                     activate(),
@@ -3941,11 +3948,16 @@ pub(crate) mod agent_loop {
                     script.push(vec![activate()]);
                 }
             } else {
-                script.push(vec![("propose_model_from_text", json!({"text":"test"}))]);
+                // The preserved first page requires an explicit continuation offset.
+                script.push(vec![read()]);
+                script.push(vec![(
+                    "ims_source_read",
+                    json!({"sourceId":"it","offset":8000}),
+                )]);
                 script.push(vec![("ims_block", json!({"reason":"slut"}))]);
             }
             let provider = Provider::new(script);
-            let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+            let sources: Arc<dyn Sources> = Arc::new(PagedSources);
             let catalogue = json!([{"type":"function","function":{"name":"find_models","parameters":{}},"baseFor":["explore"]},{"type":"function","function":{"name":"propose_model_from_text","parameters":{}}}]);
             drive(Drive {
                 store: &store,
@@ -3962,11 +3974,24 @@ pub(crate) mod agent_loop {
             .await;
             let requests = provider.requests.lock().unwrap();
             assert!(
-                requests[4]
+                requests[5]
                     .join("\n")
                     .contains("Already available: propose_model_from_text")
             );
-            assert_eq!(requests.len(), if stuck { 10 } else { 6 });
+            assert!(requests[5].starts_with(&requests[4]));
+            let page = requests[2].last().unwrap();
+            assert!(page.contains("avsnitt"));
+            assert!(requests[5].contains(page));
+            let schemas = provider.schemas.lock().unwrap();
+            assert!(schemas[1..].iter().all(|tools| tools == &schemas[1]));
+            assert_eq!(requests.len(), if stuck { 12 } else { 8 });
+            if stuck {
+                assert_eq!(requests[6].len(), 2);
+                assert!(!requests[6].contains(page));
+            } else {
+                assert!(requests[6].join("\n").contains("missing offset"));
+                assert!(store.source_progress(&run.run_id, "it").unwrap().complete);
+            }
             assert_eq!(
                 *provider.efforts.lock().unwrap(),
                 vec![
@@ -3980,8 +4005,12 @@ pub(crate) mod agent_loop {
             assert_eq!(current.state, RunState::Blocked);
             let events = store.events_after(&run.run_id, 0, 500).unwrap().events;
             assert_eq!(
-                events.iter().filter(|e| e.kind == "tools.recovery").count(),
+                events.iter().filter(|e| e.kind == "tools.redirect").count(),
                 1
+            );
+            assert_eq!(
+                events.iter().filter(|e| e.kind == "tools.recovery").count(),
+                usize::from(stuck)
             );
             if stuck {
                 assert!(

@@ -1837,6 +1837,7 @@ impl Store {
             "search.reused" => "search.reused",
             "evidence.auto" => "evidence.auto",
             "readiness.checked" => "readiness.checked",
+            "tools.redirect" => "tools.redirect",
             "tools.recovery" => "tools.recovery",
             "inventory.saved" => "inventory.saved",
             "reasoning.changed" => "reasoning.changed",

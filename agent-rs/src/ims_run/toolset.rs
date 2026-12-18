@@ -186,24 +186,17 @@ impl Toolset {
         }
         Some(json!({"type": "function", "function": {
             "name": ACTIVATE,
-            "description": format!("Load the schemas of more modelM8 tools so that you can call them. Available: {}", others.join(", ")),
+            "description": format!("Only load missing tools from this catalogue. If a tool is already in your tool list, call it directly instead. Catalogue: {}", others.join(", ")),
             "parameters": {"type": "object", "properties": {"names": {"type": "array", "items": {"type": "string"}}}, "required": ["names"]}
         }}))
     }
 
     /// What is sent with the next request.
     pub(super) fn schemas(&self) -> Value {
-        self.schemas_for_round(false)
-    }
-
-    pub(super) fn schemas_for_round(&self, direct: bool) -> Value {
+        // Keep the prefix stable during recovery. The agent enforces the pause at dispatch.
         let find = |wanted: &String| self.allowed.iter().find(|t| name(t) == wanted).cloned();
         let mut tools = self.own.clone();
-        if direct {
-            tools.retain(|t| name(t) != "ims_report_step");
-        } else {
-            tools.extend(self.definition());
-        }
+        tools.extend(self.definition());
         tools.extend(self.start.iter().filter_map(find));
         tools.extend(self.added.iter().filter_map(find));
         for tool in &mut tools {

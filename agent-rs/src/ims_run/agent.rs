@@ -78,7 +78,15 @@ pub(super) fn next_effort(configured: Option<&str>, metadata: &Value) -> Option<
 
 /// Consecutive failures before a single retry at the next supported level.
 const ESCALATE_AFTER_FAILURES: usize = 3;
-/// Restart once after three redundant activation rounds or six status-only rounds.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolRecovery {
+    Normal,
+    Redirected,
+    Restarted,
+}
+
+/// Redirect after three redundant activation rounds or six status-only rounds.
 const REDUNDANT_ROUNDS: usize = 3;
 const IDLE_ROUNDS: usize = 6;
 /// How many times in a row a call the model server could not read is given back to the model.
@@ -713,9 +721,17 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut logged: Vec<String> = Vec::new();
     // Tool calls that failed one after another; a build that keeps failing gets more reasoning.
     let mut failed_streak = 0;
+    // A work item may need to read a source already inventoried in an earlier context.
+    // Remember successful reads even when the budget later trims their text.
+    let mut read_sources: std::collections::HashSet<String> = messages
+        .iter()
+        .filter(|m| m.tool_name.as_deref() == Some("ims_source_read"))
+        .filter_map(|m| serde_json::from_str::<Value>(&m.content).ok())
+        .filter_map(|page| page["sourceId"].as_str().map(str::to_owned))
+        .collect();
     let mut idle_streak = 0;
     let mut redundant_rounds = 0;
-    let mut recovering = false;
+    let mut recovery = ToolRecovery::Normal;
     let mut recovery_attempted = false;
     let mut direct_call_failed = false;
     let mut failure_attempted = false;
@@ -741,9 +757,14 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if mode == Mode::Reconcile && current.state == super::RunState::Running {
             mode = Mode::Continue;
         }
-        if idle_streak >= IDLE_ROUNDS || redundant_rounds >= REDUNDANT_ROUNDS {
+        if idle_streak >= IDLE_ROUNDS
+            || redundant_rounds >= REDUNDANT_ROUNDS
+            // A repeated administrative round ignores the redirect. Give real calls
+            // the normal retry budget so the model can correct invalid arguments.
+            || (recovery == ToolRecovery::Redirected && idle_streak > 0 && !direct_call_failed)
+        {
             let details = json!({"rounds":idle_streak,"tools":direct_tools});
-            if recovering {
+            if recovery == ToolRecovery::Restarted {
                 let why = if direct_call_failed {
                     "Modellen fick inget verktygsanrop att lyckas inom sex rundor efter att kontexten startades om. Se verktygsloggen för det senaste felet.".to_owned()
                 } else if direct_tools.is_empty() {
@@ -757,33 +778,56 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let _ = store.block(run_id, epoch, &why, details);
                 return End::Settled;
             }
-            recovering = true;
-            recovery_attempted = false;
-            direct_call_failed = false;
-            if mode == Mode::Fresh {
-                mode = Mode::Continue;
+            let mut instruction = String::from(
+                "You have only loaded tools and reported steps. Reporting and activation are paused until a working tool succeeds. Call the working tool directly with its required arguments.",
+            );
+            if !direct_tools.is_empty() {
+                instruction.push_str(&format!(" Already available: {}.", direct_tools.join(", ")));
             }
+            if recovery == ToolRecovery::Normal {
+                recovery = ToolRecovery::Redirected;
+                recovery_attempted = false;
+                instruction.push_str(
+                    " Use the results already in this conversation. Do not repeat writes.",
+                );
+                messages.push(Message::new("user", instruction));
+                let _ = store.activity(
+                    run_id,
+                    epoch,
+                    "tools.redirect",
+                    "Modellen uppmanades att anropa verktygen direkt med bibehållen historik.",
+                    details,
+                );
+            } else {
+                recovery = ToolRecovery::Restarted;
+                if mode == Mode::Fresh {
+                    mode = Mode::Continue;
+                }
+                let brief = context::brief(store, &current, &ctx, mode, &repository);
+                let text = format!(
+                    "{}\n\n{instruction} Resume from this saved state. Do not repeat writes. Check recent results first if needed.",
+                    context::joined(&brief)
+                );
+                read_sources.clear();
+                messages = vec![
+                    Message::new("system", system.clone()),
+                    Message::new("user", text),
+                ];
+                state =
+                    context::State::of(&current).with_next(context::next_decision(store, &current));
+                let _ = store.activity(
+                    run_id,
+                    epoch,
+                    "tools.recovery",
+                    "Verktygsloopen avbröts. Fortsätter från sparat läge.",
+                    details,
+                );
+            }
+            direct_call_failed = false;
             idle_streak = 0;
             redundant_rounds = 0;
-            let brief = context::brief(store, &current, &ctx, mode, &repository);
-            let mut text = context::joined(&brief);
-            text.push_str("\n\nYou have only loaded tools and reported steps. Resume the current task from this saved state. Do not repeat writes. Check recent results first if needed. Call the working tool directly with its required arguments.");
-            if !direct_tools.is_empty() {
-                text.push_str(&format!(" Already available: {}.", direct_tools.join(", ")));
-            }
-            messages = vec![
-                Message::new("system", system.clone()),
-                Message::new("user", text),
-            ];
-            state = context::State::of(&current).with_next(context::next_decision(store, &current));
-            let _ = store.activity(
-                run_id,
-                epoch,
-                "tools.recovery",
-                "Verktygsloopen avbröts. Fortsätter från sparat läge.",
-                details,
-            );
         }
+        let recovering = recovery != ToolRecovery::Normal;
         let role = context::reasoning_role(store, &current);
         // The model the run was started with is the one in use until the user picks another.
         let in_use = model_in_use.get_or_insert_with(|| current.agent.model.clone());
@@ -850,7 +894,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             ));
         }
         // The brief and what was said stay as sent; only the budget changes older results.
-        let mut tool_schemas = tools.schemas_for_round(recovering);
+        let mut tool_schemas = tools.schemas();
         let mut schemas = tool_schemas.to_string();
         let runtime = tokio::select! {
             biased;
@@ -882,9 +926,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             // Tools loaded ahead of need are the first to go.
             let mut pruned =
                 tools.prune(|tool| !toolset::loaded_ahead(tool) || used_at.contains_key(tool));
-            if round > TOOL_KEPT_ROUNDS
-                && does_not_fit(&messages, &tools.schemas_for_round(recovering).to_string())
-            {
+            if round > TOOL_KEPT_ROUNDS && does_not_fit(&messages, &tools.schemas().to_string()) {
                 pruned += tools.prune(|tool| {
                     used_at
                         .get(tool)
@@ -892,7 +934,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 });
             }
             if pruned > 0 {
-                tool_schemas = tools.schemas_for_round(recovering);
+                tool_schemas = tools.schemas();
                 schemas = tool_schemas.to_string();
             }
             if does_not_fit(&messages, &schemas) {
@@ -1354,15 +1396,20 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let text: String = if let Some(text) = repeated.clone() {
                 text
             } else if source_tool(&name) {
-                if guide_inventory
+                if name == "ims_source_read"
                     && !args.contains_key("offset")
                     && let Some(id) = args.get("sourceId").and_then(Value::as_str)
-                    && let Ok(progress) = store.source_progress(run_id, id)
                 {
-                    args.insert(
-                        "offset".into(),
-                        json!(if progress.complete { 0 } else { progress.upto }),
-                    );
+                    if guide_inventory {
+                        if let Ok(progress) = store.source_progress(run_id, id) {
+                            args.insert(
+                                "offset".into(),
+                                json!(if progress.complete { 0 } else { progress.upto }),
+                            );
+                        }
+                    } else if !read_sources.contains(id) {
+                        args.insert("offset".into(), json!(0));
+                    }
                 }
                 let (data, project, manifest, tool, a) = (
                     d.data.to_owned(),
@@ -1401,6 +1448,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     && note_progress(store, run_id, &args, &mut answer, guide_inventory).is_err()
                 {
                     return End::Failed("Hur långt källan lästs kunde inte noteras.".into());
+                }
+                if name == "ims_source_read"
+                    && !answer.starts_with("{\"error\"")
+                    && let Some(id) = args.get("sourceId").and_then(Value::as_str)
+                {
+                    read_sources.insert(id.to_owned());
                 }
                 answer
             } else if name.starts_with("ims_") {
@@ -1737,7 +1790,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if loaded_new || did_work {
             idle_streak = 0;
             redundant_rounds = 0;
-            recovering = false;
+            recovery = ToolRecovery::Normal;
             direct_tools.clear();
         } else if administrative || recovering {
             direct_call_failed |= !administrative;
@@ -1761,6 +1814,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     others.join("\n")
                 ));
             }
+            read_sources.clear();
             messages = vec![system, Message::new("user", text)];
             state = context::State::of(&fresh).with_next(context::next_decision(store, &fresh));
             reads_since_write.clear();

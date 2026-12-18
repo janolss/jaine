@@ -142,6 +142,14 @@ The system message is made of the run's rules, the IMS work plan and modelM8's m
 
 IMS says which kinds of 2c8 work a phase does (`explore` and `design` before a write mandate; `model`, `documents`, `review` and, until a pilot is approved, `scoped` with one). modelM8 decides what they need: its `activity-index` topic gives the instruction blocks, method topics and repository reads, and `_meta["modelm8/baseFor"]` on its tools the ones loaded from the start. The agent loads others with `ims_activate_tools`. modelM8 4.0.0, the release JAIne is locked to, provides both; with a modelM8 that has neither, every tool and all of the method are given.
 
+### Repeated tool activation
+
+After three redundant activation rounds or six idle rounds, `tools.redirect` records a request to call the working tool directly. JAIne appends the instruction to the conversation. Reporting and activation stay in the tool list to preserve the prompt prefix, but the dispatcher pauses them until a working call succeeds.
+
+Another purely administrative round immediately after the redirect triggers `tools.recovery`. Failed working calls get up to six rounds to correct their arguments. Recovery starts a new conversation from the saved brief. Six more idle rounds block the run. Count only `tools.recovery` as a restart. Compare the next `provider.finished` event's `context.toolsChanged` and `providerReported.cachedInputTokens` to check cache reuse.
+
+Outside inventory, a missing `ims_source_read` offset defaults to zero on the first read of each source in the current conversation. Subsequent reads need an explicit offset. During inventory, JAIne continues at the first unread character.
+
 ### Prompt prefix
 
 `prompt` in `provider.finished` compares the request with the run's previous one: `previousRequestId`, `commonPrefixMessages` and `commonPrefixBytes`, `firstDifference`, `addedMessages`, `removedMessages`, `settingsChanged` and `tools`. `compared` says whether a comparison was made (`previousRequest`, `firstRequest`, `differentModelOrFormat` or `unavailable`). A pure append has no `firstDifference`.
