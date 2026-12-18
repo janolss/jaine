@@ -193,9 +193,17 @@ impl Toolset {
 
     /// What is sent with the next request.
     pub(super) fn schemas(&self) -> Value {
+        self.schemas_for_round(false)
+    }
+
+    pub(super) fn schemas_for_round(&self, direct: bool) -> Value {
         let find = |wanted: &String| self.allowed.iter().find(|t| name(t) == wanted).cloned();
         let mut tools = self.own.clone();
-        tools.extend(self.definition());
+        if direct {
+            tools.retain(|t| name(t) != "ims_report_step");
+        } else {
+            tools.extend(self.definition());
+        }
         tools.extend(self.start.iter().filter_map(find));
         tools.extend(self.added.iter().filter_map(find));
         for tool in &mut tools {

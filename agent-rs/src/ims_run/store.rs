@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::*;
 
+mod coverage;
 mod work;
 pub(crate) use work::WorkItem;
 
@@ -73,6 +74,10 @@ CREATE TABLE IF NOT EXISTS phase_tools (
 CREATE TABLE IF NOT EXISTS run_languages (
     run_id TEXT PRIMARY KEY,
     languages TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inventory_manifest (
+    run_id TEXT NOT NULL, source_id TEXT NOT NULL, name TEXT NOT NULL,
+    status TEXT NOT NULL, excluded_reason TEXT, PRIMARY KEY(run_id,source_id)
 );
 CREATE TABLE IF NOT EXISTS source_progress (
     run_id TEXT NOT NULL,
@@ -1432,6 +1437,13 @@ impl Store {
         progress: super::inventory::Progress,
     ) -> Result<(), StoreError> {
         self.tx(|tx| {
+            if (progress.complete || progress.upto > 0) && !coverage::preparation_approved(tx, run_id)? {
+                tx.execute(
+                    "UPDATE inventory_manifest SET excluded_reason=NULL
+                     WHERE run_id=?1 AND source_id=?2 AND excluded_reason IS NOT NULL",
+                    params![run_id,source_id],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO source_progress (run_id, source_id, upto, complete, failed) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(run_id, source_id) DO UPDATE SET upto=excluded.upto, complete=excluded.complete, failed=excluded.failed",
                 params![run_id, source_id, progress.upto as i64, progress.complete, progress.failed],
@@ -1447,6 +1459,13 @@ impl Store {
         source: &super::inventory::Inventoried,
     ) -> Result<(), StoreError> {
         self.tx(|tx| {
+            if coverage::preparation_approved(tx,run_id)? && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inventory_manifest
+                 WHERE run_id=?1 AND source_id=?2 AND excluded_reason IS NOT NULL)",
+                params![run_id,source.source_id], |r|r.get::<_,bool>(0),
+            )? {
+                return Err(StoreError::Invalid("this source was excluded from the approved preparation".into()));
+            }
             tx.execute(
                 "INSERT INTO flow_inventory (run_id, source_id, name, flows, no_flows) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(run_id, source_id) DO UPDATE SET name=excluded.name, flows=excluded.flows, no_flows=excluded.no_flows",
                 params![run_id, source.source_id, source.name, json_text(&source.flows), source.no_flows],
@@ -1817,6 +1836,8 @@ impl Store {
             "search.reused" => "search.reused",
             "evidence.auto" => "evidence.auto",
             "readiness.checked" => "readiness.checked",
+            "tools.recovery" => "tools.recovery",
+            "inventory.saved" => "inventory.saved",
             "reasoning.changed" => "reasoning.changed",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
         };
@@ -1955,6 +1976,9 @@ impl Store {
             } else { None };
             // Some models write the two characters \n instead of a line break.
             let mut summary = clip(request.summary.replace("\\n", "\n").trim(), 3000);
+            if purpose==Some("preparation_review") && let Some(c)=coverage::report(tx,run_id)? {
+                summary=format!("{}\n\n{}",c.details(),summary);
+            }
             if matches!(purpose, Some("pilot_review" | "delivery_review")) {
                 let unchanged = unchanged_titles(tx, row)?;
                 if !unchanged.is_empty() {
@@ -2432,6 +2456,10 @@ impl Store {
                     "the run cannot complete while a write has an unknown outcome".into(),
                 ));
             }
+            let summary=match coverage::report(tx,run_id)? {
+                Some(c)=>clip(&format!("{}\n\n{}",c.summary,summary),MAX_EVENT_MESSAGE),
+                None=>summary.clone(),
+            };
             row.state = RunState::Completed;
             row.pending_decision = None;
             release(tx, &row.run_id)?;
@@ -3141,7 +3169,9 @@ impl Store {
                     })
                 })?
                 .collect::<Result<_, _>>()?;
-            Ok(super::statistics::compute(&events, &waits))
+            let mut stats=super::statistics::compute(&events,&waits);
+            if let Some(c)=coverage::report(tx,run_id)? {stats["sourceCoverage"]=json!(c);}
+            Ok(stats)
         })
     }
 
@@ -4389,6 +4419,9 @@ fn validate_plan_decision(
     {
         return Err(StoreError::Invalid("the preparation is approved and the build is under way: do not ask for a preparation review again. Go on with ims_work_item; if a write is refused for lack of a mandate, ask with purpose build_write".into()));
     }
+    if purpose == "preparation_review" {
+        coverage::check(tx, &row.run_id)?;
+    }
     let required = required_items(purpose)
         .ok_or_else(|| StoreError::Invalid("unknown decision purpose".into()))?;
     for id in required {
@@ -5321,6 +5354,7 @@ fn fork(
     tx.execute("INSERT INTO run_languages (run_id, languages) SELECT ?1, languages FROM run_languages WHERE run_id=?2", params![fresh.run_id, row.run_id])?;
     // What was read and found holds for the same sources.
     if manifest == row.source_manifest_id {
+        tx.execute("INSERT INTO inventory_manifest(run_id,source_id,name,status,excluded_reason) SELECT ?1,source_id,name,status,excluded_reason FROM inventory_manifest WHERE run_id=?2 ORDER BY rowid",params![fresh.run_id,row.run_id])?;
         tx.execute("INSERT INTO source_progress (run_id, source_id, upto, complete, failed) SELECT ?1, source_id, upto, complete, failed FROM source_progress WHERE run_id=?2", params![fresh.run_id, row.run_id])?;
         tx.execute("INSERT INTO flow_inventory (run_id, source_id, name, flows, no_flows) SELECT ?1, source_id, name, flows, no_flows FROM flow_inventory WHERE run_id=?2 ORDER BY rowid", params![fresh.run_id, row.run_id])?;
     }

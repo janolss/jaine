@@ -79,6 +79,27 @@ pub(super) fn input_budget(limit: u64, calibrated: bool) -> u64 {
     limit.saturating_sub(REPLY_TOKENS + margin)
 }
 
+// Leave room for the tool envelope and guidance. When history already fills
+// the window, provide one small page and let the usual history reduction run.
+pub(super) fn inventory_budget(
+    bytes: usize,
+    calibration: &Calibration,
+    limit: Option<u64>,
+) -> usize {
+    let mut lo = 0;
+    let mut hi: usize = 96_000;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let size = bytes + mid + 2048;
+        if needs_reduction(size, calibration.estimate(size), limit) {
+            hi = mid - 1;
+        } else {
+            lo = mid;
+        }
+    }
+    lo.max(2048)
+}
+
 pub(super) fn needs_reduction(bytes: usize, estimate: Estimate, limit: Option<u64>) -> bool {
     match limit {
         Some(limit) => estimate.cautious > input_budget(limit, estimate.calibrated),
@@ -369,6 +390,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn inventory_fits_the_remaining_context_after_schemas_and_reply_reserve() {
+        let c = Calibration::from(&[(1000, 400)]);
+        let room = inventory_budget(1000, &c, Some(32000));
+        assert!(room > 24000 && room < 96000);
+        let size = 1000 + room + 2048;
+        assert!(!needs_reduction(size, c.estimate(size), Some(32000)));
+        assert!(inventory_budget(12000, &c, Some(32000)) < room);
+        assert_eq!(inventory_budget(1000, &c, Some(200000)), 96000);
+    }
 
     #[test]
     fn counted_requests_replace_the_rule_of_thumb() {

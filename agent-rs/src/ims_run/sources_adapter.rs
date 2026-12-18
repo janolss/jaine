@@ -86,6 +86,26 @@ impl Sources for Adapter {
             .map(|value| value.to_string())
     }
 
+    fn inventory_read(
+        &self,
+        data: &Path,
+        project: &str,
+        manifest: &str,
+        args: Map<String, Value>,
+        bytes: usize,
+    ) -> Result<String, String> {
+        let (project, manifest) = ids(project, manifest)?;
+        ims_sources::call_with_budget(
+            data,
+            project,
+            manifest,
+            "ims_source_read",
+            Value::Object(args),
+            Some(bytes),
+        )
+        .map(|value| value.to_string())
+    }
+
     fn verify(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<(), String> {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let verified = ims_sources::verify_manifest(data, project, manifest)?;

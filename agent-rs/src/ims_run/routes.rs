@@ -477,10 +477,17 @@ pub(crate) async fn artifact(
         return response;
     }
     let store = engine.store.clone();
-    match tokio::task::spawn_blocking(move || store.artifact(&run_id, &artifact_id)).await {
-        Ok(Ok(Some((meta, content, sources)))) => respond(
+    match tokio::task::spawn_blocking(move || {
+        let details = store.current_source_details(&run_id, &artifact_id)?;
+        store
+            .artifact(&run_id, &artifact_id)
+            .map(|result| result.map(|(meta, content, sources)| (meta, content, sources, details)))
+    })
+    .await
+    {
+        Ok(Ok(Some((meta, content, sources, details)))) => respond(
             StatusCode::OK,
-            json!({"artifact": meta, "content": content, "sourceRefs": sources}),
+            json!({"artifact": meta, "content": content, "sourceRefs": sources,"currentSourceCoverage":details}),
         ),
         Ok(Ok(None)) => respond(
             StatusCode::NOT_FOUND,

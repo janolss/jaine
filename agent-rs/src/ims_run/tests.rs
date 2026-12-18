@@ -27,6 +27,147 @@ fn store() -> Arc<Store> {
 }
 
 #[test]
+fn retry_respects_the_actual_model_scale() {
+    let next = super::agent::next_effort;
+    let binary = json!({"supportedReasoningEfforts":["on","off"],"defaultReasoningEffort":"off"});
+    assert_eq!(next(None, &binary).as_deref(), Some("on"));
+    assert_eq!(next(Some("off"), &binary).as_deref(), Some("on"));
+    assert_eq!(next(Some("on"), &binary), None);
+    assert_eq!(next(Some("low"), &binary), None);
+    assert_eq!(next(Some("low"), &json!({})), None);
+    let meta = json!({"supportedReasoningEfforts":["high","low"]});
+    assert_eq!(next(Some("low"), &meta).as_deref(), Some("high"));
+    assert_eq!(next(Some("high"), &meta), None);
+    assert_eq!(next(None, &meta), None);
+    assert_eq!(
+        next(
+            Some("low"),
+            &json!({"supportedReasoningEfforts":["low","custom","high"]})
+        ),
+        None
+    );
+}
+
+#[test]
+fn manifest_counts_survive_resume_and_distinguish_exceptions_from_inventory() {
+    let store = store();
+    let (run, _) = store
+        .create_run(PROJECT, "coverage", "m1", "ims-plan-v3", &agent())
+        .unwrap();
+    let id = &run.run_id;
+    let epoch = store.claim(id).unwrap();
+    assert!(store.coverage(id).unwrap().is_none());
+    let sources: Vec<_> = (0..253)
+        .map(|i| inventory::SourceEntry {
+            source_id: i.to_string(),
+            name: format!("dokument-{i}.pdf"),
+            status: "readable".into(),
+            chars: 80,
+        })
+        .collect();
+    store.remember_manifest(id, epoch, &sources).unwrap();
+    assert!(
+        store
+            .exclude_source(id, epoch, "unknown", Some("Mall"))
+            .is_err()
+    );
+    assert!(store.exclude_source(id, epoch, "1", Some(" ")).is_err());
+    for (i, s) in sources.iter().enumerate() {
+        if i >= 248 {
+            store
+                .exclude_source(id, epoch, &s.source_id, Some("Tom mall"))
+                .unwrap();
+            continue;
+        }
+        store
+            .set_source_progress(
+                id,
+                &s.source_id,
+                inventory::Progress::default().after(0, None),
+            )
+            .unwrap();
+        let flows = if i < 69 {
+            vec![inventory::Flow {
+                id: i.to_string(),
+                name: "Rutin".into(),
+                start: "A".into(),
+                end: "B".into(),
+                steps: vec!["A".into(), "B".into()],
+                roles: vec![],
+                section: String::new(),
+            }]
+        } else {
+            vec![]
+        };
+        store
+            .save_inventory(
+                id,
+                &inventory::Inventoried {
+                    source_id: s.source_id.clone(),
+                    name: s.name.clone(),
+                    flows,
+                    no_flows: if i < 69 { String::new() } else { "Krav".into() },
+                },
+            )
+            .unwrap();
+    }
+    store.remember_manifest(id, epoch, &sources).unwrap();
+    let c = &store.statistics(id).unwrap()["sourceCoverage"];
+    assert_eq!(c["withFlows"], 69);
+    assert_eq!(c["withoutFlows"], 179);
+    assert_eq!(c["inventoried"], 248);
+    assert_eq!(c["accounted"], 253);
+    assert_eq!(c["excluded"], 5);
+    assert_eq!(c["exceptions"][4]["name"], "dokument-252.pdf");
+    store.exclude_source(id, epoch, "252", None).unwrap();
+    assert_eq!(json!(store.coverage(id).unwrap())["pending"], 1);
+    store
+        .set_source_progress(id, "251", inventory::Progress::default().after(0, Some(12)))
+        .unwrap();
+    assert!(
+        store
+            .exclude_source(id, epoch, "251", Some("Mall"))
+            .is_err()
+    );
+    let c = json!(store.coverage(id).unwrap());
+    assert_eq!(c["started"], 1);
+    assert_eq!(c["excluded"], 3);
+    let request = DecisionRequest {
+        title: "Granska".into(),
+        summary: "Klart".into(),
+        evidence: vec![],
+        repository_id: None,
+        classes: vec![],
+        area: None,
+        new_repository: None,
+        languages: vec![],
+        options: vec![],
+    };
+    let refused = store
+        .request_decision_with_identity(id, epoch, &request, None, Some("preparation_review"))
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("ims_source_coverage"),
+        "{refused}"
+    );
+    let sources = store
+        .save_artifact(id, epoch, "sources", "analysis", "Källor", &json!([]))
+        .unwrap();
+    store
+        .record_plan_evidence(id, epoch, "sources", &sources.artifact_id)
+        .unwrap();
+    let details = store
+        .current_source_details(id, &sources.artifact_id)
+        .unwrap()
+        .unwrap();
+    assert!(details.contains("dokument-250.pdf") && !details.contains("dokument-251.pdf"));
+    assert_eq!(
+        store.artifact(id, &sources.artifact_id).unwrap().unwrap().1,
+        "Källor"
+    );
+}
+
+#[test]
 fn process_coverage_requires_the_requested_rows_and_reachable_models() {
     let id = "44444444-4444-4444-8444-444444444444";
     let expected = json!([{"title":"Pilot"}]);
@@ -272,6 +413,29 @@ fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
         primary_locale: "sv_SE".into(),
         secondary_locale: None,
     };
+    store
+        .remember_manifest(
+            &run.run_id,
+            epoch,
+            &[
+                inventory::SourceEntry {
+                    source_id: "s1".into(),
+                    name: "Mall.pdf".into(),
+                    status: "readable".into(),
+                    chars: 100,
+                },
+                inventory::SourceEntry {
+                    source_id: "s2".into(),
+                    name: "Skadad.pdf".into(),
+                    status: "unreadable".into(),
+                    chars: 0,
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .exclude_source(&run.run_id, epoch, "s1", Some("Tom mall"))
+        .unwrap();
     let both = DecisionRequest {
         title: "Förberedelse".into(),
         summary: "Granska och skapa".into(),
@@ -286,6 +450,9 @@ fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
     let decision = store
         .request_decision_with_identity(&run.run_id, epoch, &both, None, Some("preparation_review"))
         .unwrap();
+    assert!(decision.summary.contains("0 av 2 inventerade"));
+    assert!(decision.summary.contains("1 undantagna, 1 oläsbara"));
+    assert!(decision.summary.contains("Mall.pdf") && decision.summary.contains("Skadad.pdf"));
     let mut approve = cmd(
         "both",
         store.view(&run.run_id).unwrap().unwrap().revision,
@@ -2981,6 +3148,9 @@ pub(crate) mod agent_loop {
 
     impl LlmProvider for Provider {
         type Error = Scripted404;
+        async fn reasoning_metadata(&self, _: &str) -> Value {
+            json!({"supportedReasoningEfforts":["minimal","low","medium","high"]})
+        }
         fn set_effort(&self, effort: Option<&str>) {
             self.efforts.lock().unwrap().push(effort.map(str::to_owned));
         }
@@ -3430,7 +3600,7 @@ pub(crate) mod agent_loop {
             vec![("ims_source_read", json!({"sourceId": "it"}))],
             vec![inventory()],
             // Missing offset continues at the first unread character.
-            vec![("ims_source_read", json!({"sourceId": "it"}))],
+            vec![("ims_source_read", json!({"sourceId": "it"})), inventory()],
             vec![inventory()],
             vec![inventory()],
             vec![(
@@ -3482,6 +3652,7 @@ pub(crate) mod agent_loop {
         let guidance = json!({"sourceId":"it","offset":8000});
         assert!(content(1).contains(&guidance.to_string()));
         assert!(content(3).contains("The entire source has been read"));
+        assert!(content(3).contains("Inspect the source text"));
         let fresh = content(4);
         assert!(fresh.contains(&expected("next")));
         assert!(
@@ -3715,6 +3886,90 @@ pub(crate) mod agent_loop {
         assert!(events.iter().any(|e| e.kind == "reasoning.changed"
             && e.data["role"] == "design"
             && e.data["level"] == "high"));
+    }
+
+    #[tokio::test]
+    async fn redundant_activations_restart_once_and_only_raise_the_phase_setting_for_one_request() {
+        for stuck in [false, true] {
+            let store = store();
+            let backend = Mock::new(Mode::Ok);
+            let choice = AgentChoice {
+                reasoning_effort: Some("high".into()),
+                reasoning_by_phase: [("design".into(), "minimal".into())].into(),
+                ..agent()
+            };
+            let (run, _) = store
+                .create_run(PROJECT, "loop", "m1", "i1", &choice)
+                .unwrap();
+            let epoch = store.claim(&run.run_id).unwrap();
+            let activate = || {
+                (
+                    "ims_activate_tools",
+                    json!({"names":["propose_model_from_text"]}),
+                )
+            };
+            let mut script = vec![vec![activate()]];
+            for _ in 0..3 {
+                script.push(vec![
+                    activate(),
+                    ("ims_report_step", json!({"step":"Test"})),
+                ]);
+            }
+            if stuck {
+                for _ in 0..7 {
+                    script.push(vec![activate()]);
+                }
+            } else {
+                script.push(vec![("propose_model_from_text", json!({"text":"test"}))]);
+                script.push(vec![("ims_block", json!({"reason":"slut"}))]);
+            }
+            let provider = Provider::new(script);
+            let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+            let catalogue = json!([{"type":"function","function":{"name":"find_models","parameters":{}},"baseFor":["explore"]},{"type":"function","function":{"name":"propose_model_from_text","parameters":{}}}]);
+            drive(Drive {
+                store: &store,
+                provider: &provider,
+                backend: &backend,
+                job: &job(&store, &run.run_id, epoch, RunMode::Fresh),
+                data: std::path::Path::new(""),
+                sources: &sources,
+                method: Default::default(),
+                modelm8_tools: &catalogue,
+                call_timeout: Duration::from_secs(2),
+                inference_policy: Default::default(),
+            })
+            .await;
+            let requests = provider.requests.lock().unwrap();
+            assert!(
+                requests[4]
+                    .join("\n")
+                    .contains("Already available: propose_model_from_text")
+            );
+            assert_eq!(requests.len(), if stuck { 10 } else { 6 });
+            assert_eq!(
+                *provider.efforts.lock().unwrap(),
+                vec![
+                    Some("minimal".into()),
+                    Some("low".into()),
+                    Some("minimal".into())
+                ]
+            );
+            let current = store.view(&run.run_id).unwrap().unwrap();
+            assert_eq!(current.agent.effort_for("design"), Some("minimal"));
+            assert_eq!(current.state, RunState::Blocked);
+            let events = store.events_after(&run.run_id, 0, 500).unwrap().events;
+            assert_eq!(
+                events.iter().filter(|e| e.kind == "tools.recovery").count(),
+                1
+            );
+            if stuck {
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| e.message.contains("fortfarande aktivera"))
+                );
+            }
+        }
     }
 
     #[tokio::test]

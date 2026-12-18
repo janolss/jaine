@@ -979,7 +979,12 @@ pub(super) fn brief(
         {
             parts.push((
                 "nextSource",
-                super::inventory::next_source(&ctx.sources, &saved, &progress),
+                super::inventory::next_pending(
+                    &ctx.sources,
+                    &saved,
+                    &progress,
+                    &store.excluded_sources(&view.run_id).unwrap_or_default(),
+                ),
             ));
         }
     }

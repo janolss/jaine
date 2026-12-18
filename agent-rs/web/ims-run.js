@@ -405,6 +405,7 @@ function showStatistics(stats) {
   rows.push(row("Övrig tid (egen bearbetning, glapp)", [duration(stats.totals.otherMs), "", "", ""]));
   $("statistics-table").replaceChildren(...rows);
   $("statistics-note").textContent = "Aktiv tid är modellens anrop och verktygen. Väntan är tiden från att ett beslut begärs till att du svarar. Faserna följer vilken fas varje modellanrop gjordes i.";
+  if (stats.sourceCoverage?.summary) $("statistics-note").textContent += " " + stats.sourceCoverage.summary;
   $("statistics").hidden = false;
 }
 async function loadStatistics() {
@@ -696,7 +697,7 @@ async function openArtifact(artifactId) {
     const sources = document.createElement("p");
     sources.textContent = `Källor: ${data.sourceRefs?.map(sourceName).join(", ") || "inga angivna"}`;
     const content = document.createElement("pre");
-    content.textContent = fieldText(data.content);
+    content.textContent = (data.currentSourceCoverage ? "Aktuell redovisning för körningen\n" + data.currentSourceCoverage + "\n\n" : "") + fieldText(data.content);
     detail.append(title, sources, content);
   } catch (error) {
     detail.textContent = `Underlaget kunde inte läsas: ${error.message}`;
