@@ -13,7 +13,7 @@ use super::store::Store;
 
 /// The most repositories one listing returns. A full page cannot prove a name free.
 const PAGE: usize = 200;
-const MAX_NAME: usize = 160;
+pub(super) const MAX_NAME: usize = 160;
 
 pub(super) fn valid_locale(code: &str) -> bool {
     let bytes = code.as_bytes();
@@ -95,18 +95,7 @@ pub(super) async fn named<B: Backend>(
     name: &str,
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
-    const FAILED: &str = "the repository list could not be read";
-    let list = tokio::time::timeout(
-        timeout,
-        backend.call(
-            "list_repositories",
-            json!({"maxResults": PAGE.to_string(), "projection": "SIMPLE"}),
-        ),
-    )
-    .await
-    .map_err(|_| FAILED)?
-    .map_err(|_| FAILED)?;
-    let rows = crate::simple_web::first_array(&list).ok_or(FAILED)?;
+    let rows = repositories(backend, timeout).await?;
     let wanted = name.trim().to_lowercase();
     let found: Vec<String> = rows
         .iter()
@@ -123,9 +112,50 @@ pub(super) async fn named<B: Backend>(
     Ok(found)
 }
 
+pub(super) async fn verify_target<B: Backend>(
+    backend: &B,
+    id: &str,
+    expected: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let rows = repositories(backend, timeout)
+        .await
+        .map_err(|_| "Kunde inte läsa repolistan från 2c8.".to_owned())?;
+    let actual = rows
+        .iter()
+        .find(|row| row_id(row).as_deref() == Some(id))
+        .and_then(|row| row["name"].as_str())
+        .ok_or_else(|| {
+            format!("Det godkända målrepot ”{expected}” kunde inte verifieras i 2c8.")
+        })?;
+    if actual.trim() != expected.trim() {
+        return Err(format!(
+            "Målrepot ”{expected}” heter nu ”{actual}”. Skrivning är spärrad. Välj ”Starta i nytt tomt repo” för ett nytt mål eller återställ namnet i 2c8 för att fortsätta i det ursprungliga repot."
+        ));
+    }
+    Ok(())
+}
+
+async fn repositories<B: Backend>(backend: &B, timeout: Duration) -> Result<Vec<Value>, String> {
+    const FAILED: &str = "the repository list could not be read";
+    let list = tokio::time::timeout(
+        timeout,
+        backend.call(
+            "list_repositories",
+            json!({"maxResults": PAGE.to_string(), "projection": "SIMPLE"}),
+        ),
+    )
+    .await
+    .map_err(|_| FAILED)?
+    .map_err(|_| FAILED)?;
+    let rows = crate::simple_web::first_array(&list).ok_or(FAILED)?;
+    Ok(rows)
+}
+
 fn created_id(value: &Value) -> Option<String> {
     [
         "/data/uuid",
+        "/data/id",
         "/data/repository/uuid",
         "/data/repositoryId",
         "/repositoryId",
@@ -192,6 +222,16 @@ pub(super) async fn carry_out<B: Backend>(
         Ok(existing) => existing,
         Err(why) => return retry(&why),
     };
+    // A name match alone cannot prove ownership after an interrupted creation.
+    let strict = match store.view(run_id) {
+        Ok(Some(view)) => view.new_repository_name.is_some(),
+        _ => return retry("Körningens mål kunde inte verifieras"),
+    };
+    if strict && !existing.is_empty() {
+        return Provisioned::Block(format!(
+            "Namnet ”{name}” är upptaget. JAIne kan inte bekräfta att repot skapades av den här körningen och använder det därför inte. Kontrollera repot i 2c8 eller starta i ett nytt tomt repo med annat namn."
+        ));
+    }
     let bind = |id: &str, note: String| match store.finish_provision(run_id, epoch, id) {
         Ok(()) => Provisioned::Continue(note),
         Err(error) => Provisioned::Block(format!(
@@ -262,6 +302,11 @@ pub(super) async fn carry_out<B: Backend>(
         Ok(Ok(result)) => {
             let id = match created_id(&result) {
                 Some(id) => Some(id),
+                None if strict => {
+                    return Provisioned::Block(format!(
+                        "2c8 returnerade inget id för ”{name}”. Kontrollera skapandet i 2c8. JAIne kopplar inte ett repo enbart utifrån namnet."
+                    ));
+                }
                 None => named(backend, &name, timeout)
                     .await
                     .ok()

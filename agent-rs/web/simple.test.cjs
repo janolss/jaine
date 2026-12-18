@@ -1564,6 +1564,18 @@ test("old messages have no invented time, notices have no controls and denied cl
   assert.match(elements["app-feedback-text"].textContent, /Kunde inte kopiera/);
 });
 
+test("JAIne web and tray use in-page controls instead of blocking browser dialogs", () => {
+  const forbidden = /(?:\b(?:alert|confirm|prompt)|\[\s*["'`](?:alert|confirm|prompt)["'`]\s*\])\s*(?:\?\.)?\s*\(/;
+  for (const root of [__dirname, path.resolve(__dirname, "../../tray/ui")]) {
+    for (const file of fs.readdirSync(root, { recursive: true })) {
+      if (!/\.(?:m?js|html|tsx?)$/.test(file)) continue;
+      const source = fs.readFileSync(path.join(root, file), "utf8");
+      const match = forbidden.exec(source);
+      if (match) assert.fail(`${file}:${source.slice(0, match.index).split("\n").length} uses a blocking dialog. Use inline feedback or explicit page actions.`);
+    }
+  }
+});
+
 test("JSON in an answer is shown as written in a block, also next to a list", async () => {
   const { context, ready } = harness([]);
   await ready;

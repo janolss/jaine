@@ -205,6 +205,8 @@ let renderedOptionsKey = null;
 let targetRepository = null;
 let targetRepositoryError = "";
 let stateEvents = [];
+let pendingFresh = null;
+let freshBusy = false;
 
 $("back").href = `/simple/${params.get("ims") === "run" ? "?ims=run" : ""}#${encodeURIComponent(token)}`;
 
@@ -243,6 +245,7 @@ function showError(error) {
   JAIneFeedback.notify(`Kunde inte bekräfta körningens tillstånd: ${error.message}`, { error: true, key: "connection" });
   $("connection").textContent = "Tillståndet är inte bekräftat just nu.";
   $("connection").className = "";
+  $("fresh-target").hidden = true;
   $("state").textContent = run ? `${run.state} (inaktuell)` : "Ej ansluten";
   for (const id of ["stop", "resume", "fork", "approve", "request-changes"]) $(id).disabled = true;
 }
@@ -465,6 +468,13 @@ function render(snapshot) {
     ? "Avbrott bekräftat. Redan utförda ändringar bevaras."
     : "";
   const unresolved = run.unresolvedOperations || [];
+  const target = run.approvedRepositoryName || run.newRepositoryName;
+  $("repository-target").hidden = !target && !run.repositoryId;
+  $("repository-target").textContent = run.repositoryId
+    ? `Godkänt målrepo: ${target || "befintligt repo"}. Ett meddelande byter inte målrepo.`
+    : target ? `Kräver ett nytt tomt repo med namnet ${target}.` : "";
+  $("fresh-target").hidden = !["stopped", "blocked", "completed"].includes(run.state)
+    || unresolved.length > 0 || !run.sourceManifestId || !run.agent;
   $("block-detail").hidden = run.state !== "blocked" && !unresolved.length;
   const latestStateEvent = stateEvents.findLast(event => event.seq <= run.eventSeq);
   $("block-reason").textContent = run.state === "blocked"
@@ -483,6 +493,8 @@ function render(snapshot) {
     ? ["stopped", "blocked"].includes(run.state)
       ? "Välj Fortsätt för att försöka stämma av skrivningarna innan nytt arbete kan börja. Avstämningen kan kräva ytterligare åtgärder."
       : "Skrivningarnas utfall behöver stämmas av innan nytt arbete kan fortsätta."
+    : run.state === "blocked" && run.repositoryId && !$("fresh-target").hidden
+      ? "Fortsätt återupptar arbetet i samma repo. För ett annat mål väljer du Starta i nytt tomt repo."
     : run.state === "blocked" ? "Åtgärda orsaken och välj Fortsätt för att försöka återuppta arbetet." : "";
   const decision = run.pendingDecision;
   if (targetDecisionId !== decision?.decisionId) {
@@ -874,6 +886,29 @@ $("message-form").onsubmit = async event => {
 
 $("stop").onclick = () => command("stop");
 $("resume").onclick = () => command("resume");
+$("fresh-start").onclick = async () => {
+  if (freshBusy || $("fresh-target").hidden) return;
+  const name = $("fresh-name").value.trim();
+  if (!name) return JAIneFeedback.notify("Ange namnet på det nya repot.", { error: true });
+  if (!pendingFresh || pendingFresh.newRepositoryName !== name || pendingFresh.sourceManifestId !== run.sourceManifestId) {
+    const { provider, model, reasoningEffort, reasoningByPhase } = run.agent;
+    pendingFresh = { projectId, sourceManifestId: run.sourceManifestId, provider, model, reasoningEffort,
+      reasoningByPhase, newRepositoryName: name, idempotencyKey: crypto.randomUUID() };
+  }
+  freshBusy = true;
+  $("fresh-start").disabled = $("fresh-name").disabled = true;
+  try {
+    const created = await request("/v1/ims/runs", { method: "POST", body: JSON.stringify(pendingFresh) });
+    if (!created.runId || created.newRepositoryName !== name) throw new Error("Nytt målrepo kunde inte bekräftas");
+    params.set("runId", created.runId);
+    location.href = location.pathname + "?" + params + "#" + encodeURIComponent(token);
+  } catch (error) {
+    if (error.status && error.status < 500) pendingFresh = null;
+    freshBusy = false;
+    $("fresh-start").disabled = $("fresh-name").disabled = false;
+    JAIneFeedback.notify(error.message, { error: true });
+  }
+};
 $("fork").onclick = () => {
   const checkpoint = run?.lastCheckpoint;
   if (!checkpoint) return;
@@ -1079,6 +1114,8 @@ $("create").onclick = async () => {
       });
       pendingCreate = { projectId, sourceManifestId: manifest.manifestId,
         provider: $("provider").value, model: $("model").value, idempotencyKey: crypto.randomUUID() };
+      const name = $("new-repository-name").value.trim();
+      if (name) pendingCreate.newRepositoryName = name;
       if ($("reasoning").value) pendingCreate.reasoningEffort = $("reasoning").value;
       const phases = phaseLevels("reasoning");
       if (Object.keys(phases).length) pendingCreate.reasoningByPhase = phases;

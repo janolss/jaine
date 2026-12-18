@@ -47,7 +47,6 @@ function harness(responses, search = "?projectId=p&runId=r") {
     },
     setTimeout: fn => { timers.push(fn); return timers.length; },
     clearTimeout() {},
-    confirm: () => true,
     URLSearchParams,
     TextEncoder,
     Date,
@@ -726,6 +725,29 @@ test("a run that is not finished shows no totals", async () => {
   await flush();
   assert.ok(!h.calls.some(call => call.url.endsWith("/statistics")));
   assert.equal(h.node("statistics").hidden, true);
+});
+
+test("a blocked pilot can start fresh with the same sources and no old target or mandate", async () => {
+  const previous = { ...view(7, 1, "blocked"), repositoryId: "old", approvedRepositoryName: "T8",
+    lastCheckpoint: { checkpointId: "cp" }, sourceManifestId: "manifest-1",
+    agent: { provider: "ollama", model: "model", reasoningEffort: "low" }, mandate: { repositoryId: "old" } };
+  const h = harness([
+    response(previous),
+    response({ models: [] }),
+    response({ manifestId: "manifest-1", projectId: "p", sources: [] }),
+    response({ events: [event(1, "run.failed")], gap: false }),
+    response({ runId: "fresh", newRepositoryName: "T8" }),
+  ]);
+  await flush();
+  assert.equal(h.node("fresh-target").hidden, false);
+  assert.match(h.node("resume-guidance").textContent, /samma repo/);
+  h.node("fresh-name").value = " T8 ";
+  await h.node("fresh-start").onclick();
+  const post = h.calls.find(c => c.options.method === "POST");
+  assert.equal(post.url, "/v1/ims/runs");
+  assert.deepEqual(JSON.parse(post.options.body), { projectId: "p", sourceManifestId: "manifest-1",
+    provider: "ollama", model: "model", reasoningEffort: "low", newRepositoryName: "T8", idempotencyKey: "unique-key" });
+  assert.match(h.context.location.href, /runId=fresh/);
 });
 
 const ID = "5d49559b-1c34-46d0-8e24-e48593f6c39d";

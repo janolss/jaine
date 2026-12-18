@@ -135,6 +135,7 @@ async fn visible_run(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
+    new_repository_name: Option<String>,
     project_id: String,
     idempotency_key: String,
     source_manifest_id: String,
@@ -231,12 +232,13 @@ pub(crate) async fn create(
             reasoning_effort: body.reasoning_effort,
             reasoning_by_phase: body.reasoning_by_phase,
         };
-        store.create_run(
+        store.create_run_with_target(
             &body.project_id,
             &body.idempotency_key,
             &body.source_manifest_id,
             &instruction,
             &agent,
+            body.new_repository_name.as_deref(),
         )
     })
     .await;

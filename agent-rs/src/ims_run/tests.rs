@@ -653,6 +653,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let listed = "Vald dokumentmapp: \"mapp\"\n- Praxis.docx (sourceId source-1; readable; 10 tecken)\n- Annat.docx (sourceId source-2; readable; 10 tecken)\nLäs med ims_source_list.";
     let ctx = super::agent::AgentContext {
         mission_text: "Skapa IMS".into(),
+        sources: vec![],
         manifest_summary: listed.into(),
         tools: vec![],
     };
@@ -2849,6 +2850,7 @@ pub(crate) mod agent_loop {
         let view = store.view(run).unwrap().unwrap();
         let ctx = AgentContext {
             mission_text: "Skapa IMS".into(),
+            sources: vec![],
             manifest_summary: "Källa 1".into(),
             tools: vec![],
         };
@@ -3040,6 +3042,7 @@ pub(crate) mod agent_loop {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
             Ok(AgentContext {
                 mission_text: "Bygg Säljprocessen.".into(),
+                sources: vec![],
                 manifest_summary: "1 källa".into(),
                 tools: vec![
                     json!({"type": "function", "function": {"name": "ims_source_list", "parameters": {}}}),
@@ -3106,6 +3109,7 @@ pub(crate) mod agent_loop {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
             Ok(AgentContext {
                 mission_text: "Bygg".into(),
+                sources: vec![],
                 manifest_summary: "1 källa".into(),
                 tools: vec![],
             })
@@ -3377,7 +3381,16 @@ pub(crate) mod agent_loop {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
             Ok(AgentContext {
                 mission_text: "Bygg ledningssystemet.".into(),
-                manifest_summary: "1 källa".into(),
+                sources: ["it", "next"]
+                    .into_iter()
+                    .map(|id| super::inventory::SourceEntry {
+                        source_id: id.into(),
+                        name: format!("{id}.docx"),
+                        chars: 16000,
+                        status: "readable".into(),
+                    })
+                    .collect(),
+                manifest_summary: "- a long manifest entry\n".repeat(160),
                 tools: vec![
                     json!({"type": "function", "function": {"name": "ims_source_read", "parameters": {}}}),
                 ],
@@ -3416,7 +3429,8 @@ pub(crate) mod agent_loop {
         let provider = Provider::new(vec![
             vec![("ims_source_read", json!({"sourceId": "it"}))],
             vec![inventory()],
-            vec![("ims_source_read", json!({"sourceId": "it", "offset": 8000}))],
+            // Missing offset continues at the first unread character.
+            vec![("ims_source_read", json!({"sourceId": "it"}))],
             vec![inventory()],
             vec![inventory()],
             vec![(
@@ -3448,7 +3462,28 @@ pub(crate) mod agent_loop {
                 .contains("read the whole source first"),
             "half a source is not inventoried"
         );
-        let fresh = requests[4].join("\n");
+        let content = |round: usize| {
+            requests[round]
+                .iter()
+                .map(|message| {
+                    serde_json::from_str::<Value>(message).unwrap()["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let initial = content(0);
+        let expected =
+            |id: &str| format!("Call ims_source_read {}", json!({"sourceId":id,"offset":0}));
+        assert!(initial.contains(&expected("it")));
+        assert!(!initial.contains("Get every one"));
+        let guidance = json!({"sourceId":"it","offset":8000});
+        assert!(content(1).contains(&guidance.to_string()));
+        assert!(content(3).contains("The entire source has been read"));
+        let fresh = content(4);
+        assert!(fresh.contains(&expected("next")));
         assert!(
             fresh.contains("# Flow inventory")
                 && fresh.contains("inc: Hantera incident (Incident -> Återställd drift, 2 steps)"),
@@ -4208,6 +4243,7 @@ pub(crate) mod agent_loop {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
             Ok(AgentContext {
                 mission_text: "Läs.".into(),
+                sources: vec![],
                 manifest_summary: "1 källa".into(),
                 tools: vec![
                     json!({"type": "function", "function": {"name": "ims_source_read", "parameters": {}}}),
@@ -4235,6 +4271,7 @@ pub(crate) mod agent_loop {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
             Ok(AgentContext {
                 mission_text: "Sök.".into(),
+                sources: vec![],
                 manifest_summary: "1 källa".into(),
                 tools: vec![
                     json!({"type": "function", "function": {"name": "ims_source_search", "parameters": {}}}),
@@ -5398,13 +5435,18 @@ pub(crate) mod provisioning {
     }
 
     fn approved(store: &Store, name: &str) -> (String, i64) {
+        approved_target(store, name, None)
+    }
+
+    fn approved_target(store: &Store, name: &str, required: Option<&str>) -> (String, i64) {
         let (view, _) = store
-            .create_run(
+            .create_run_with_target(
                 PROJECT,
                 &format!("p{}", uuid::Uuid::new_v4()),
                 "m1",
                 "i1",
                 &agent(),
+                required,
             )
             .unwrap();
         let epoch = store.claim(&view.run_id).unwrap();
@@ -5470,6 +5512,47 @@ pub(crate) mod provisioning {
             Provisioned::Nothing
         ));
         assert_eq!(world.sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn strict_target_never_adopts_an_existing_repo_even_after_an_uncertain_create() {
+        let store = store();
+        let world = World::new(|| Ok(json!({})));
+        let (run, epoch) = approved_target(&store, "Serverrepo", Some("Serverrepo"));
+        assert!(matches!(
+            carry_out(&store, &world, &run, epoch).await,
+            Provisioned::Block(_)
+        ));
+        assert!(world.sent.lock().unwrap().is_empty());
+        assert!(store.view(&run).unwrap().unwrap().repository_id.is_none());
+
+        let (run, epoch) = approved_target(&store, "Nytt IMS", Some("Nytt IMS"));
+        for _ in 0..2 {
+            assert!(matches!(
+                carry_out(&store, &world, &run, epoch).await,
+                Provisioned::Block(_)
+            ));
+            assert!(store.view(&run).unwrap().unwrap().repository_id.is_none());
+        }
+        assert_eq!(world.sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn strict_target_binds_only_the_returned_id() {
+        let store = store();
+        let world = World::new(|| Ok(json!({"data":{"id":NEW}})));
+        let (run, epoch) = approved_target(&store, "Nytt IMS", Some("Nytt IMS"));
+        assert!(matches!(
+            carry_out(&store, &world, &run, epoch).await,
+            Provisioned::Continue(_)
+        ));
+        let view = store.view(&run).unwrap().unwrap();
+        assert_eq!(view.repository_id.as_deref(), Some(NEW));
+        assert_eq!(view.approved_repository_name.as_deref(), Some("Nytt IMS"));
+        assert!(view.mandate.is_none());
+        provision::verify_target(&world, NEW, "Nytt IMS", Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -6232,4 +6315,139 @@ fn evidence_recorded_as_the_work_notes_stays_current_when_the_notes_are_saved_ag
         .unwrap();
     let view = store.view(&run.run_id).unwrap().unwrap();
     assert_eq!(view.plan_items[0].status, "done");
+}
+
+#[tokio::test]
+async fn renamed_repository_cannot_receive_pilot_or_writes_under_an_old_approval() {
+    let store = store();
+    let (run, _) = store
+        .create_run(PROJECT, "rename", "m1", "i1", &agent())
+        .unwrap();
+    let epoch = store.claim(&run.run_id).unwrap();
+    let request = DecisionRequest {
+        title: "Pilot i T8".into(),
+        summary: "Godkänn".into(),
+        repository_id: Some(REPO.into()),
+        classes: vec![ToolClass::Create],
+        area: None,
+        new_repository: None,
+        evidence: vec![],
+        languages: vec![],
+        options: vec![],
+    };
+    let mut identity = RepositoryIdentity {
+        id: REPO.into(),
+        name: "T8".into(),
+        primary_locale: None,
+        secondary_locale: None,
+        model_count: Some(82),
+        is_empty: false,
+    };
+    let decision = store
+        .request_decision_with_identity(&run.run_id, epoch, &request, Some(&identity), None)
+        .unwrap();
+    let mut approve = cmd(
+        "approve",
+        store.view(&run.run_id).unwrap().unwrap().revision,
+        CommandKind::Approve,
+    );
+    approve.decision_id = Some(decision.decision_id);
+    let approved = store.command(&run.run_id, &approve).unwrap().run;
+    assert_eq!(approved.approved_repository_name.as_deref(), Some("T8"));
+    let epoch = store.current_epoch(&run.run_id).unwrap();
+    identity.name = "T8-old".into();
+    let err = store
+        .request_decision_with_identity(&run.run_id, epoch, &request, Some(&identity), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("different name"));
+    let backend = Mock::new(Mode::Ok);
+    let outcome = handle(&store, &backend, &run.run_id, epoch)
+        .execute(
+            "create_process_model",
+            args(json!({"repositoryId": REPO})),
+            true,
+        )
+        .await;
+    assert!(
+        matches!(outcome,Outcome::Refused{reason} if reason.contains("T8") && reason.contains("Serverrepo"))
+    );
+    assert_eq!(backend.count(), 0);
+}
+
+#[test]
+fn fresh_target_never_accepts_an_existing_repository_or_inherits_permissions() {
+    let store = store();
+    let (old, _) = running(&store, REPO);
+    let create =
+        |name| store.create_run_with_target(PROJECT, "fresh", "m1", "i1", &agent(), Some(name));
+    let (run, created) = create(" T8 ").unwrap();
+    assert!(created);
+    assert_eq!(create("T8").unwrap().0.run_id, run.run_id);
+    assert!(matches!(create("T8-old"), Err(StoreError::KeyReused)));
+    assert!(create("  ").is_err());
+    assert_eq!(run.new_repository_name.as_deref(), Some("T8"));
+    assert!(run.repository_id.is_none() && run.mandate.is_none() && run.models.is_empty());
+    let epoch = store.claim(&run.run_id).unwrap();
+    let mut request = DecisionRequest {
+        title: "T8".into(),
+        summary: "Skapa".into(),
+        repository_id: Some(OTHER.into()),
+        classes: vec![],
+        area: None,
+        new_repository: None,
+        evidence: vec![],
+        languages: vec![],
+        options: vec![],
+    };
+    assert!(
+        store
+            .request_decision(&run.run_id, epoch, &request)
+            .is_err()
+    );
+    assert!(store.bind_repository(&run.run_id, epoch, OTHER).is_err());
+    request.repository_id = None;
+    request.new_repository = Some(NewRepository {
+        name: "T8-old".into(),
+        primary_locale: "sv_SE".into(),
+        secondary_locale: None,
+    });
+    assert!(
+        store
+            .request_decision(&run.run_id, epoch, &request)
+            .is_err()
+    );
+    request.new_repository.as_mut().unwrap().name = "T8".into();
+    let d = store
+        .request_decision(&run.run_id, epoch, &request)
+        .unwrap();
+    let mut approve = cmd(
+        "approve",
+        store.view(&run.run_id).unwrap().unwrap().revision,
+        CommandKind::Approve,
+    );
+    approve.decision_id = Some(d.decision_id);
+    store.command(&run.run_id, &approve).unwrap();
+    let epoch = store.current_epoch(&run.run_id).unwrap();
+    store.finish_provision(&run.run_id, epoch, OTHER).unwrap();
+    assert!(store.view(&run.run_id).unwrap().unwrap().mandate.is_none());
+    request.new_repository = None;
+    request.repository_id = Some(REPO.into());
+    assert!(
+        store
+            .request_decision(&run.run_id, epoch, &request)
+            .is_err()
+    );
+    request.repository_id = Some(OTHER.into());
+    let identity = RepositoryIdentity {
+        id: OTHER.into(),
+        name: "T8".into(),
+        primary_locale: None,
+        secondary_locale: None,
+        model_count: Some(0),
+        is_empty: true,
+    };
+    store
+        .request_decision_with_identity(&run.run_id, epoch, &request, Some(&identity), None)
+        .unwrap();
+    assert_eq!(store.reserved_by(REPO).unwrap(), Some(old));
 }

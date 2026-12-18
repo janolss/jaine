@@ -823,6 +823,15 @@ fn pilot_registry(summary: &str, scope: &str) -> Option<String> {
     )
 }
 
+pub(super) fn inventory_stage(view: &RunView) -> bool {
+    view.instruction_version == "ims-plan-v3"
+        && view.mandate.is_none()
+        && !view
+            .plan_items
+            .iter()
+            .any(|item| item.id == "register" && item.artifact_id.is_some())
+}
+
 fn source_registry(summary: &str) -> String {
     if summary.len() <= SOURCES_BYTES {
         return summary.to_owned();
@@ -833,7 +842,7 @@ fn source_registry(summary: &str) -> String {
     }
     let end = summary[..end].rfind('\n').unwrap_or(end);
     format!(
-        "{}\n[The list goes on: {} sources in all. Get every one with ims_source_list, page by page.]",
+        "{}\n[The list goes on: {} sources in all. Use ims_source_list only for a specific lookup. Do not reload the whole list.]",
         &summary[..end],
         summary
             .lines()
@@ -854,7 +863,14 @@ pub(super) fn brief(
     let mut parts = vec![
         (
             "originalUserPrompt",
-            format!("# Assignment\n{}", ctx.mission_text),
+            match &view.new_repository_name {
+                Some(name) => format!(
+                    "# Assignment\n{}\n\n# Binding target selected by the user for this run\nCreate a NEW empty repository named {} using newRepository in preparation_review. This overrides earlier target instructions. Never reuse an existing repository. Once created, use only its bound repositoryId. If the name is taken, report the conflict.",
+                    ctx.mission_text,
+                    json!(name)
+                ),
+                None => format!("# Assignment\n{}", ctx.mission_text),
+            },
         ),
         (
             "sourceRegistry",
@@ -951,12 +967,21 @@ pub(super) fn brief(
         parts.push(("sourcesRead", read));
     }
     if Phase::of(store, view) == Phase::Prepare
-        && let Some(inventory) = store
-            .inventory(&view.run_id)
-            .ok()
-            .and_then(|inventory| super::inventory::summary(&inventory))
+        && let Ok(saved) = store.inventory(&view.run_id)
     {
-        parts.push(("flowInventory", inventory));
+        if let Some(summary) = super::inventory::summary(&saved) {
+            parts.push(("flowInventory", summary));
+        }
+        if mode != Mode::Reconcile
+            && inventory_stage(view)
+            && !ctx.sources.is_empty()
+            && let Ok(progress) = store.inventory_progress(&view.run_id)
+        {
+            parts.push((
+                "nextSource",
+                super::inventory::next_source(&ctx.sources, &saved, &progress),
+            ));
+        }
     }
     if let Some(needs) = information_needs(store, view) {
         parts.push(("informationNeeds", needs));

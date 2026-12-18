@@ -42,7 +42,14 @@
       <label class="check"><input id="codex-enabled" type="checkbox"> Aktivera Codex</label>
       <small>Codex är inte stabil för IMS: leverantörens egna verktyg (kommandokörning, filändringar med mera) går inte att stänga av helt. En IMS-körning kan därför inte garanteras använda enbart JAIne:s verktyg. Aktivera bara om du förstår risken.</small>
       <div class="row"><span id="codex-status"></span><button id="codex-login" type="button">Logga in med ChatGPT</button></div>
-      <div id="codex-sandbox-row" class="row" hidden><button id="codex-sandbox" type="button">Förbered Windows-sandlådan</button><span id="codex-sandbox-status" role="status"></span></div>
+      <div id="codex-sandbox-row" hidden>
+        <details id="codex-sandbox-options">
+          <summary>Förbered Windows-sandlådan</summary>
+          <p>Detta kan ändra lokala sandlådeinställningar och behörigheter.</p>
+          <button id="codex-sandbox" type="button">Godkänn och förbered</button>
+        </details>
+        <span id="codex-sandbox-status" role="status"></span>
+      </div>
     </section>
 
     <section>

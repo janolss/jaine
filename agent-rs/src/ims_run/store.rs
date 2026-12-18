@@ -54,7 +54,11 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_inference ON events(run_id, seq)
   WHERE kind IN ('provider.waiting','provider.activity','provider.finished');
--- The latest request of a run, as fingerprints only, to compare the next one with.
+-- Explicitly requiring a fresh target is independent of the model and its chat history.
+CREATE TABLE IF NOT EXISTS new_repository_targets (
+    run_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS provisions (
     run_id TEXT PRIMARY KEY,
     request TEXT NOT NULL,
@@ -978,6 +982,7 @@ impl Store {
 
     // ---- create, commands ----------------------------------------------------------
 
+    #[cfg(test)]
     pub(crate) fn create_run(
         &self,
         project_id: &str,
@@ -986,6 +991,33 @@ impl Store {
         instruction_version: &str,
         agent: &AgentChoice,
     ) -> Result<(RunView, bool), StoreError> {
+        self.create_run_with_target(
+            project_id,
+            key,
+            source_manifest_id,
+            instruction_version,
+            agent,
+            None,
+        )
+    }
+
+    pub(crate) fn create_run_with_target(
+        &self,
+        project_id: &str,
+        key: &str,
+        source_manifest_id: &str,
+        instruction_version: &str,
+        agent: &AgentChoice,
+        new_name: Option<&str>,
+    ) -> Result<(RunView, bool), StoreError> {
+        let new_name = new_name.map(str::trim);
+        if new_name.is_some_and(|s| {
+            s.is_empty()
+                || s.chars().count() > super::provision::MAX_NAME
+                || s.chars().any(char::is_control)
+        }) {
+            return Err(StoreError::Invalid("Invalid new repository name".into()));
+        }
         valid_key(key)?;
         if source_manifest_id.trim().is_empty() || instruction_version.trim().is_empty() {
             return Err(StoreError::Invalid(
@@ -1001,6 +1033,11 @@ impl Store {
             "{project_id}\n{source_manifest_id}\n{instruction_version}\n{}",
             json_text(agent)
         ));
+        // Preserve the original idempotency hash for clients without a target.
+        let hash = match new_name {
+            Some(name) => digest(&format!("{hash}:new:{name}")),
+            None => hash,
+        };
         self.tx(|tx| {
             let existing: Option<(String, String)> = tx
                 .query_row(
@@ -1043,6 +1080,9 @@ impl Store {
                  VALUES (?1,?2,'queued',0,0,?3,?4,?8,0,?5,?6,?7,?7)",
                 params![row.run_id, project_id, instruction_version, source_manifest_id, key, hash, now, json_text(agent)],
             )?;
+            if let Some(name) = new_name {
+                tx.execute("INSERT INTO new_repository_targets(run_id,name) VALUES(?1,?2)",params![row.run_id,name])?;
+            }
             commit_row(
                 tx,
                 &mut row,
@@ -1335,6 +1375,30 @@ impl Store {
                 params![run_id, source_id, name],
             )?;
             Ok(())
+        })
+    }
+
+    /// One query per brief, independent of the number of sources.
+    pub(crate) fn inventory_progress(
+        &self,
+        run_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, super::inventory::Progress>, StoreError> {
+        self.tx(|tx| {
+            let mut query = tx.prepare(
+                "SELECT source_id, upto, complete, failed FROM source_progress WHERE run_id=?1",
+            )?;
+            Ok(query
+                .query_map([run_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        super::inventory::Progress {
+                            upto: r.get::<_, i64>(1)?.max(0) as u64,
+                            complete: r.get(2)?,
+                            failed: r.get(3)?,
+                        },
+                    ))
+                })?
+                .collect::<Result<_, _>>()?)
         })
     }
 
@@ -1865,6 +1929,7 @@ impl Store {
                 validate_plan_decision(tx, row, request, purpose)?;
                 validate_forked_pilot(tx, row, purpose)?;
             }
+            check_target(tx, row, request.repository_id.as_deref(), identity.map(|i| i.name.as_str()), request.new_repository.as_ref(), purpose)?;
             if let Some(repo) = &request.repository_id
                 && let Some(other) = reserved_by(tx, repo)?
                     && other != row.run_id {
@@ -2178,6 +2243,11 @@ impl Store {
             epoch,
             &[RunState::Running, RunState::Reconciling],
             |tx, row| {
+                if row.repository_id.is_none() && required_new_name(tx, row)?.is_some() {
+                    return Err(StoreError::Invalid(
+                        "This run requires creation of a new repository".into(),
+                    ));
+                }
                 if row
                     .repository_id
                     .as_deref()
@@ -3274,6 +3344,67 @@ fn commit_row(tx: &Transaction, row: &mut Row, events: Vec<NewEvent>) -> Result<
     Ok(())
 }
 
+fn required_new_name(tx: &Transaction, row: &Row) -> Result<Option<String>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT name FROM new_repository_targets WHERE run_id=?1",
+            [&row.run_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+// A rename must not silently change the target of an earlier approval.
+// Use the first approval, including for runs saved before this check existed.
+fn approved_name(tx: &Transaction, row: &Row) -> Result<Option<String>, StoreError> {
+    let Some(repo) = &row.repository_id else {
+        return Ok(None);
+    };
+    if let Some(name) = required_new_name(tx, row)? {
+        return Ok(Some(name));
+    }
+    Ok(tx.query_row("SELECT json_extract(request,'$.repositoryName') FROM decisions
+        WHERE run_id=?1 AND status='approved' AND json_extract(request,'$.repositoryId')=?2
+        AND json_extract(request,'$.repositoryName') IS NOT NULL ORDER BY requested_at,rowid LIMIT 1",
+        params![row.run_id, repo], |r| r.get(0)).optional()?)
+}
+
+fn check_target(
+    tx: &Transaction,
+    row: &Row,
+    id: Option<&str>,
+    name: Option<&str>,
+    new: Option<&super::NewRepository>,
+    purpose: Option<&str>,
+) -> Result<(), StoreError> {
+    if let Some(required) = required_new_name(tx, row)? {
+        if row.repository_id.is_none() {
+            if id.is_some()
+                || new.is_some_and(|n| n.name != required)
+                || (purpose == Some("preparation_review") && new.is_none())
+            {
+                return Err(StoreError::Invalid(format!(
+                    "This run requires a NEW empty repository named {required}. Request newRepository with that exact name and no repositoryId. Never reuse an existing repository."
+                )));
+            }
+        } else if new.is_some() || (id.is_some() && id != row.repository_id.as_deref()) {
+            return Err(StoreError::Invalid(format!(
+                "Only the repository {required} created for this run is allowed."
+            )));
+        }
+    }
+    if id.is_some()
+        && id == row.repository_id.as_deref()
+        && let Some(expected) = approved_name(tx, row)?
+        && name != Some(expected.as_str())
+    {
+        return Err(StoreError::Invalid(format!(
+            "Approved repository {expected} now has a different name. Do not write to it. For a new empty target use ‘Starta i nytt tomt repo’."
+        )));
+    }
+    Ok(())
+}
+
 fn unresolved_count(tx: &Transaction, run_id: &str) -> Result<i64, StoreError> {
     Ok(tx.query_row(
         "SELECT COUNT(*) FROM operations WHERE run_id = ?1 AND state IN ('intent','unknown')",
@@ -4246,7 +4377,10 @@ fn validate_plan_decision(
         [&row.run_id],
         |r| r.get(0),
     )?;
-    if writes && existing_pilot && row.repository_id.as_ref() != request.repository_id.as_ref() {
+    if existing_pilot
+        && request.repository_id.is_some()
+        && row.repository_id.as_ref() != request.repository_id.as_ref()
+    {
         return Err(StoreError::Invalid("the existing pilot belongs to a different repository; start a new run for another target".into()));
     }
     // A later preparation review would take the build mandate away, whether answered yes or no.
@@ -4562,6 +4696,8 @@ fn view(tx: &Transaction, row: &Row) -> Result<RunView, StoreError> {
         step: row.step.clone(),
         instruction_version: row.instruction_version.clone(),
         source_manifest_id: row.source_manifest_id.clone(),
+        new_repository_name: required_new_name(tx, row)?,
+        approved_repository_name: approved_name(tx, row)?,
         agent: row.agent.clone(),
         repository_id: row.repository_id.clone(),
         pending_decision: row.pending_decision.clone(),
@@ -4775,6 +4911,14 @@ fn approve(
     note: Option<&str>,
 ) -> Result<Vec<NewEvent>, StoreError> {
     let decision = pending(row, decision_id)?.clone();
+    check_target(
+        tx,
+        row,
+        decision.repository_id.as_deref(),
+        decision.repository_name.as_deref(),
+        decision.new_repository.as_ref(),
+        decision.purpose.as_deref(),
+    )?;
     if row.instruction_version == "ims-plan-v3" {
         let request = DecisionRequest {
             title: decision.title.clone(),
@@ -5173,6 +5317,7 @@ fn fork(
             json_text(&fresh.agent)
         ],
     )?;
+    tx.execute("INSERT INTO new_repository_targets(run_id,name) SELECT ?1,name FROM new_repository_targets WHERE run_id=?2", params![fresh.run_id,row.run_id])?;
     tx.execute("INSERT INTO run_languages (run_id, languages) SELECT ?1, languages FROM run_languages WHERE run_id=?2", params![fresh.run_id, row.run_id])?;
     // What was read and found holds for the same sources.
     if manifest == row.source_manifest_id {

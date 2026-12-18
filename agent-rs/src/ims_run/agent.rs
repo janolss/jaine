@@ -76,6 +76,7 @@ const FACT_BYTES: usize = 800;
 pub(crate) struct AgentContext {
     pub(crate) mission_text: String,
     pub(crate) manifest_summary: String,
+    pub(crate) sources: Vec<super::inventory::SourceEntry>,
     /// Function schemas of the source tools (list, search, read), run without a write gate.
     pub(crate) tools: Vec<Value>,
 }
@@ -213,7 +214,7 @@ fn run_tool_definitions() -> Vec<Value> {
         ),
         f(
             "ims_flow_inventory",
-            "Record the detail flows one source document describes, before the structure is decided. Read the whole document first. A detail flow has its own start and end and a sequence of steps; a section with its own steps, roles or result is its own flow, so one document often holds several. A practice that says in running text how something is done holds a flow too: the work it describes are the steps. For a document that describes no work (requirements or policy statements, a register) give noFlows instead. Leave archived or superseded documents and templates alone unless the register will cite them. The first inventory of a document gives you a fresh context for the next one.",
+            "Record the detail flows one source document describes, before the structure is decided. Read the whole document first. A detail flow has its own start and end and a sequence of steps; a section with its own steps, roles or result is its own flow, so one document often holds several. A practice that says in running text how something is done holds a flow too: the work it describes are the steps. For a document that describes no work (requirements or policy statements, a register) give noFlows instead. Leave archived or superseded documents and templates alone unless the register will cite them. After each new document JAIne supplies the next candidate and offset. Follow inventoryGuidance on each read. Do not fetch the source list again to find the next document.",
             json!({"sourceId": {"type": "string"},
                    "flows": {"type": "array", "items": {"type": "object", "properties": {
                        "id": {"type": "string", "description": "Short and unique in the run."}, "name": {"type": "string"},
@@ -502,10 +503,37 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             return End::Settled;
         }
     }
+    // A user-selected new target must be free before any planning. Check again
+    // when the decision is requested and immediately before creation.
+    if mode != Mode::Reconcile
+        && view.repository_id.is_none()
+        && let Some(name) = &view.new_repository_name
+    {
+        let reason = match provision::named(d.backend, name, d.call_timeout).await {
+            Ok(ids) if ids.is_empty() => None,
+            Ok(_) => Some(format!(
+                "Namnet ”{name}” är upptaget. JAIne använder inte det befintliga repot. Frigör namnet i 2c8 och välj Fortsätt eller starta i ett nytt tomt repo med annat namn."
+            )),
+            Err(_) => Some(format!(
+                "Kunde inte kontrollera om namnet ”{name}” är ledigt i 2c8. Kontrollera anslutningen och välj Fortsätt."
+            )),
+        };
+        if let Some(reason) = reason {
+            let _ = store.block(run_id, epoch, &reason, json!({}));
+            return End::Settled;
+        }
+    }
     // Nothing goes on in a repository that lacks what was decided.
     if mode != Mode::Reconcile
         && let Some(repository) = view.repository_id.as_deref()
     {
+        if let Some(expected) = &view.approved_repository_name
+            && let Err(why) =
+                provision::verify_target(d.backend, repository, expected, d.call_timeout).await
+        {
+            let _ = store.block(run_id, epoch, &why, json!({}));
+            return End::Settled;
+        }
         let checked = match store.decided_languages(run_id) {
             Ok(decided) => {
                 super::languages::verify(d.backend, repository, &decided, d.call_timeout).await
@@ -587,7 +615,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 .filter(|(part, _)| {
                     matches!(
                         *part,
-                        "runState" | "repositoryContext" | "userDecisions" | "phaseInstructions"
+                        "runState"
+                            | "repositoryContext"
+                            | "userDecisions"
+                            | "phaseInstructions"
+                            | "nextSource"
                     )
                 })
                 .cloned()
@@ -1174,9 +1206,22 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 && (args.get("rootModelId").and_then(Value::as_str).is_none()
                     || args.get("repositoryId").and_then(Value::as_str)
                         != view.repository_id.as_deref());
+            let guide_inventory = name == "ims_source_read"
+                && mode != Mode::Reconcile
+                && context::inventory_stage(&current);
             let text: String = if let Some(text) = repeated.clone() {
                 text
             } else if source_tool(&name) {
+                if guide_inventory
+                    && !args.contains_key("offset")
+                    && let Some(id) = args.get("sourceId").and_then(Value::as_str)
+                    && let Ok(progress) = store.source_progress(run_id, id)
+                {
+                    args.insert(
+                        "offset".into(),
+                        json!(if progress.complete { 0 } else { progress.upto }),
+                    );
+                }
                 let (data, project, manifest, tool, a) = (
                     d.data.to_owned(),
                     view.project_id.clone(),
@@ -1189,16 +1234,25 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let read = tokio::task::spawn_blocking(move || {
                     sources.call(&data, &project, &manifest, &tool, a)
                 });
-                tokio::select! {
+                let mut answer = tokio::select! {
                     biased;
                     () = d.job.cancel.cancelled() => return End::Cancelled,
                     result = tokio::time::timeout(d.call_timeout, read) => match result {
+                        // Source pages already have a character limit. Byte truncation
+                        // can cut UTF-8/escaped JSON before its pagination metadata.
+                        Ok(Ok(Ok(text))) if guide_inventory => text,
                         Ok(Ok(Ok(text))) => clip(&text, MAX_TOOL_TEXT),
                         Ok(Ok(Err(why))) => json!({"error": why}).to_string(),
                         Ok(Err(_)) => json!({"error": "the source read failed"}).to_string(),
                         Err(_) => json!({"error": READ_TIMED_OUT}).to_string(),
                     },
+                };
+                if name == "ims_source_read"
+                    && note_progress(store, run_id, &args, &mut answer, guide_inventory).is_err()
+                {
+                    return End::Failed("Hur långt källan lästs kunde inte noteras.".into());
                 }
+                answer
             } else if name.starts_with("ims_") {
                 let result = run_tool(
                     &d,
@@ -1490,12 +1544,6 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     matches.len() as i64,
                 );
             }
-            if name == "ims_source_read"
-                && note_progress(store, run_id, &call.arguments().unwrap_or_default(), &text)
-                    .is_err()
-            {
-                return End::Failed("Hur långt källan lästs kunde inte noteras.".into());
-            }
             if !failed
                 && name == "ims_source_read"
                 && let Ok(read) = serde_json::from_str::<Value>(&text)
@@ -1570,14 +1618,16 @@ fn note_progress(
     store: &Store,
     run_id: &str,
     args: &Map<String, Value>,
-    answer: &str,
+    answer: &mut String,
+    guide: bool,
 ) -> Result<(), super::StoreError> {
     let Some(source) = args.get("sourceId").and_then(Value::as_str) else {
         return Ok(());
     };
     let progress = store.source_progress(run_id, source)?;
-    let read = serde_json::from_str::<Value>(answer).unwrap_or_default();
+    let mut read = serde_json::from_str::<Value>(answer).unwrap_or_default();
     let next = match read["offset"].as_u64() {
+        Some(_) if read["hasMore"] == true && !read["nextOffset"].is_u64() => progress,
         Some(offset) => progress.after(
             offset,
             read["nextOffset"]
@@ -1588,7 +1638,9 @@ fn note_progress(
         // call with bad arguments or one that ran out of time says nothing about the source.
         None => super::inventory::Progress {
             failed: progress.failed
-                || (progress.upto == 0
+                || (!progress.complete
+                    && progress.upto == 0
+                    && args.len() == 2
                     && args.get("offset").and_then(Value::as_u64) == Some(0)
                     && read["error"]
                         .as_str()
@@ -1596,7 +1648,18 @@ fn note_progress(
             ..progress
         },
     };
-    store.set_source_progress(run_id, source, next)
+    store.set_source_progress(run_id, source, next)?;
+    if guide && read["offset"].is_u64() {
+        // The next missing page can be before this one when the model followed a search hit.
+        read["inventoryGuidance"] = if next.complete {
+            json!({"complete":true, "instruction":"The entire source has been read. If inventorying it, record it now with ims_flow_inventory."})
+        } else {
+            json!({"complete":false, "instruction":"Read this page next. Do not call ims_flow_inventory yet.",
+                "ims_source_read":{"sourceId":source,"offset":next.upto}})
+        };
+        *answer = read.to_string();
+    }
+    Ok(())
 }
 
 /// What this request adds to the conversation already logged; from the first message that
@@ -3093,6 +3156,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     result = provision::named(d.backend, &new.name, d.call_timeout) => result?,
                 };
                 if let Some(id) = existing.first() {
+                    if view.new_repository_name.is_some() {
+                        return Err(format!(
+                            "A new empty repository is required. The name {} is taken. Do not reuse the existing repository. Report the name conflict.",
+                            new.name
+                        ));
+                    }
                     return Err(format!(
                         "a repository named {} already exists (id {id}); propose that repositoryId, or another name",
                         new.name

@@ -367,6 +367,17 @@ impl<B: Backend> RunHandle<'_, B> {
                 reason: "The run has no bound repository; ask for a decision first.".into(),
             };
         };
+        if let Some(expected) = &view.approved_repository_name
+            && let Err(reason) = super::provision::verify_target(
+                self.backend,
+                &repository,
+                expected,
+                self.call_timeout,
+            )
+            .await
+        {
+            return Outcome::Refused { reason };
+        }
         if class != ToolClass::Lock {
             let decided = match self.store.decided_languages(self.run_id) {
                 Ok(decided) => decided,
