@@ -3298,6 +3298,52 @@ pub(crate) mod agent_loop {
         .await
     }
 
+    #[tokio::test]
+    async fn finishing_a_build_item_gives_the_next_brief_without_an_extra_round() {
+        let (store, run, epoch) = super::build_items("next-brief");
+        let provider = Provider::new(vec![
+            vec![(
+                "ims_work_item",
+                json!({"action":"finish","modelId":super::MODEL_A}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        run_drive(
+            &store,
+            &Mock::new(Mode::Ok),
+            &provider,
+            &job(&store, &run, epoch, RunMode::Continue),
+        )
+        .await;
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0][1].contains("Active: Alpha"));
+        assert_eq!(requests[1].len(), 2);
+        assert!(requests[1][1].contains("Active: Beta"));
+        assert!(
+            requests[1][1].contains("JAIne started this item and reported it as the current step")
+        );
+        assert!(!requests[1][1].contains("Active: Alpha"));
+        assert_eq!(requests[0][0], requests[1][0]);
+        let schemas = provider.schemas.lock().unwrap();
+        assert_eq!(schemas[0], schemas[1]);
+        assert!(requests[0][0].contains("JAIne reports the active work item automatically"));
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        assert_eq!(
+            events.iter().filter(|e| e.kind == "item.changed").count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(
+                    |e| e.kind == "provider.finished" && e.data["context"]["briefParts"].is_array()
+                )
+                .count(),
+            2
+        );
+    }
+
     struct PilotSources;
     impl Sources for PilotSources {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
@@ -3453,6 +3499,12 @@ pub(crate) mod agent_loop {
         async fn call(&self, tool: &str, args: Value) -> Result<Value, super::BackendError> {
             self.0.lock().unwrap().push(tool.to_owned());
             Ok(match tool {
+                "propose_model_from_text" => {
+                    let check = json!({"title":"Granska", "objectType":"Activity", "pass":true,
+                        "hint":"Use a verb describing the action and an object in every activity title."});
+                    json!({"proposalId":"p", "modelType":"process","title":"Pilot","steps":[],
+                        "namingChecks":[check,check]})
+                }
                 "apply_model_proposal" => {
                     json!({"data":{"modelId":args["modelId"],"placed":[{"title":"Steg"}],"linked":{"usedBy":1}},"methodologyNotes":["allmänt råd"]})
                 }
@@ -3520,6 +3572,7 @@ pub(crate) mod agent_loop {
             )
             .unwrap();
         let provider = Provider::new(vec![
+            vec![("propose_model_from_text", json!({"text":"Granska"}))],
             vec![(
                 "apply_model_proposal",
                 json!({"repositoryId": REPO, "modelId": model, "proposalId": "p"}),
@@ -3528,6 +3581,7 @@ pub(crate) mod agent_loop {
         ]);
         let sources: Arc<dyn Sources> = Arc::new(FakeSources);
         let catalogue = json!([
+            {"type": "function", "function": {"name": "propose_model_from_text", "parameters": {}}, "baseFor": ["model"]},
             {"type": "function", "function": {"name": "apply_model_proposal", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
             {"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
             {"type": "function", "function": {"name": "get_model_properties", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": []},
@@ -3551,9 +3605,20 @@ pub(crate) mod agent_loop {
             calls.iter().any(|c| c == "review_process_model"),
             "{calls:?}"
         );
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        for name in [
+            "propose_model_from_text",
+            "apply_model_proposal",
+            "review_process_model",
+        ] {
+            assert_eq!(calls.iter().filter(|c| *c == name).count(), 1, "{name}");
+        }
         let heard = provider.seen.lock().unwrap().join("\n");
         assert!(
-            heard.contains("\"review\":")
+            heard.contains("passedNamingHintsByObjectType")
+                && heard.contains("Skip ims_record_model")
+                && heard.contains("\"warningCount\":2")
+                && heard.contains("\"review\":")
                 && heard.contains("\"usedBy\":1")
                 && !heard.contains("allmänt råd"),
             "{heard}"
@@ -4012,7 +4077,22 @@ pub(crate) mod agent_loop {
                 events.iter().filter(|e| e.kind == "tools.recovery").count(),
                 usize::from(stuck)
             );
+            let briefs: Vec<_> = events
+                .iter()
+                .filter(|e| {
+                    e.kind == "provider.finished" && e.data["context"]["briefParts"].is_array()
+                })
+                .collect();
+            assert_eq!(briefs.len(), 1 + usize::from(stuck));
             if stuck {
+                assert!(
+                    briefs[1].seq
+                        > events
+                            .iter()
+                            .find(|e| e.kind == "tools.recovery")
+                            .unwrap()
+                            .seq
+                );
                 assert!(
                     events
                         .iter()
@@ -6819,6 +6899,10 @@ fn approve_review(store: &Store, run: &str, pending: &PendingDecision) {
 }
 
 fn assert_ready_for_build_request(store: &Store, run: &str, approved: &str) {
+    request_test_build(store, run, approved, vec![]);
+}
+
+fn request_test_build(store: &Store, run: &str, approved: &str, languages: Vec<String>) {
     let view = store.view(run).unwrap().unwrap();
     assert!(view.mandate.is_none() && view.pending_decision.is_none());
     let hint = context::next_decision(store, &view).unwrap();
@@ -6841,7 +6925,7 @@ fn assert_ready_for_build_request(store: &Store, run: &str, approved: &str) {
         area: None,
         new_repository: None,
         classes: vec![ToolClass::Create, ToolClass::Modify],
-        languages: vec![],
+        languages,
         options: vec![],
     };
     store
@@ -6854,6 +6938,287 @@ fn assert_ready_for_build_request(store: &Store, run: &str, approved: &str) {
         )
         .unwrap();
     assert!(store.mandate(run).unwrap().is_none());
+}
+
+const MODEL_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const MODEL_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+fn build_items(key: &str) -> (Arc<Store>, String, i64) {
+    use store::WorkAction;
+    let (store, run, _, pending) = pilot_review_fixture(key);
+    approve_review(&store, &run, &pending);
+    assert_ready_for_build_request(&store, &run, &pending.decision_id);
+    let waiting = store.view(&run).unwrap().unwrap();
+    let mut approve = cmd("approve-build", waiting.revision, CommandKind::Approve);
+    approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
+    store.command(&run, &approve).unwrap();
+    let epoch = store.current_epoch(&run).unwrap();
+    store
+        .seed_work_items(
+            &run,
+            &[
+                json!({"id":"a","name":"Alpha","level":"L1","kind":"detail"}),
+                json!({"id":"b","name":"Beta","level":"L1","kind":"detail"}),
+            ],
+            None,
+        )
+        .unwrap();
+    store
+        .change_work_item(&run, epoch, WorkAction::Next(None))
+        .unwrap();
+    store
+        .record_model(&run, epoch, MODEL_A, "Alpha", true)
+        .unwrap();
+    store
+        .record_model_review(&run, epoch, MODEL_A, 0, 0)
+        .unwrap();
+    (store, run, epoch)
+}
+
+#[test]
+fn build_transition_checks_review_and_survives_lost_reply() {
+    use store::WorkAction;
+    let (store, run, epoch) = build_items("atomic-finish");
+    store
+        .save_transcript(&run, epoch, "prefix", "old item")
+        .unwrap();
+    let finish = |model, explanation| {
+        store.change_work_item(
+            &run,
+            epoch,
+            WorkAction::Finish {
+                model,
+                explanation,
+                advance: true,
+            },
+        )
+    };
+    assert!(finish("unknown", None).is_err());
+    store
+        .record_model_review(&run, epoch, MODEL_A, 1, 0)
+        .unwrap();
+    assert!(finish(MODEL_A, None).is_err());
+    store
+        .record_model_review(&run, epoch, MODEL_A, 0, 1)
+        .unwrap();
+    assert!(finish(MODEL_A, None).is_err());
+    assert_eq!(
+        store.transcript(&run, "prefix").unwrap().as_deref(),
+        Some("old item")
+    );
+    let change = finish(MODEL_A, Some("The warning is a documented proper name.")).unwrap();
+    assert!(change.restart && change.remaining);
+    assert_eq!(change.active.unwrap().id, "b");
+    assert!(store.transcript(&run, "prefix").unwrap().is_none());
+    assert!(
+        store
+            .view(&run)
+            .unwrap()
+            .unwrap()
+            .step
+            .unwrap()
+            .contains("Beta")
+    );
+    assert!(finish(MODEL_A, Some("The warning is a documented proper name.")).is_err());
+    let resumed = store
+        .change_work_item(&run, epoch, WorkAction::Next(None))
+        .unwrap();
+    assert!(!resumed.restart);
+    assert_eq!(resumed.active.unwrap().id, "b");
+    store
+        .record_model(&run, epoch, MODEL_B, "Beta", true)
+        .unwrap();
+    store
+        .record_model_review(&run, epoch, MODEL_B, 0, 0)
+        .unwrap();
+    let last = finish(MODEL_B, None).unwrap();
+    assert!(!last.remaining && !last.restart && last.active.is_none());
+    assert!(finish(MODEL_B, None).is_err());
+}
+
+#[test]
+fn build_transition_stops_at_worker_and_write_boundaries() {
+    use store::WorkAction;
+    let (store, run, epoch) = build_items("stop-finish");
+    let finish = |epoch| {
+        store.change_work_item(
+            &run,
+            epoch,
+            WorkAction::Finish {
+                model: MODEL_A,
+                explanation: None,
+                advance: true,
+            },
+        )
+    };
+    assert!(finish(epoch - 1).is_err());
+    let op = store
+        .begin_operation(
+            &run,
+            epoch,
+            &store::OpIntent {
+                tool: "create_process_model".into(),
+                class: ToolClass::Create,
+                repository_id: REPO.into(),
+                target: None,
+                args_digest: "d".into(),
+                summary: "create".into(),
+                args: json!({"title":"model"}),
+            },
+        )
+        .unwrap();
+    assert!(finish(epoch).is_err());
+    store
+        .finish_operation(&run, &op, store::OpResult::Unknown, json!({}))
+        .unwrap();
+    assert!(finish(epoch).is_err());
+    assert_eq!(store.active_work_item(&run).unwrap().unwrap().id, "a");
+
+    let (store, run, epoch) = build_items("stopped-finish");
+    store
+        .command(&run, &cmd("stop", 0, CommandKind::Stop))
+        .unwrap();
+    assert!(
+        store
+            .change_work_item(
+                &run,
+                epoch,
+                WorkAction::Finish {
+                    model: MODEL_A,
+                    explanation: None,
+                    advance: true
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(store.active_work_item(&run).unwrap().unwrap().id, "a");
+
+    let (store, run, _, _) = pilot_review_fixture("pending-finish");
+    assert!(
+        store
+            .change_work_item(
+                &run,
+                store.current_epoch(&run).unwrap(),
+                WorkAction::Next(None)
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn multiple_calls_leave_selection_to_the_explicit_next_call() {
+    use store::WorkAction;
+    let (store, run, epoch) = build_items("multiple-finish");
+    let result = store
+        .change_work_item(
+            &run,
+            epoch,
+            WorkAction::Finish {
+                model: MODEL_A,
+                explanation: None,
+                advance: false,
+            },
+        )
+        .unwrap();
+    assert!(result.remaining && !result.restart && result.active.is_none());
+    assert!(store.active_work_item(&run).unwrap().is_none());
+    let next = store
+        .change_work_item(&run, epoch, WorkAction::Next(Some("b")))
+        .unwrap();
+    assert!(next.restart);
+}
+
+#[test]
+fn build_brief_keeps_shared_sections_before_item_state() {
+    let (store, run, _, pending) = pilot_review_fixture("brief-order");
+    let ctx = super::agent::AgentContext {
+        mission_text: "Bygg flöden".into(),
+        sources: vec![],
+        manifest_summary: "Källor".into(),
+        tools: vec![],
+    };
+    let render = |mode, repo: &str| {
+        context::brief(
+            &store,
+            &store.view(&run).unwrap().unwrap(),
+            &ctx,
+            mode,
+            repo,
+        )
+    };
+    let pilot = render(engine::Mode::Fresh, "");
+    assert_eq!(pilot[1].0, "sourceRegistry");
+    assert!(
+        !pilot
+            .iter()
+            .any(|(id, _)| matches!(*id, "repositoryContext" | "workRegister" | "modelRegistry"))
+    );
+    approve_review(&store, &run, &pending);
+    request_test_build(
+        &store,
+        &run,
+        &pending.decision_id,
+        vec!["sv_SE".into(), "en_US".into()],
+    );
+    let waiting = store.view(&run).unwrap().unwrap();
+    let mut approve = cmd("approve-build", waiting.revision, CommandKind::Approve);
+    approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
+    store.command(&run, &approve).unwrap();
+    store
+        .seed_work_items(
+            &run,
+            &[
+                json!({"id":"map","name":"Root","level":"L0","kind":"flow"}),
+                json!({"id":"sales","name":"Sälja","level":"L1","kind":"detail","parent":"map"}),
+            ],
+            None,
+        )
+        .unwrap();
+    let before = render(engine::Mode::Continue, "Repo");
+    store.start_work_item(&run, None).unwrap().unwrap();
+    for (mode, tail) in [
+        (engine::Mode::Fresh, "Start the work."),
+        (engine::Mode::Continue, "Continue from the state above."),
+        (engine::Mode::Reconcile, "# Reconcile first"),
+    ] {
+        let parts = render(mode, "Repo");
+        assert_eq!(parts, render(mode, "Repo"));
+        let ids: Vec<_> = parts.iter().map(|p| p.0).collect();
+        let pos = |id| ids.iter().position(|v| *v == id).unwrap();
+        assert_eq!(
+            &parts[..pos("workRegister")],
+            &before[..pos("workRegister")]
+        );
+        assert_ne!(parts[pos("workRegister")], before[pos("workRegister")]);
+        assert_eq!(pos("decidedLanguages"), 1);
+        assert!(parts[1].1.contains("sv_SE, en_US"));
+        assert!(pos("artifactRegistry") < pos("workRegister"));
+        assert!(pos("workRegister") < pos("sourceRegistry"));
+        assert!(pos("sourceRegistry") < pos("modelRegistry"));
+        assert_eq!(ids.last(), Some(&"phaseInstructions"));
+        assert!(parts.last().unwrap().1.contains(tail));
+        for id in &ids {
+            assert_eq!(ids.iter().filter(|v| *v == id).count(), 1);
+        }
+        let text = context::joined(&parts);
+        for marker in [
+            "# Assignment",
+            "# Sources",
+            "# Run state",
+            "# Target repository",
+            "# Decisions and comments",
+            "# Work plan",
+            "Artifacts (read",
+            "Models recorded:",
+            "- Root (map,",
+            "- Sälja (sales,",
+            "Active: Sälja",
+            "Work on this item only.",
+        ] {
+            assert_eq!(text.matches(marker).count(), 1, "{marker}");
+        }
+        assert!(text.find("- Root (map,") < text.find("- Sälja (sales,"));
+    }
 }
 
 #[test]

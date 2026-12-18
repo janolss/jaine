@@ -169,7 +169,325 @@ pub(super) fn apply_kind_change(
     Ok(())
 }
 
+fn start_work_item(
+    tx: &Transaction,
+    run_id: &str,
+    wanted: Option<&str>,
+) -> Result<Option<WorkItem>, StoreError> {
+    let select = |sql: &str, args: &[&dyn rusqlite::ToSql]| {
+        tx.query_row(
+            &format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 {sql}"),
+            args,
+            item,
+        )
+        .optional()
+    };
+    if let Some(active) = select("AND status='active'", &[&run_id])? {
+        if wanted.is_none_or(|id| id == active.id) {
+            return Ok(Some(active));
+        }
+        return Err(StoreError::Invalid(format!(
+            "{} ({}) is the active item; finish it first",
+            active.name, active.id
+        )));
+    }
+    let next = match wanted {
+        Some(id) => {
+            let found = select("AND item_id=?2", &[&run_id, &id])?
+                .ok_or_else(|| StoreError::Invalid(format!("no item {id} on the work list")))?;
+            if found.status == "done" {
+                return Err(StoreError::Invalid(format!(
+                    "{} is built already",
+                    found.name
+                )));
+            }
+            Some(found)
+        }
+        // Detail flows first; then the overviews, the deepest level first, so that an
+        // overview is built when everything under it exists.
+        None => match select(
+            "AND COALESCE(form,'detail')='detail' AND status='todo' ORDER BY position LIMIT 1",
+            &[&run_id],
+        )? {
+            Some(found) => Some(found),
+            None => match select(
+                "AND status='update' ORDER BY kind DESC, position LIMIT 1",
+                &[&run_id],
+            )? {
+                Some(found) => Some(found),
+                None => select(
+                    "AND status='todo' ORDER BY kind DESC, position LIMIT 1",
+                    &[&run_id],
+                )?,
+            },
+        },
+    };
+    let Some(mut next) = next else {
+        return Ok(None);
+    };
+    tx.execute(
+        "UPDATE work_items SET status='active' WHERE run_id=?1 AND item_id=?2",
+        params![run_id, next.id],
+    )?;
+    next.status = "active".into();
+    Ok(Some(next))
+}
+
+fn finish_work_item(
+    tx: &Transaction,
+    run_id: &str,
+    item_id: &str,
+    model_id: &str,
+) -> Result<WorkItem, StoreError> {
+    let found: WorkItem = tx
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND item_id=?2"),
+            params![run_id, item_id],
+            item,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::Invalid(format!("no item {item_id} on the work list")))?;
+    if found.status != "active" {
+        return Err(StoreError::Invalid(format!(
+            "{} is not the active item",
+            found.name
+        )));
+    }
+    tx.execute(
+        "UPDATE work_items SET status='done', model_id=?3 WHERE run_id=?1 AND item_id=?2",
+        params![run_id, item_id, model_id],
+    )?;
+    if let Some(parent) = &found.parent {
+        tx.execute("UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'", params![run_id, parent])?;
+    }
+    // Also the overviews that show this flow without being its parent.
+    for overview in super::also_shown_in(tx, run_id, item_id)? {
+        tx.execute("UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'", params![run_id, overview])?;
+    }
+    Ok(WorkItem {
+        status: "done".into(),
+        model_id: Some(model_id.into()),
+        ..found
+    })
+}
+
+fn work_review_kind_ok(
+    tx: &Transaction,
+    run_id: &str,
+    item: &WorkItem,
+    model_id: &str,
+) -> Result<(), StoreError> {
+    if !item.is_overview() {
+        return Ok(());
+    }
+
+    let kind: Option<String> = tx
+        .query_row(
+            "SELECT overview_kind FROM model_reviews WHERE run_id=?1 AND model_id=?2",
+            params![run_id, model_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if kind.as_deref() != Some(item.form.as_str()) {
+        return Err(StoreError::Invalid(format!(
+            "{} is a {} in the register ({}). Review it with review_process_model overviewKind \"{}\"{}, then finish the item. If the sources do not support that kind, ask the user to change it with ims_request_decision and kindChange",
+            item.name,
+            item.form_name(),
+            item.form,
+            item.form,
+            if item.form == "flow" {
+                " and detailModelIds"
+            } else {
+                ""
+            }
+        )));
+    }
+    Ok(())
+}
+
+fn work_model_ready(tx: &Transaction, row: &Row, model_id: &str) -> Result<i64, StoreError> {
+    let run_id = &row.run_id;
+    let verified: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)",
+        params![run_id, model_id],
+        |r| r.get(0),
+    )?;
+    if !verified {
+        return Err(StoreError::Invalid(format!(
+            "model {model_id} is not recorded as read back; read it, then record it with ims_record_model"
+        )));
+    }
+    if !current_model_review(tx, row, model_id)? {
+        return Err(StoreError::Invalid(format!(
+            "model {model_id} has no review after its last write; run review_process_model"
+        )));
+    }
+    let (errors, warnings): (i64, i64) = tx.query_row(
+        "SELECT error_count, warning_count FROM model_reviews WHERE run_id=?1 AND model_id=?2",
+        params![run_id, model_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if errors > 0 {
+        return Err(StoreError::Invalid(format!(
+            "model {model_id} has {errors} review error(s); fix them first"
+        )));
+    }
+    Ok(warnings)
+}
+
+pub(crate) enum WorkAction<'a> {
+    Next(Option<&'a str>),
+    Finish {
+        model: &'a str,
+        explanation: Option<&'a str>,
+        advance: bool,
+    },
+}
+
+pub(crate) struct WorkChange {
+    pub(crate) finished: Option<WorkItem>,
+    pub(crate) active: Option<WorkItem>,
+    pub(crate) restart: bool,
+    pub(crate) remaining: bool,
+}
+
+fn item_event(action: &str, work: &WorkItem, done: i64, total: i64) -> NewEvent {
+    let label = if action == "finished" {
+        "Klar:"
+    } else {
+        "Arbetspost:"
+    };
+    ev(
+        "item.changed",
+        Level::Info,
+        format!(
+            "{label} {} ({}, {})",
+            work.name,
+            work.form_name(),
+            work.kind
+        ),
+        json!({"action":action,"itemId":work.id,"level":work.kind,"kind":work.form,"status":work.status,"done":done,"total":total}),
+    )
+}
+
+fn change_work_item(
+    tx: &Transaction,
+    row: &mut Row,
+    action: WorkAction<'_>,
+) -> Result<(WorkChange, Vec<NewEvent>), StoreError> {
+    let run_id = row.run_id.as_str();
+
+    if row.pending_decision.is_some() || unresolved_count(tx, run_id)? != 0 {
+        return Err(StoreError::Invalid(
+            "settle pending decisions and writes before changing work items".into(),
+        ));
+    }
+    let previous = tx
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND status='active'"),
+            [run_id],
+            item,
+        )
+        .optional()?;
+    let (finished, active) = match action {
+        WorkAction::Next(wanted) => (None, start_work_item(tx, run_id, wanted)?),
+        WorkAction::Finish {
+            model,
+            explanation,
+            advance,
+        } => {
+            let current = previous
+                .as_ref()
+                .ok_or_else(|| StoreError::Invalid("no item is active".into()))?;
+            // A replay of finish must never attach the previous model to the new item.
+            let used: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_items WHERE run_id=?1 AND model_id=?2 AND item_id!=?3)",
+                params![run_id, model, current.id], |r| r.get(0),
+            )?;
+            if used {
+                return Err(StoreError::Invalid(
+                    "this model already belongs to another work item".into(),
+                ));
+            }
+            let warnings = work_model_ready(tx, row, model)?;
+            work_review_kind_ok(tx, run_id, current, model)?;
+            if warnings > 0 && explanation.is_none_or(|t| t.trim().len() < 20) {
+                return Err(StoreError::Invalid(format!(
+                    "the review of model {model} has {warnings} warning(s). Fix each one, or finish again with warningsExplanation that says per warning why it stays."
+                )));
+            }
+            let finished = finish_work_item(tx, run_id, &current.id, model)?;
+            let automatic = advance
+                && row
+                    .mandate
+                    .as_ref()
+                    .is_some_and(|m| !m.revision_only && m.area.is_none());
+            let next = if automatic {
+                start_work_item(tx, run_id, None)?
+            } else {
+                None
+            };
+            (Some(finished), next)
+        }
+    };
+    let (done, total): (i64, i64) = tx.query_row(
+        "SELECT COUNT(CASE WHEN status='done' THEN 1 END),COUNT(*) FROM work_items WHERE run_id=?1",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let restart = active
+        .as_ref()
+        .is_some_and(|next| previous.as_ref().is_none_or(|old| old.id != next.id));
+    let mut events = Vec::new();
+    if let Some(done_item) = &finished {
+        events.push(item_event("finished", done_item, done, total));
+    }
+    if restart || finished.is_some() {
+        let step = if let Some(next) = &active {
+            events.push(item_event("started", next, done, total));
+            format!("Bygger {} ({}, {})", next.name, next.kind, next.form_name())
+        } else if done == total {
+            "Arbetslistan klar".to_owned()
+        } else {
+            format!("{done} av {total} arbetsposter klara")
+        };
+        let step = clip(&step, 200);
+        row.step = Some(step.clone());
+        events.push(ev(
+            "step.changed",
+            Level::Info,
+            step.clone(),
+            json!({"step":step}),
+        ));
+        // A crash before the new brief is saved must not resume the old item.
+        tx.execute("DELETE FROM transcripts WHERE run_id=?1", [run_id])?;
+    }
+    Ok((
+        WorkChange {
+            finished,
+            active,
+            restart,
+            remaining: done < total,
+        },
+        events,
+    ))
+}
 impl Store {
+    /// A finish is explicit. Only the subsequent selection can be automatic.
+    /// Commit the review checks, progress, next selection and transcript boundary together.
+    pub(crate) fn change_work_item(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        action: WorkAction<'_>,
+    ) -> Result<WorkChange, StoreError> {
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            change_work_item(tx, row, action)
+        })
+        .map(|(change, _)| change)
+    }
+
     /// Adds the register's processes that are not on the list yet. `built` is the pilot's
     /// process and model, which are done already.
     pub(crate) fn seed_work_items(
@@ -217,70 +535,25 @@ impl Store {
 
     /// The item the run works on. Without `wanted`: the active one, else the next level 1
     /// process, else an overview that needs work. None when everything is done.
+    #[cfg(test)]
     pub(crate) fn start_work_item(
         &self,
         run_id: &str,
         wanted: Option<&str>,
     ) -> Result<Option<WorkItem>, StoreError> {
-        self.tx(|tx| {
-            let select = |sql: &str, args: &[&dyn rusqlite::ToSql]| tx.query_row(&format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 {sql}"), args, item).optional();
-            if let Some(active) = select("AND status='active'", &[&run_id])? {
-                if wanted.is_none_or(|id| id == active.id) {
-                    return Ok(Some(active));
-                }
-                return Err(StoreError::Invalid(format!("{} ({}) is the active item; finish it first", active.name, active.id)));
-            }
-            let next = match wanted {
-                Some(id) => {
-                    let found = select("AND item_id=?2", &[&run_id, &id])?.ok_or_else(|| StoreError::Invalid(format!("no item {id} on the work list")))?;
-                    if found.status == "done" {
-                        return Err(StoreError::Invalid(format!("{} is built already", found.name)));
-                    }
-                    Some(found)
-                }
-                // Detail flows first; then the overviews, the deepest level first, so that an
-                // overview is built when everything under it exists.
-                None => match select("AND COALESCE(form,'detail')='detail' AND status='todo' ORDER BY position LIMIT 1", &[&run_id])? {
-                    Some(found) => Some(found),
-                    None => match select("AND status='update' ORDER BY kind DESC, position LIMIT 1", &[&run_id])? {
-                        Some(found) => Some(found),
-                        None => select("AND status='todo' ORDER BY kind DESC, position LIMIT 1", &[&run_id])?,
-                    },
-                },
-            };
-            let Some(mut next) = next else { return Ok(None) };
-            tx.execute("UPDATE work_items SET status='active' WHERE run_id=?1 AND item_id=?2", params![run_id, next.id])?;
-            next.status = "active".into();
-            Ok(Some(next))
-        })
+        self.tx(|tx| start_work_item(tx, run_id, wanted))
     }
 
     /// Marks the active item done with its model. An overview built earlier needs work again
     /// when one of its processes is finished afterwards.
+    #[cfg(test)]
     pub(crate) fn finish_work_item(
         &self,
         run_id: &str,
         item_id: &str,
         model_id: &str,
     ) -> Result<WorkItem, StoreError> {
-        self.tx(|tx| {
-            let found: WorkItem = tx
-                .query_row(&format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND item_id=?2"), params![run_id, item_id], item)
-                .optional()?
-                .ok_or_else(|| StoreError::Invalid(format!("no item {item_id} on the work list")))?;
-            if found.status != "active" {
-                return Err(StoreError::Invalid(format!("{} is not the active item", found.name)));
-            }
-            tx.execute("UPDATE work_items SET status='done', model_id=?3 WHERE run_id=?1 AND item_id=?2", params![run_id, item_id, model_id])?;
-            if let Some(parent) = &found.parent {
-                tx.execute("UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'", params![run_id, parent])?;
-            }
-            // Also the overviews that show this flow without being its parent.
-            for overview in super::also_shown_in(tx, run_id, item_id)? {
-                tx.execute("UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'", params![run_id, overview])?;
-            }
-            Ok(WorkItem { status: "done".into(), model_id: Some(model_id.into()), ..found })
-        })
+        self.tx(|tx| finish_work_item(tx, run_id, item_id, model_id))
     }
 
     /// The latest review of every model the run has recorded: model, errors, warnings. None
@@ -307,46 +580,14 @@ impl Store {
 
     /// Whether an overview was reviewed as what the register says it is (a flow map or a
     /// grouped overview), so that it is built and checked against the same kind.
+    #[cfg(test)]
     pub(crate) fn work_review_kind_ok(
         &self,
         run_id: &str,
         item: &WorkItem,
         model_id: &str,
     ) -> Result<(), StoreError> {
-        if !item.is_overview() {
-            return Ok(());
-        }
-        self.tx(|tx| {
-            let kind: Option<String> = tx.query_row("SELECT overview_kind FROM model_reviews WHERE run_id=?1 AND model_id=?2", params![run_id, model_id], |r| r.get(0)).optional()?.flatten();
-            if kind.as_deref() != Some(item.form.as_str()) {
-                return Err(StoreError::Invalid(format!(
-                    "{} is a {} in the register ({}). Review it with review_process_model overviewKind \"{}\"{}, then finish the item. If the sources do not support that kind, ask the user to change it with ims_request_decision and kindChange",
-                    item.name, item.form_name(), item.form, item.form,
-                    if item.form == "flow" { " and detailModelIds" } else { "" }
-                )));
-            }
-            Ok(())
-        })
-    }
-
-    /// Whether this model may close an item: read back, and its latest review (after the
-    /// last write) found no errors.
-    pub(crate) fn work_model_ready(&self, run_id: &str, model_id: &str) -> Result<(), StoreError> {
-        self.tx(|tx| {
-            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
-            let verified: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)", params![run_id, model_id], |r| r.get(0))?;
-            if !verified {
-                return Err(StoreError::Invalid(format!("model {model_id} is not recorded as read back; read it, then record it with ims_record_model")));
-            }
-            if !current_model_review(tx, &row, model_id)? {
-                return Err(StoreError::Invalid(format!("model {model_id} has no review after its last write; run review_process_model")));
-            }
-            let errors: i64 = tx.query_row("SELECT error_count FROM model_reviews WHERE run_id=?1 AND model_id=?2", params![run_id, model_id], |r| r.get(0))?;
-            if errors > 0 {
-                return Err(StoreError::Invalid(format!("model {model_id} has {errors} review error(s); fix them first")));
-            }
-            Ok(())
-        })
+        self.tx(|tx| work_review_kind_ok(tx, run_id, item, model_id))
     }
 }
 

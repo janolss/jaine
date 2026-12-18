@@ -138,7 +138,7 @@ When a request would not fit, JAIne removes earlier reasoning, then replaces old
 
 ### What a request holds
 
-The system message is made of the run's rules, the IMS work plan and modelM8's method for the phase (`context.systemParts` in a worker's first request). The work brief is written once when a worker starts (`context.briefParts`); later changes are added as messages. A worker whose system message and tools equal the previous one's continues that conversation (`workerContextReason: continuedConversation`).
+The system message is made of the run's rules, the IMS work plan and modelM8's method for the phase (`context.systemParts` in a worker's first request). A fresh work brief is measured in `context.briefParts` on its first request, including after a tool-loop recovery or a tool-triggered context restart. The measurements cover the brief itself and exclude any appended restart notice and sibling tool results. A resumed conversation has no fresh brief. During the approved build, shared assignment, language, decision, plan, artifact, repository and register sections precede item-specific sources and state. Register order is preserved. Recorded models are separate from artifacts, and phase instructions end the brief. A worker whose system message and tools equal the previous one's continues that conversation (`workerContextReason: continuedConversation`).
 
 IMS says which kinds of 2c8 work a phase does (`explore` and `design` before a write mandate; `model`, `documents`, `review` and, until a pilot is approved, `scoped` with one). modelM8 decides what they need: its `activity-index` topic gives the instruction blocks, method topics and repository reads, and `_meta["modelm8/baseFor"]` on its tools the ones loaded from the start. The agent loads others with `ims_activate_tools`. modelM8 4.0.0, the release JAIne is locked to, provides both; with a modelM8 that has neither, every tool and all of the method are given.
 
@@ -199,3 +199,29 @@ These events are in the run's event log next to `provider.finished` and `tool.co
 ## Codex messages
 
 During full logging, every message Codex's app-server sends is written as `codex.message` with its values, including the `turn/completed` message and its error when a turn does not complete. Streaming deltas are skipped unless the full log is on. JAIne's own error text for the user is unchanged.
+
+## Prefill by request history and preceding tools
+
+From `agent-rs`, run the following against an existing local IMS database. Use the complete run ID and inclusive event sequence bounds. Omit `--db` for the default location.
+
+```sh
+python3 scripts/ims_prefill.py RUN_ID --db /path/to/ims-runs.sqlite3 --start 100 --end 900
+```
+
+The read-only JSON report counts terminal outcomes, missing usage and completed calls carrying brief measurements. Totals include completed calls with valid input, cached input and prefill duration. Wall times are in milliseconds. Cache fraction is weighted by input tokens. Zero cached tokens take precedence over prompt changes. A changed request may reflect settings or tools. Append classification uses message-level comparisons, not the runner's rendered tokens.
+
+Each measured call is charged once to the ordered combination of tools completed since the preceding terminal event within the window. This association does not establish causality. For append calls with a measured predecessor, estimated overlap sums the positive difference between previous input tokens and current cached tokens. This estimate includes potential template changes and cache checkpoint effects. Compare against runner logs before drawing conclusions. A longer shared brief prefix alone does not demonstrate a speedup.
+
+### Compact IMS read results
+
+Outside reconciliation, IMS plan v3 can factor repeated values in the messages sent to the model. In a text proposal, `passedNamingHintsByObjectType` holds the common hint for passing naming checks of each object type. Failed checks keep their individual hints. Apply using the original proposal ID. In a direct, successful model review with no errors or warnings and a passing language check, `sharedFieldsForAllFindings` applies to every informational finding. Each message, title and vertex reference remains in its row. No additional read is needed to reconstruct the fields. The original tool response still drives verification and recording. Combined write and review responses stay unchanged.
+
+To measure these formatters offline, set `IMS_CAPTURE_DIR` to a private local directory with numbered Ollama chat requests such as `00001.req.json`. Set `IMS_CAPTURE_FIRST` and `IMS_CAPTURE_LAST` to inclusive decimal indices, then run the following command from `agent-rs`.
+
+```sh
+cargo test --locked measure_captured_read_views -- --ignored --nocapture
+```
+
+The test considers trailing tool messages, verifies that expanding every changed JSON value recovers the original, and reports aggregate UTF-8 bytes. It assumes the review target is correct and does not consult the live run's language policy. It measures the potential reduction in tool content, excluding serialization overhead and repeated history. It cannot establish runtime savings.
+
+When a matched review reads back a model created in this run and the server successfully saves its verified registration, JAIne confirms the registration in the direct review (`jaineRegistration`) or the combined write and review message. The notice is omitted if it would crowd out review content. This only avoids a redundant `ims_record_model` request. The registration is independent of whether the review passed. Warnings, required corrections and work item completion checks still apply.

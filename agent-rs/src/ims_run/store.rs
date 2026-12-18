@@ -20,7 +20,7 @@ mod schema;
 use reads::{load, view};
 use schema::{SCHEMA, migrate};
 mod work;
-pub(crate) use work::WorkItem;
+pub(crate) use work::{WorkAction, WorkItem};
 
 pub(crate) const DB_NAME: &str = "ims-runs.sqlite3";
 

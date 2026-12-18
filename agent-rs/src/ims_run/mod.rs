@@ -9,6 +9,7 @@
 
 pub(crate) mod agent;
 mod budget;
+mod compact;
 pub(crate) mod context;
 pub(crate) mod engine;
 pub(crate) mod gate;

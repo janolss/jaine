@@ -217,7 +217,7 @@ fn run_tool_definitions() -> Vec<Value> {
     vec![
         f(
             "ims_report_step",
-            "Report what you are working on now (short label, shown to the user).",
+            "Report progress that the run state does not show already (short label, shown to the user). JAIne reports work item changes itself.",
             json!({"step": {"type": "string"}}),
             &["step"],
         ),
@@ -650,7 +650,6 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     };
     context::seed_work(store, &view);
     let brief = context::brief(store, &view, &ctx, mode, &repository);
-    let brief_parts = context::measures(&brief);
     let mut state = context::State::of(&view).with_next(context::next_decision(store, &view));
     // The same start as the last worker's: its conversation goes on instead of a new brief.
     let prefix = super::store::digest(&format!("{system}{}", tools.schemas()));
@@ -660,6 +659,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         .and_then(|saved| serde_json::from_str::<Vec<Message>>(&saved).ok())
         .filter(|saved| saved.len() > 1);
     let continued = history.is_some();
+    let mut pending_brief = Some(if continued {
+        Value::Null
+    } else {
+        context::measures(&brief)
+    });
     let mut messages = match history {
         Some(mut messages) => {
             drop_unanswered(&mut messages);
@@ -669,6 +673,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     matches!(
                         *part,
                         "runState"
+                            | "decidedLanguages"
                             | "repositoryContext"
                             | "userDecisions"
                             | "phaseInstructions"
@@ -804,6 +809,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     mode = Mode::Continue;
                 }
                 let brief = context::brief(store, &current, &ctx, mode, &repository);
+                pending_brief = Some(context::measures(&brief));
                 let text = format!(
                     "{}\n\n{instruction} Resume from this saved state. Do not repeat writes. Check recent results first if needed.",
                     context::joined(&brief)
@@ -1006,11 +1012,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         }
         if round == 1 {
             context["systemParts"] = system_parts.clone();
-            context["briefParts"] = if continued {
-                Value::Null
-            } else {
-                brief_parts.clone()
-            };
+        }
+        if let Some(parts) = pending_brief.take() {
+            context["briefParts"] = parts;
         }
         context["workerContextReason"] = json!((round == 1).then_some(match d.job.mode {
             Mode::Fresh => "newRun",
@@ -1152,6 +1156,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         // The call that asks for a fresh context, and what every other call of the answer got.
         let mut restart: Option<(String, String)> = None;
         let mut others: Vec<String> = Vec::new();
+        let single_call = calls.len() == 1;
         for call in calls {
             // A call that was sent is always awaited; only between calls may the run end.
             if d.job.cancel.is_cancelled() {
@@ -1468,6 +1473,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     review_errors.values().filter(|n| **n > 0).count(),
                     &mut settled,
                     &mut reconcile_reads,
+                    single_call,
                 )
                 .await;
                 match result {
@@ -1542,6 +1548,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 } else {
                     execute.await
                 };
+                let mut model_recorded = false;
                 match (&outcome, class) {
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
                         wrote_since_read = false;
@@ -1559,8 +1566,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 result,
                                 review_target.as_deref(),
                             ) {
-                                Ok(Some((model, errors))) => {
-                                    review_errors.insert(model, errors);
+                                Ok(Some(saved)) => {
+                                    model_recorded = saved.recorded;
+                                    review_errors.insert(saved.model, saved.errors);
                                 }
                                 Ok(None) => {}
                                 Err(why) => {
@@ -1687,8 +1695,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             return End::Failed("De valda verktygen kunde inte sparas.".into());
                         }
                         match record_review(store, &view, mode, epoch, &review, Some(&model)) {
-                            Ok(Some((model, errors))) => {
-                                review_errors.insert(model, errors);
+                            Ok(Some(saved)) => {
+                                model_recorded = saved.recorded;
+                                review_errors.insert(saved.model, saved.errors);
                             }
                             Ok(None) => {}
                             Err(why) => {
@@ -1698,11 +1707,34 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         }
                         wrote_since_read = false;
                         reads_since_write.push_str(&review.to_string());
-                        clip(&written_and_reviewed(written, &review), MAX_TOOL_TEXT)
+                        let mut text = written_and_reviewed(written, &review);
+                        if model_recorded && text.len() + 1 + RECORDED.len() <= MAX_TOOL_TEXT {
+                            text.push(' ');
+                            text.push_str(RECORDED);
+                        }
+                        clip(&text, MAX_TOOL_TEXT)
                     }
                     None => match &outcome {
                         Outcome::Done { result, .. } if name == "review_process_model" => {
-                            clip(&review_for_model(result).to_string(), MAX_TOOL_TEXT)
+                            let mut presented = review_for_model(result);
+                            if presented.to_string().len() <= MAX_TOOL_TEXT
+                                && view.instruction_version == "ims-plan-v3"
+                                && mode != Mode::Reconcile
+                                && let Some(target) = review_target.as_deref()
+                                && checked_languages(store, run_id, result)
+                            {
+                                super::compact::review(&mut presented, target);
+                            }
+                            review_message(presented, model_recorded)
+                        }
+                        Outcome::Done { result, .. }
+                            if name == "propose_model_from_text"
+                                && view.instruction_version == "ims-plan-v3"
+                                && mode != Mode::Reconcile =>
+                        {
+                            super::compact::proposal(result)
+                                .filter(|text| text.len() <= MAX_TOOL_TEXT)
+                                .unwrap_or_else(|| clip(&outcome.for_model(&name), MAX_TOOL_TEXT))
                         }
                         _ => clip(&outcome.for_model(&name), MAX_TOOL_TEXT),
                     },
@@ -1801,9 +1833,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             && let Ok(Some(fresh)) = store.view(run_id)
         {
             let brief = context::brief(store, &fresh, &ctx, mode, &repository);
+            pending_brief = Some(context::measures(&brief));
             let system = messages[0].clone();
             let done = if tool == "ims_work_item" {
-                "JAIne started this item"
+                "JAIne started this item and reported it as the current step"
             } else {
                 "JAIne saved the inventory of one source"
             };
@@ -2423,6 +2456,15 @@ fn checked_languages(store: &Store, run_id: &str, result: &Value) -> bool {
     })
 }
 
+struct SavedReview {
+    model: String,
+    errors: i64,
+    recorded: bool,
+}
+
+const RECORDED: &str =
+    "JAIne recorded this model from read-back. Skip ims_record_model. Review findings still apply.";
+
 /// Saves what a review of the target model showed: findings, translations and, for a model
 /// this run made, that it was read back. Returns the model and its error count.
 fn record_review(
@@ -2432,7 +2474,8 @@ fn record_review(
     epoch: i64,
     result: &Value,
     target: Option<&str>,
-) -> Result<Option<(String, i64)>, &'static str> {
+) -> Result<Option<SavedReview>, &'static str> {
+    let mut recorded = false;
     let run_id = view.run_id.as_str();
     let Some((model, errors, warnings)) =
         review_errors_of(result).filter(|(model, ..)| target == Some(model.as_str()))
@@ -2463,9 +2506,14 @@ fn record_review(
                 .map_err(
                     |_| "Modellen kunde inte registreras; granska den igen efter återupptagning.",
                 )?;
+            recorded = true;
         }
     }
-    Ok(Some((model, errors)))
+    Ok(Some(SavedReview {
+        model,
+        errors,
+        recorded,
+    }))
 }
 
 /// Loads what is needed to correct a review's findings, so that the agent does not have to
@@ -2627,6 +2675,33 @@ fn review_for_model(review: &Value) -> Value {
     review
 }
 
+fn review_message(mut view: Value, recorded: bool) -> String {
+    let text = view.to_string();
+    if recorded
+        && text.len() < MAX_TOOL_TEXT
+        && let Some(object) = view.as_object_mut()
+        && !object.contains_key("jaineRegistration")
+    {
+        object.insert("jaineRegistration".into(), json!(RECORDED));
+        let annotated = view.to_string();
+        if annotated.len() <= MAX_TOOL_TEXT {
+            return annotated;
+        }
+    }
+    clip(&text, MAX_TOOL_TEXT)
+}
+
+#[test]
+fn registration_notice_requires_a_saved_model_and_room_for_the_entire_review() {
+    let review = json!({"modelId":"m","summary":{"warningCount":1}});
+    assert_eq!(review_message(review.clone(), false), review.to_string());
+    let shown: Value = serde_json::from_str(&review_message(review, true)).unwrap();
+    assert_eq!(shown["jaineRegistration"], RECORDED);
+    assert_eq!(shown["summary"]["warningCount"], 1);
+    let large = json!({"findings":"a".repeat(MAX_TOOL_TEXT-32)});
+    assert_eq!(review_message(large.clone(), true), large.to_string());
+}
+
 /// The write's result and its review in one answer, without the general advice both carry.
 /// The placed symbols are long and needed least, so they come last.
 fn written_and_reviewed(written: &Value, review: &Value) -> String {
@@ -2719,6 +2794,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
     models_with_open_errors: usize,
     settled: &mut bool,
     reconcile_reads: &mut usize,
+    single_call: bool,
 ) -> Result<String, String> {
     let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
     let text = |key: &str| {
@@ -2933,46 +3009,31 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             }
             context::seed_work(store, &view);
             let shown = |item: &super::store::WorkItem| json!({"id": item.id, "name": item.name, "level": item.kind, "kind": item.form, "parent": item.parent, "band": item.band, "status": item.status, "modelId": item.model_id});
-            let changed = |what: &str,
-                           item: &super::store::WorkItem,
-                           items: &[super::store::WorkItem]| {
-                let _ = store.activity(run_id, epoch, "item.changed", &format!("{} {} ({}, {})", if what == "finished" { "Klar:" } else { "Arbetspost:" }, item.name, item.form_name(), item.kind), json!({"action": what, "itemId": item.id, "level": item.kind, "kind": item.form, "status": item.status,
-                    "done": items.iter().filter(|i| i.status == "done").count(), "total": items.len()}));
+            use super::store::WorkAction;
+            let action=match need("action")? {
+                "list" => return Ok(json!({"workItems": store.work_items(run_id).map_err(err)?.iter().map(shown).collect::<Vec<_>>()}).to_string()),
+                "next" => WorkAction::Next(text("itemId")),
+                "finish" => WorkAction::Finish{model:need("modelId")?,explanation:text("warningsExplanation"),advance:single_call && mode != Mode::Reconcile},
+                other => return Err(format!("\"{other}\" is not an action; use next, finish or list")),
             };
-            match need("action")? {
-                "list" => Ok(json!({"workItems": store.work_items(run_id).map_err(err)?.iter().map(shown).collect::<Vec<_>>()}).to_string()),
-                "next" => {
-                    let was_active = store.active_work_item(run_id).map_err(err)?.map(|item| item.id);
-                    match store.start_work_item(run_id, text("itemId")).map_err(err)? {
-                        Some(item) => {
-                            let restart = was_active.as_deref() != Some(item.id.as_str());
-                            if restart {
-                                changed("started", &item, &store.work_items(run_id).map_err(err)?);
-                            }
-                            Ok(json!({"active": shown(&item), "contextRestart": restart}).to_string())
-                        }
-                        None => {
-                            let _ = register_build_evidence(store, run_id, epoch);
-                            Ok(json!({"status": "all_items_done", "note": "Every item on the work list is done. Continue with consolidation and the checks of the plan. JAIne has registered the build evidence, and the review evidence when no model has errors."}).to_string())
-                        }
-                    }
-                }
-                "finish" => {
-                    let active = store.active_work_item(run_id).map_err(err)?.ok_or("no item is active")?;
-                    let model = need("modelId")?;
-                    store.work_model_ready(run_id, model).map_err(err)?;
-                    store.work_review_kind_ok(run_id, &active, model).map_err(err)?;
-                    let warnings = store.model_review_counts(run_id).map_err(err)?.unwrap_or_default().iter().find(|(id, _, _)| id == model).map_or(0, |(_, _, w)| *w);
-                    if warnings > 0 && text("warningsExplanation").is_none_or(|t| t.trim().len() < 20) {
-                        return Err(format!("the review of model {model} has {warnings} warning(s). Fix each one, or finish again with warningsExplanation that says per warning why it stays."));
-                    }
-                    let done = store.finish_work_item(run_id, &active.id, model).map_err(err)?;
-                    changed("finished", &done, &store.work_items(run_id).map_err(err)?);
-                    let _ = register_build_evidence(store, run_id, epoch);
-                    Ok(json!({"finished": shown(&done), "note": "Call ims_work_item next for the following item."}).to_string())
-                }
-                other => Err(format!("\"{other}\" is not an action; use next, finish or list")),
+            let change = store.change_work_item(run_id, epoch, action).map_err(err)?;
+            let mut result = json!({});
+            if let Some(done) = &change.finished {
+                result["finished"] = shown(done);
             }
+            if let Some(active) = &change.active {
+                result["active"] = shown(active);
+                result["contextRestart"] = json!(change.restart);
+            } else if change.remaining {
+                result["note"] = json!("Call ims_work_item next for the following item.");
+            } else {
+                result["status"] = json!("all_items_done");
+                result["note"] = json!(
+                    "Every item on the work list is done. Continue with consolidation and the checks of the plan."
+                );
+                let _ = register_build_evidence(store, run_id, epoch);
+            }
+            Ok(result.to_string())
         }
         "ims_information_need" => {
             let action = need("action")?;
