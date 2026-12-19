@@ -275,7 +275,7 @@ fn run_tool_definitions() -> Vec<Value> {
         ),
         f(
             "ims_work_item",
-            "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and its latest review has no errors. list shows every item. Work on the active item only.",
+            "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and has a review_process_model with no errors after the item's last write; titles and document links count as writes. Write them first, then review, then finish. list shows every item. Work on the active item only.",
             json!({"action": {"type": "string", "enum": ["next", "finish", "list"]},
                    "itemId": {"type": "string", "description": "next only: start this item instead of the next in order."},
                    "modelId": {"type": "string", "description": "finish only: the model built for the active item."},
