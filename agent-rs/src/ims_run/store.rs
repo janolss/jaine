@@ -437,7 +437,6 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn delivery_missing(&self, run_id: &str) -> Vec<String> {
         self.tx(|tx| {
             let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
@@ -1903,10 +1902,32 @@ impl Store {
                 .filter_map(|r| r.artifact)
                 .collect());
         }
-        Err(StoreError::Invalid(format!(
-            "current evidence is required for {}: save an artifact for each and record it with ims_record_plan_item",
-            missing.join(", ")
-        )))
+        // The build and review evidence of a work list are JAIne's: asking the agent to save them
+        // sent it the wrong way.
+        let worklist = self
+            .work_items(run_id)
+            .is_ok_and(|items| !items.is_empty());
+        let (own, agent): (Vec<&Requirement>, Vec<&Requirement>) = requirements
+            .iter()
+            .filter(|r| r.status != "satisfied")
+            .partition(|r| worklist && matches!(r.id.as_str(), "build" | "review"));
+        let describe = |r: &Requirement| {
+            if r.status == "stale" { format!("{} (its artifact has a newer version)", r.id) } else { format!("{} (not recorded)", r.id) }
+        };
+        let mut parts = Vec::new();
+        if !agent.is_empty() {
+            parts.push(format!(
+                "current evidence is required for {}: save an artifact for each and record it with ims_record_plan_item",
+                agent.iter().map(|r| describe(r)).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !own.is_empty() {
+            parts.push(format!(
+                "JAIne writes the {} evidence itself from the work list and the stored reviews once every work item is done and no model has review errors; do not save it yourself. Finish the work list and fix the review errors (a model with errors that stay: save review yourself and explain each)",
+                own.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(" and ")
+            ));
+        }
+        Err(StoreError::Invalid(parts.join(". ")))
     }
 
     /// Records evidence JAIne has verified itself, under the plan item it belongs to. The same
@@ -3467,12 +3488,30 @@ fn missing_delivery_checks(tx: &Transaction, row: &Row) -> Result<Vec<String>, S
     if !current("navigation_reviews", "")? {
         missing.push("read the current navigation tree from the root model".into());
     }
+    let entries = register_entry_count(tx, row);
+    let every_entry = entries.map_or("every register entry".to_owned(), |n| format!("all {n} register entries"));
     if !current("coverage_reviews", "")? {
-        missing.push(
-            "run verify_process_coverage for the approved register and navigation root".into(),
-        );
+        missing.push(format!(
+            "run verify_process_coverage from the navigation root with {every_entry} as expected (every level: L0, L1 and L2)"
+        ));
+    } else if let Some(n) = entries {
+        let covered: i64 = tx.query_row(&format!("SELECT expected_count FROM coverage_reviews WHERE run_id=?1 AND write_seq={LAST_WRITE}"), [&row.run_id], |r| r.get(0))?;
+        if covered != n as i64 {
+            missing.push(format!(
+                "run verify_process_coverage again with all {n} register entries as expected (every level: L0, L1 and L2); the last run had {covered}"
+            ));
+        }
     }
     Ok(missing)
+}
+
+/// How many entries the delivery's process coverage must have: every process of the register
+/// and of approved splits. None when the register cannot be read.
+fn register_entry_count(tx: &Transaction, row: &Row) -> Option<usize> {
+    let register = plan_artifact_json(tx, row, "register").ok()?;
+    let registered = register.get("processes")?.as_array()?.clone();
+    let history = decisions_of(tx, &row.run_id).ok()?;
+    Some(super::register::with_approved_changes(registered, &history).len())
 }
 
 fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreError> {
@@ -3665,7 +3704,7 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             ));
         }
         if !navigation_model_covered(&reachable, &exceptions, model) {
-            problems.push(format!("process {id} is not reachable from the navigation root; document justified exceptions in the review artifact as navigationExceptions entries with modelId and reason"));
+            problems.push(format!("process {id} is not reachable from the navigation root; if it is to stay unreachable, save an artifact with navigationExceptions [{{modelId, reason}}] and record it as review with ims_record_plan_item; JAIne keeps those exceptions in its review evidence"));
         }
         let verified: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)",
@@ -3697,13 +3736,19 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             r.get::<_, Option<i64>>(3)?,
         ))
     })?;
-    for result in rows {
-        let (model, verified, errors, warnings) = result?;
-        if !navigation_model_covered(&reachable, &exceptions, &model) {
-            return Err(StoreError::Invalid(format!(
-                "model {model} is not reachable; document justified exceptions in the review artifact as navigationExceptions entries with modelId and reason"
-            )));
-        }
+    let rows: Vec<(String, bool, Option<i64>, Option<i64>)> = rows.collect::<Result<_, _>>()?;
+    let unreachable: Vec<&str> = rows
+        .iter()
+        .map(|(model, ..)| model.as_str())
+        .filter(|model| !navigation_model_covered(&reachable, &exceptions, model))
+        .collect();
+    if !unreachable.is_empty() {
+        return Err(StoreError::Invalid(format!(
+            "these models are not reachable from the navigation root: {}. Link each into the navigation, or, if it is to stay unreachable, save an artifact with navigationExceptions [{{modelId, reason}}] for each and record it as review with ims_record_plan_item; JAIne keeps those exceptions in its review evidence",
+            unreachable.join(", ")
+        )));
+    }
+    for (model, verified, errors, warnings) in rows {
         if !verified
             || !current_model_review(tx, row, &model)?
             || errors.is_none()

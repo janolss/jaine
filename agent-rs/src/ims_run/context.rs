@@ -754,6 +754,8 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
     let name = |r: &super::store::Requirement| {
         if r.id == "pilot_approval" {
             "pilot_approval (documentation of the existing decision)".to_owned()
+        } else if matches!(r.id.as_str(), "build" | "review") && *purpose == "delivery_review" {
+            format!("{} (JAIne writes it from the work list and the stored reviews; do not save it)", r.id)
         } else {
             r.id.replace('_', " ")
         }

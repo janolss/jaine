@@ -2201,6 +2201,54 @@ pub(super) fn register_build_evidence(
     run_id: &str,
     epoch: i64,
 ) -> Result<(), String> {
+    register_build_evidence_with(store, run_id, epoch, &[])
+}
+
+/// The navigation exceptions of the review evidence JAIne writes: those it holds already, and
+/// those the agent recorded with its own review artifact, the newer reason for a model winning.
+fn navigation_exceptions(store: &Store, run_id: &str, added: &[Value]) -> Vec<Value> {
+    let mut kept: Vec<Value> = store
+        .artifact_by_name(run_id, "review-evidence")
+        .ok()
+        .flatten()
+        .and_then(|(_, content)| serde_json::from_str::<Value>(&content).ok())
+        .and_then(|v| v.get("navigationExceptions").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    for exception in added {
+        kept.retain(|e| e.get("modelId") != exception.get("modelId"));
+        kept.push(json!({"modelId": exception["modelId"], "reason": exception["reason"]}));
+    }
+    kept
+}
+
+/// The navigation exceptions of an artifact the agent saved for review: each needs a modelId
+/// and a reason.
+pub(super) fn agent_navigation_exceptions(content: &str) -> Result<Vec<Value>, String> {
+    let Some(found) = serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|v| v.get("navigationExceptions").cloned())
+    else {
+        return Ok(Vec::new());
+    };
+    let list = found
+        .as_array()
+        .ok_or("navigationExceptions must be a list of {modelId, reason}")?;
+    for exception in list {
+        let named = exception.get("modelId").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        let reasoned = exception.get("reason").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        if !named || !reasoned {
+            return Err("each entry of navigationExceptions needs a modelId and a reason".into());
+        }
+    }
+    Ok(list.clone())
+}
+
+pub(super) fn register_build_evidence_with(
+    store: &Store,
+    run_id: &str,
+    epoch: i64,
+    exceptions: &[Value],
+) -> Result<(), String> {
     let Ok(Some(view)) = store.view(run_id) else {
         return Err("the run could not be read".into());
     };
@@ -2260,9 +2308,12 @@ pub(super) fn register_build_evidence(
         && counts.iter().all(|(_, errors, _)| *errors == 0)
     {
         let models: Vec<Value> = counts.iter().map(|(model, errors, warnings)| json!({"modelId": model, "errors": errors, "warnings": warnings})).collect();
-        let review =
-            json!({"type": "review_evidence", "origin": "stored_reviews", "models": models})
-                .to_string();
+        let mut review = json!({"type": "review_evidence", "origin": "stored_reviews", "models": models});
+        let exceptions = navigation_exceptions(store, run_id, exceptions);
+        if !exceptions.is_empty() {
+            review["navigationExceptions"] = json!(exceptions);
+        }
+        let review = review.to_string();
         outcome.push((
             "review",
             store.register_verified_evidence(run_id, epoch, "review", "review-evidence", &review),
@@ -3254,8 +3305,17 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             {
                 let items = store.work_items(run_id).map_err(err)?;
                 if !items.is_empty() && items.iter().all(|i| i.status == "done") {
+                    let exceptions = if item == "review" {
+                        let (_, content, _) = store
+                            .artifact(run_id, artifact_id)
+                            .map_err(err)?
+                            .ok_or("no such artifact")?;
+                        agent_navigation_exceptions(&content)?
+                    } else {
+                        Vec::new()
+                    };
                     // Only when JAIne could write it itself; otherwise the agent is told what is missing.
-                    if let Err(reason) = register_build_evidence(store, run_id, epoch) {
+                    if let Err(reason) = register_build_evidence_with(store, run_id, epoch, &exceptions) {
                         return Err(format!(
                             "JAIne writes the {item} evidence itself from the work list and cannot yet: {reason}. Do not save {item} yourself."
                         ));
@@ -3267,7 +3327,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                             !c.is_empty() && c.iter().all(|(_, errors, _)| *errors == 0)
                         });
                     if item == "build" || clean {
-                        return Ok(json!({"ok": true, "note": format!("JAIne records the {item} evidence itself from the work list and the stored reviews, and has made it current. What you saved for it is not used; do not record it again.")}).to_string());
+                        let kept = if exceptions.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" It holds the {} navigation exception(s) you gave.", exceptions.len())
+                        };
+                        return Ok(json!({"ok": true, "note": format!("JAIne records the {item} evidence itself from the work list and the stored reviews, and has made it current.{kept} The rest of what you saved for it is not used; do not record it again.")}).to_string());
                     }
                 }
             }
@@ -3526,7 +3591,19 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 let _ = store.activity(run_id, epoch, "readiness.checked", "Beslutsförutsättningar kontrollerade", json!({
                     "purpose": purpose, "ready": requirements.iter().all(|r| r.status == "satisfied"),
                     "satisfied": ids("satisfied"), "missing": ids("missing"), "stale": ids("stale")}));
-                for artifact in store.decision_evidence(run_id, purpose).map_err(err)? {
+                let evidence = store.decision_evidence(run_id, purpose).map_err(|e| {
+                    let mut why = e.to_string();
+                    // Everything the delivery lacks is said at once, not one refusal at a time.
+                    if purpose == "delivery_review" {
+                        let checks = store.delivery_missing(run_id);
+                        if !checks.is_empty() {
+                            let list: Vec<String> = checks.iter().enumerate().map(|(i, c)| format!("({}) {c}", i + 1)).collect();
+                            why.push_str(&format!(". Also missing before delivery, after the last write: {}", list.join("; ")));
+                        }
+                    }
+                    why
+                })?;
+                for artifact in evidence {
                     if !request.evidence.contains(&artifact) {
                         request.evidence.push(artifact);
                     }

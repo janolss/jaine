@@ -1572,6 +1572,21 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         )
         .unwrap();
     super::agent::register_build_evidence(&store, &run.run_id, epoch).unwrap();
+    // A navigation exception the agent gives goes into JAIne's own review evidence and stays
+    // there when JAIne writes it again.
+    let orphan = json!({"modelId":"orphan-model","reason":"tom modell från före typbytet"});
+    assert!(super::agent::agent_navigation_exceptions(&json!({"navigationExceptions":[{"modelId":"x"}]}).to_string()).is_err());
+    assert_eq!(
+        super::agent::agent_navigation_exceptions(&json!({"navigationExceptions":[orphan.clone()]}).to_string()).unwrap(),
+        vec![orphan.clone()]
+    );
+    super::agent::register_build_evidence_with(&store, &run.run_id, epoch, &[orphan.clone()]).unwrap();
+    super::agent::register_build_evidence(&store, &run.run_id, epoch).unwrap();
+    let review_now = store.artifact_by_name(&run.run_id, "review-evidence").unwrap().unwrap().1;
+    assert_eq!(
+        serde_json::from_str::<Value>(&review_now).unwrap()["navigationExceptions"],
+        json!([orphan])
+    );
     let after = store.view(&run.run_id).unwrap().unwrap();
     let auto = |item: &str| {
         let id = after
@@ -7167,6 +7182,24 @@ fn build_items(key: &str) -> (Arc<Store>, String, i64) {
         .record_model_review(&run, epoch, MODEL_A, 0, 0)
         .unwrap();
     (store, run, epoch)
+}
+
+#[test]
+fn the_delivery_refusal_does_not_ask_the_agent_for_evidence_jaine_writes() {
+    let (store, run, _) = build_items("own-evidence");
+    let refused = store
+        .decision_evidence(&run, "delivery_review")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("JAIne writes the build and review evidence itself"),
+        "{refused}"
+    );
+    assert!(refused.contains("delivery (not recorded): save an artifact"), "{refused}");
+    assert!(!refused.contains("build (not recorded)"), "{refused}");
+    // The final checks still missing are named too, in the same answer.
+    let missing = store.delivery_missing(&run);
+    assert!(missing.iter().any(|m| m.contains("verify_process_coverage")), "{missing:?}");
 }
 
 #[test]
