@@ -474,7 +474,7 @@ function render(snapshot) {
   $("repository-target").hidden = Boolean(run.repositoryId) || !target;
   $("repository-target").textContent = run.repositoryId
     ? `Godkänt målrepo: ${target || "befintligt repo"}. Ett meddelande byter inte målrepo.`
-    : target ? `Kräver ett nytt tomt repo med namnet ${target}.` : "";
+    : target ? `Skriver till ett nytt tomt repo med namnet ${target}.` : "";
   // Another target is only an option while the pilot is not approved: after that the target is
   // settled, and a finished run has nothing left to move.
   const phase = Array.isArray(run.phases) ? run.phases.find(item => item.status === "current")?.id : undefined;
