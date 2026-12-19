@@ -1649,7 +1649,11 @@ impl Store {
             if !decided.is_empty() && !request.languages.is_empty() && !super::languages::same(&decided, &request.languages) {
                 return Err(StoreError::Invalid(format!("the languages of this run are decided and cannot change: {}", decided.join(", "))));
             }
-            let previous_repository_id = row.repository_id.clone().filter(|old| Some(old) != request.repository_id.as_ref());
+            // Only a decision that names another target, or asks for a new one, changes the
+            // repository; one that names none stays in the run's own.
+            let previous_repository_id = row.repository_id.clone().filter(|old| {
+                request.new_repository.is_some() || request.repository_id.as_ref().is_some_and(|new| new != old)
+            });
             let previous_repository_name = if previous_repository_id.is_some() {
                 row.mandate.as_ref().and_then(|mandate| {
                     tx.query_row("SELECT request FROM decisions WHERE decision_id=?1", [&mandate.decision_id], |r| r.get::<_, String>(0))
@@ -1667,6 +1671,11 @@ impl Store {
                 if !unchanged.is_empty() {
                     summary.push_str(&format!("\n\nLika på alla språk enligt agenten (egennamn – kontrollera): {}", clip(&unchanged.join(", "), 900)));
                 }
+            }
+            if kind_change.is_none() && purpose.is_none() && request.classes.is_empty() && request.new_repository.is_none()
+                && let Some(refusal) = work::unsent_kind_change(tx, &row.run_id, request)?
+            {
+                return Err(StoreError::Invalid(refusal));
             }
             if let Some(change) = kind_change {
                 if purpose.is_some() || !request.classes.is_empty() || request.repository_id.is_some() || request.new_repository.is_some() {

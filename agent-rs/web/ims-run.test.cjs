@@ -422,6 +422,27 @@ test("free chat saves a run message without approving a pending decision", async
   assert.equal(h.node("approve").disabled, false);
 });
 
+test("a decision in the confirmed repo does not show the repo again", async () => {
+  for (const [pendingDecision, rights] of [
+    [{ decisionId: "d", title: "Typbyte", summary: "Får jag?", classes: [], repositoryId: null,
+      languages: ["sv_SE", "en_GB"], evidenceRevision: 7 }, null],
+    [{ decisionId: "d", title: "Bygg", classes: ["create"], repositoryId: "repo-id", repositoryName: "T7-2",
+      primaryLocale: "sv_SE", evidenceRevision: 7 }, /skapa modeller/],
+  ]) {
+    const waiting = { ...view(7, 1, "waitingForDecision"), repositoryId: "repo-id", approvedRepositoryName: "T7-2", pendingDecision };
+    const h = harness([
+      response(waiting),
+      response({ events: [event(1, "decision.requested")], gap: false }),
+    ]);
+    await flush();
+    const policy = h.node("decision-policy").textContent;
+    assert.doesNotMatch(policy, /målrepo|T7-2|Språk/i, policy);
+    if (rights) assert.match(policy, rights);
+    else assert.equal(policy, "");
+    assert.equal(h.node("repository-target").hidden, true);
+  }
+});
+
 test("writing approval names the repo and approves without checking for existing models", async () => {
   const pendingDecision = { decisionId: "d", title: "Skriv pilot", classes: ["create", "modify"],
     repositoryId: "repo-id", repositoryName: "TechSeed IMS", primaryLocale: "sv_SE", secondaryLocale: "en_GB", previousRepositoryId: "old-repo", previousRepositoryName: "Gamla repot", evidenceRevision: 7 };

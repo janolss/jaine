@@ -100,6 +100,48 @@ pub(super) fn overview_to_change(
     Ok((found.name, from))
 }
 
+/// A question about the active overview that asks to change its kind but sends no kindChange.
+/// Approving it would change nothing, so it is refused with the kindChange to send instead.
+pub(super) fn unsent_kind_change(
+    tx: &Transaction,
+    run_id: &str,
+    request: &DecisionRequest,
+) -> Result<Option<String>, StoreError> {
+    let Some(active) = tx
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND status='active'"),
+            [run_id],
+            item,
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if !active.is_overview() {
+        return Ok(None);
+    }
+    let other = if active.form == "flow" { "grouping" } else { "flow" };
+    let text = format!("{} {}", request.title, request.summary).to_lowercase();
+    let other_names: &[&str] = if other == "grouping" {
+        &["grupperad översikt", "grouped overview", "grouping"]
+    } else {
+        &["flödeskarta", "flow map"]
+    };
+    let asks = other_names.iter().any(|name| text.contains(name))
+        || ["typbyte", "byta typ", "byter typ", "ändra typen", "ändrar typen", "kind change", "change the kind"]
+            .iter()
+            .any(|words| text.contains(words));
+    if !asks {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "this asks to change the kind of {} ({}) but sends no kindChange, so approving it would change nothing. Ask again with kindChange {{\"itemId\":\"{}\",\"kind\":\"{other}\"}} and no purpose, repositoryId or classes.",
+        active.name,
+        active.form_name(),
+        active.id
+    )))
+}
+
 /// Whether a detail flow may become an overview of the given detail flows.
 fn split_to_change(
     tx: &Transaction,

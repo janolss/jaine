@@ -470,7 +470,8 @@ function render(snapshot) {
     : "";
   const unresolved = run.unresolvedOperations || [];
   const target = run.approvedRepositoryName || run.newRepositoryName;
-  $("repository-target").hidden = !target && !run.repositoryId;
+  // A confirmed target needs no reminder; only a repository still to be created is shown.
+  $("repository-target").hidden = Boolean(run.repositoryId) || !target;
   $("repository-target").textContent = run.repositoryId
     ? `Godkänt målrepo: ${target || "befintligt repo"}. Ett meddelande byter inte målrepo.`
     : target ? `Kräver ett nytt tomt repo med namnet ${target}.` : "";
@@ -530,11 +531,23 @@ function render(snapshot) {
       $("decision-detail").append(item);
     }
     const writes = decision.classes?.some(value => ["create", "modify", "lock"].includes(value));
+    // The target repository is shown only while it is being decided: once confirmed it is the
+    // same in every decision and only noise.
+    const repositoryChange = Boolean(decision.previousRepositoryId);
+    const aboutRepository = repositoryChange || Boolean(decision.repositoryId && decision.repositoryId !== run.repositoryId)
+      || (writes && !decision.repositoryId);
     const target = `${decision.repositoryName || (decision.repositoryId ? "målrepot" : "målrepo saknas")}${decision.primaryLocale ? ` · språk: ${decision.primaryLocale}${decision.secondaryLocale ? `, ${decision.secondaryLocale}` : ""}` : ""}${targetRepositoryError ? ` · ${targetRepositoryError}` : ""}`;
-    const change = decision.previousRepositoryId ? `Byte av målrepo: ${decision.previousRepositoryName || "tidigare repo"} → ${decision.repositoryName || "nytt repo"}. ` : "";
-    $("decision-policy").textContent = `${change}Målrepo: ${target}${decision.pilotTitle ? ` · pilotmodell: ${decision.pilotTitle}` : ""} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
+    const rights = decision.classes?.map(value => ({
       create: "skapa modeller", modify: "ändra modeller", lock: "låsa målrepot",
-    })[value] || value).join(", ") || "inga skrivrättigheter"}.`;
+    })[value] || value).join(", ");
+    const policy = [
+      aboutRepository ? `Målrepo: ${target}` : "",
+      decision.pilotTitle ? `pilotmodell: ${decision.pilotTitle}` : "",
+      writes ? `område: ${decision.area || "hela uppdraget"}` : "",
+      rights || "",
+    ].filter(Boolean).join(" · ");
+    const change = repositoryChange ? `Byte av målrepo: ${decision.previousRepositoryName || "tidigare repo"} → ${decision.repositoryName || "nytt repo"}. ` : "";
+    $("decision-policy").textContent = policy ? `${change}${policy}.` : change;
     $("decision-policy").className = targetRepositoryError ? "ims-error" : "";
     const created = decision.newRepository;
     if (created) {
@@ -545,7 +558,7 @@ function render(snapshot) {
       $("decision-policy").textContent = "Godkänner du ändras typen i arbetslistan. Skrivrättigheterna påverkas inte.";
       $("decision-policy").className = "";
     }
-    if (decision.languages?.length && !decision.primaryLocale) {
+    if (decision.languages?.length && !decision.primaryLocale && (aboutRepository || decision.purpose === "preparation_review")) {
       $("decision-policy").textContent += ` Språk: ${decision.languages.join(", ")}.`;
     }
     const [approveLabel, approveMeaning] = created

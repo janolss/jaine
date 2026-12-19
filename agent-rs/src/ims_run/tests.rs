@@ -687,6 +687,66 @@ fn a_kind_change_is_applied_when_the_user_approves_and_keeps_the_write_mandate()
 }
 
 #[test]
+fn a_kind_change_asked_without_kind_change_is_refused_with_the_one_to_send() {
+    use store::WorkAction;
+    let (store, run, epoch) = approved_pilot("unsent-kind-change");
+    store.seed_work_items(&run, &[
+        json!({"id":"audit","name":"Revision","level":"L1","kind":"flow"}),
+        json!({"id":"plan","name":"Planera revision","level":"L2","kind":"detail","parent":"audit"}),
+    ], None).unwrap();
+    store.change_work_item(&run, epoch, WorkAction::Next(Some("audit"))).unwrap();
+    let question = DecisionRequest {
+        title: "Typbyte: Revision → grupperad översikt".into(),
+        summary: "Får jag ändra typen för posten Revision från flödeskarta till grupperad översikt?".into(),
+        evidence: vec![],
+        repository_id: None,
+        classes: vec![],
+        area: None,
+        new_repository: None,
+        languages: vec![],
+        options: Vec::new(),
+    };
+    let epoch = store.current_epoch(&run).unwrap();
+    let refused = store
+        .request_decision_traced(&run, epoch, &question, None, None, None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains(r#"kindChange {"itemId":"audit","kind":"grouping"}"#), "{refused}");
+    assert!(store.view(&run).unwrap().unwrap().pending_decision.is_none(), "nothing waits for the user");
+    // Sent as a kind change, the same question is asked, and it names no repository change.
+    let decision = store
+        .request_decision_traced(&run, epoch, &question, None, None, None, Some(&super::KindChange {
+            item_id: "audit".into(),
+            kind: "grouping".into(),
+            processes: vec![],
+        }))
+        .unwrap();
+    assert!(decision.kind_change.is_some());
+    assert_eq!(decision.previous_repository_id, None);
+}
+
+#[test]
+fn a_question_that_names_no_repository_is_no_repository_change() {
+    let (store, run, epoch) = approved_pilot("no-repository-change");
+    let question = DecisionRequest {
+        title: "Fråga".into(),
+        summary: "Får jag lägga till tre rutor på kartan?".into(),
+        evidence: vec![],
+        repository_id: None,
+        classes: vec![],
+        area: None,
+        new_repository: None,
+        languages: vec![],
+        options: Vec::new(),
+    };
+    let decision = store
+        .request_decision_traced(&run, epoch, &question, None, None, None, None)
+        .unwrap();
+    assert_eq!(decision.previous_repository_id, None);
+    assert_eq!(decision.previous_repository_name, None);
+}
+
+#[test]
 fn a_plain_question_keeps_the_mandate_and_is_not_asked_again_unchanged() {
     let (store, run, epoch) = approved_pilot("plain-question");
     let mandate = store.view(&run).unwrap().unwrap().mandate;
