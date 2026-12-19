@@ -1528,6 +1528,41 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
             .is_err(),
         "composite tools must not create untracked models"
     );
+    // After the approval the pilot is changed in the build like every other model: renaming
+    // one of its symbols or writing to the pilot itself takes no approval back, and the next
+    // write goes through.
+    for args in [
+        json!({"items":[{"symbolId":"pilot-symbol","languageId":"sv_SE","title":"Nytt namn"}]}),
+        json!({"modelId":model,"proposal":{}}),
+    ] {
+        let tool = if args.get("proposal").is_some() { "apply_model_proposal" } else { "update_titles" };
+        let op = store
+            .begin_operation(&run.run_id, epoch, &make(tool, ToolClass::Create, args))
+            .unwrap();
+        store
+            .finish_operation(&run.run_id, &op, store::OpResult::Succeeded, json!({}))
+            .unwrap();
+    }
+    let kept = store.view(&run.run_id).unwrap().unwrap();
+    for item in ["pilot_build", "pilot_approval"] {
+        assert!(
+            kept.plan_items.iter().any(|i| i.id == item && i.status == "done"),
+            "{item} stays as approved"
+        );
+    }
+    let next = store
+        .begin_operation(
+            &run.run_id,
+            epoch,
+            &make("create_process_model", ToolClass::Create, json!({"title":"Nästa"})),
+        )
+        .expect("a change to the approved pilot does not stop the build");
+    store
+        .finish_operation(&run.run_id, &next, store::OpResult::Succeeded, json!({}))
+        .unwrap();
+    store
+        .record_model_review(&run.run_id, epoch, model, 0, 0)
+        .unwrap();
     // With every item done, JAIne writes the build and review evidence from its own records.
     store
         .seed_work_items(
@@ -4450,6 +4485,79 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn the_pilot_evidence_stays_as_approved() {
+        let (store, run, epoch) = super::approved_pilot("pilot-lock");
+        let pilot = store
+            .save_artifact(&run, epoch, "pilot-build", "evidence", "som godkänd", &json!([]))
+            .unwrap();
+        store
+            .record_plan_evidence(&run, epoch, "pilot_build", &pilot.artifact_id)
+            .unwrap();
+        let review = DecisionRequest {
+            title: "Pilot".into(),
+            summary: "Granska".into(),
+            evidence: vec![],
+            repository_id: None,
+            classes: vec![],
+            area: None,
+            new_repository: None,
+            languages: vec![],
+            options: Vec::new(),
+        };
+        let decision = store
+            .request_decision_with_identity(&run, epoch, &review, None, None)
+            .unwrap();
+        store.call_it_a_pilot_review(&decision.decision_id);
+        let mut approve = cmd(
+            "review",
+            store.view(&run).unwrap().unwrap().revision,
+            CommandKind::Approve,
+        );
+        approve.decision_id = Some(decision.decision_id);
+        store.command(&run, &approve).unwrap();
+        let epoch = store.current_epoch(&run).unwrap();
+        let other = store
+            .save_artifact(&run, epoch, "other", "evidence", "annat", &json!([]))
+            .unwrap();
+        let provider = Provider::new(vec![
+            vec![(
+                "ims_save_artifact",
+                json!({"name":"pilot-build", "kind":"evidence", "content":"ändrad"}),
+            )],
+            vec![(
+                "ims_record_plan_item",
+                json!({"itemId":"pilot_build", "artifactId": other.artifact_id}),
+            )],
+            vec![(
+                "ims_record_plan_item",
+                json!({"itemId":"pilot_build", "artifactId": pilot.artifact_id}),
+            )],
+            vec![("ims_block", json!({"reason":"slut"}))],
+        ]);
+        run_drive(
+            &store,
+            &Mock::new(Mode::Ok),
+            &provider,
+            &job(&store, &run, epoch, RunMode::Fresh),
+        )
+        .await;
+        assert_eq!(
+            store.artifact_by_name(&run, "pilot-build").unwrap().unwrap().1,
+            "som godkänd"
+        );
+        let item = store
+            .view(&run)
+            .unwrap()
+            .unwrap()
+            .plan_items
+            .into_iter()
+            .find(|i| i.id == "pilot_build")
+            .unwrap();
+        assert_eq!(item.status, "done");
+        assert_eq!(item.artifact_id.as_deref(), Some(pilot.artifact_id.as_str()));
+    }
+
+    #[tokio::test]
     async fn a_run_moves_to_the_model_picked_while_it_goes_on() {
         let store = store();
         let backend = Mock::new(Mode::Ok);
@@ -6191,48 +6299,6 @@ async fn a_write_locks_the_runs_own_process_and_never_another_repository() {
         REPO,
         "an existing lock is not moved"
     );
-}
-
-#[test]
-fn a_title_write_to_another_model_keeps_the_pilot_evidence() {
-    use super::store::touches_pilot_symbols;
-    let pilot = "pilot-model";
-    let symbols = vec!["sym-a".to_owned(), "sym-b".to_owned()];
-    // A symbol that is not on the pilot, in another model: the pilot is untouched.
-    assert!(!touches_pilot_symbols(
-        &json!({"modelId": "other", "items": [{"symbolId": "sym-z", "title": "x"}]}),
-        pilot,
-        &symbols
-    ));
-    // One symbol of the pilot among others reaches the pilot.
-    assert!(touches_pilot_symbols(
-        &json!({"items": [{"symbolId": "sym-z"}, {"symbolId": "sym-b"}]}),
-        pilot,
-        &symbols
-    ));
-    // The pilot named as the model reaches it.
-    assert!(touches_pilot_symbols(
-        &json!({"modelId": pilot, "edgeId": "e1"}),
-        pilot,
-        &symbols
-    ));
-    // Nothing identifiable is treated as reaching it.
-    assert!(touches_pilot_symbols(
-        &json!({"items": []}),
-        pilot,
-        &symbols
-    ));
-    // Linking a document to a symbol of another model leaves the pilot alone; to one of the pilot's does not.
-    assert!(!touches_pilot_symbols(
-        &json!({"symbolId": "sym-z", "relativePath": "a.docx"}),
-        pilot,
-        &symbols
-    ));
-    assert!(touches_pilot_symbols(
-        &json!({"symbolId": "sym-a", "relativePath": "a.docx"}),
-        pilot,
-        &symbols
-    ));
 }
 
 #[test]

@@ -2128,7 +2128,7 @@ impl Store {
                     return Err(StoreError::Invalid(format!("IMS plan items need current evidence: {}", outstanding.join(", "))));
                 }
                 if row.instruction_version == "ims-plan-v3" {
-                    let stale: Vec<&str> = [("pilot_review", "pilot_build", "pilot"), ("delivery_review", "delivery", "delivery")].into_iter()
+                    let stale: Vec<&str> = [("delivery_review", "delivery", "delivery")].into_iter()
                         .filter_map(|(purpose, item, name)| (!approved_evidence(tx, row, purpose, item).unwrap_or(false)).then_some(name)).collect();
                     if !stale.is_empty() {
                         return Err(StoreError::Invalid(format!(
@@ -2323,7 +2323,6 @@ impl Store {
                 if let Err(reason) = validate_write_scope(tx, &row, &mandate, intent) {
                     return Ok(Err(Refusal::Policy(reason)));
                 }
-                invalidate_pilot_for_write(tx, &row, &mandate, intent)?;
             }
             let seq: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM operations WHERE run_id = ?1",
@@ -2973,98 +2972,6 @@ fn references_other_models(value: &Value, allowed: &str) -> bool {
     }
 }
 
-fn invalidate_pilot_for_write(
-    tx: &Transaction,
-    row: &Row,
-    mandate: &Mandate,
-    intent: &OpIntent,
-) -> Result<(), StoreError> {
-    let raw: String = tx.query_row(
-        "SELECT request FROM decisions WHERE decision_id=?1",
-        [&mandate.decision_id],
-        |r| r.get(0),
-    )?;
-    let decision: PendingDecision = serde_json::from_str(&raw)
-        .map_err(|_| StoreError::Storage("invalid stored decision".into()))?;
-    if decision.purpose.as_deref() != Some("build_write") {
-        return Ok(());
-    }
-    let pilot: Option<String> = tx
-        .query_row(
-            "SELECT model_id FROM pilot_scope WHERE run_id=?1",
-            [&row.run_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(pilot) = pilot else {
-        return Ok(());
-    };
-    let directly_targets_pilot = ["modelId", "targetModelId", "detailModelId"]
-        .iter()
-        .any(|key| intent.args.get(*key).and_then(Value::as_str) == Some(pilot.as_str()));
-    let pilot_symbols: Vec<String> = tx
-        .query_row(
-            "SELECT symbol_ids FROM translation_reviews WHERE run_id=?1 AND model_id=?2",
-            params![row.run_id, pilot],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|stored| serde_json::from_str(&stored).ok())
-        .unwrap_or_default();
-    let changes_shared_objects = (matches!(
-        intent.tool.as_str(),
-        "update_titles" | "update_symbol_description" | "unlink_document" | "confirm_translations"
-    ) && touches_pilot_symbols(&intent.args, &pilot, &pilot_symbols))
-        || (intent.tool == "link_document"
-            && (["updateDocumentId", "updateDocumentBody"]
-                .iter()
-                .any(|key| intent.args.get(*key).is_some_and(|value| !value.is_null()))
-                || (intent
-                    .args
-                    .get("symbolId")
-                    .is_some_and(|value| !value.is_null())
-                    && touches_pilot_symbols(&intent.args, &pilot, &pilot_symbols))));
-    if directly_targets_pilot || changes_shared_objects {
-        tx.execute("DELETE FROM plan_evidence WHERE run_id=?1 AND item_id IN ('pilot_build','pilot_approval','build','review','delivery')", [&row.run_id])?;
-    }
-    Ok(())
-}
-
-/// Whether a write that names symbols can reach the pilot. Writes to other process models do
-/// not change what the user approved in the pilot, so they keep the pilot evidence. A write
-/// that names nothing identifiable is treated as reaching the pilot.
-pub(crate) fn touches_pilot_symbols(args: &Value, pilot: &str, pilot_symbols: &[String]) -> bool {
-    let entries: Vec<&Value> = std::iter::once(args)
-        .chain(
-            args.get("items")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten(),
-        )
-        .collect();
-    let mut named = false;
-    for entry in entries {
-        for key in ["symbolId", "edgeId"] {
-            if let Some(id) = entry.get(key).and_then(Value::as_str) {
-                named = true;
-                if pilot_symbols.iter().any(|s| s == id) {
-                    return true;
-                }
-            }
-        }
-        if entry.get("modelId").and_then(Value::as_str) == Some(pilot) {
-            return true;
-        }
-        if let Some(model) = entry.get("modelId").and_then(Value::as_str)
-            && model != pilot
-        {
-            named = true;
-        }
-    }
-    !named
-}
-
 fn validate_write_scope(
     tx: &Transaction,
     row: &Row,
@@ -3085,12 +2992,7 @@ fn validate_write_scope(
         languages: decision.languages,
         options: Vec::new(),
     };
-    validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| {
-        let why = e.to_string();
-        if decision.purpose.as_deref() == Some("build_write") && (why.contains("pilot_approval") || why.contains("pilot_build")) {
-            format!("{why}. An earlier write changed something the pilot model also holds (a shared symbol or the pilot itself), so JAIne took the pilot evidence back. Nothing in this write is wrong. Record pilot_build and pilot_approval again with ims_record_plan_item (the saved artifacts pilot-build and pilot-approval; save a new version only if the pilot changed), then repeat the write.")
-        } else { why }
-    })?;
+    validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| e.to_string())?;
     if decision.purpose.as_deref() == Some("build_write") {
         if matches!(
             intent.tool.as_str(),

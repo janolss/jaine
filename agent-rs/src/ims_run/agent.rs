@@ -352,6 +352,7 @@ fn run_tool_definitions() -> Vec<Value> {
     ]
 }
 
+const PILOT_LOCKED: &str = "the pilot was approved as it was then, and that approval stands: its evidence stays as approved. Do not save or record pilot_build again; later changes to the pilot model are part of the build and are reviewed like every other model.";
 const REGISTER_LOCKED: &str = "the register is locked after the pilot approval: it is what the user approved. Do not change it to satisfy a check. If an overview's kind does not fit the sources, ask with ims_request_decision and kindChange; for anything else, describe what is wrong in your reply to the user.";
 
 #[derive(Debug, PartialEq)]
@@ -2870,6 +2871,19 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 content.insert_str(0, &earlier);
             }
             if context::pilot_approved(store, run_id)
+                && let Some(pilot) = view
+                    .plan_items
+                    .iter()
+                    .find(|i| i.id == "pilot_build")
+                    .and_then(|i| i.artifact_id.as_deref())
+                && store
+                    .artifact(run_id, pilot)
+                    .map_err(err)?
+                    .is_some_and(|(found, _, _)| found.name == need("name").unwrap_or_default())
+            {
+                return Err(PILOT_LOCKED.into());
+            }
+            if context::pilot_approved(store, run_id)
                 && let Some(register) = view
                     .plan_items
                     .iter()
@@ -3129,6 +3143,18 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_record_plan_item" => {
             let item = need("itemId")?;
             let artifact_id = need("artifactId")?;
+            if item == "pilot_build" && context::pilot_approved(store, run_id) {
+                let current = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+                let recorded = current
+                    .plan_items
+                    .iter()
+                    .find(|i| i.id == "pilot_build")
+                    .and_then(|i| i.artifact_id.as_deref());
+                if recorded == Some(artifact_id) {
+                    return Ok(json!({"ok": true, "note": "pilot_build is recorded as approved already; nothing to do."}).to_string());
+                }
+                return Err(PILOT_LOCKED.into());
+            }
             if item == "register"
                 && store
                     .view(run_id)
@@ -3231,7 +3257,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     // Only when JAIne could write it itself; otherwise the agent is told what is missing.
                     if let Err(reason) = register_build_evidence(store, run_id, epoch) {
                         return Err(format!(
-                            "JAIne writes the {item} evidence itself from the work list once the pilot evidence is current, and cannot yet: {reason}. Record pilot_build and pilot_approval again with ims_record_plan_item (their saved artifacts), then JAIne records {item}. Do not save {item} yourself."
+                            "JAIne writes the {item} evidence itself from the work list and cannot yet: {reason}. Do not save {item} yourself."
                         ));
                     }
                     let clean = store
