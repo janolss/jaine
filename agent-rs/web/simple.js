@@ -66,7 +66,7 @@ function showView(view) {
 }
 
 function randomId() {
-  if (!globalThis.crypto?.randomUUID) throw new Error("Webbläsaren kan inte skapa säkra projekt-ID.");
+  if (!globalThis.crypto?.randomUUID) throw new Error("Webbläsaren kan inte skapa projekt-ID.");
   return globalThis.crypto.randomUUID();
 }
 
@@ -76,13 +76,13 @@ async function loadProjectPages() {
   for (let page = 0; page < 100; page++) {
     const suffix = after ? `&after=${encodeURIComponent(after)}` : "";
     const data = await request(`/v1/project-pages?limit=100${suffix}`);
-    if (!Array.isArray(data.projects)) throw new Error("Ogiltigt projektsvar från agenten.");
+    if (!Array.isArray(data.projects)) throw new Error("Ogiltigt svar från JAIne.");
     result.push(...data.projects);
     if (!data.nextCursor) return result;
-    if (data.nextCursor === after) throw new Error("Projektlistan gav en upprepad sidmarkör.");
+    if (data.nextCursor === after) throw new Error("Projektlistan kunde inte läsas.");
     after = data.nextCursor;
   }
-  throw new Error("Projektlistan överskred sidgränsen. Försök igen.");
+  throw new Error("Projektlistan är för lång.");
 }
 
 function projectButton(project, className = "") {
@@ -137,7 +137,7 @@ function renderProjectLibrary() {
     const heading = document.createElement("h3");
     heading.textContent = project.definition.name;
     const description = document.createElement("p");
-    description.textContent = project.definition.description || "IMS-projekt utan beskrivning.";
+    description.textContent = project.definition.description || "Ingen beskrivning.";
     const nextAction = document.createElement("p");
     nextAction.className = "project-card-next";
     const meta = document.createElement("div");
@@ -146,21 +146,21 @@ function renderProjectLibrary() {
     chip.className = "status-chip";
     chip.textContent = "IMS-projekt";
     meta.append(chip);
-    nextAction.textContent = "Öppna projektet för att starta eller fortsätta en körning.";
+    nextAction.textContent = "";
     const open = projectButton(project, "quiet");
     open.textContent = "Öppna projekt";
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "quiet danger";
     remove.textContent = "Radera";
-    armedDelete(remove, `Klicka igen för att radera "${project.definition.name}" för gott`, () => deleteProject(project));
+    armedDelete(remove, "Klicka igen för att radera", () => deleteProject(project));
     card.append(heading, description, nextAction, meta, open, remove);
     $("project-cards").append(card);
   }
   $("project-empty").hidden = projects.length > 0;
   $("project-cards").hidden = projects.length === 0;
   $("project-list-status").textContent = projects.length
-    ? `${projects.length} ${projects.length === 1 ? "projekt" : "projekt"}`
+    ? `${projects.length} projekt`
     : "";
 }
 
@@ -214,7 +214,7 @@ $("project-create-form").addEventListener("submit", async event => {
     await refreshProjects();
     await openProject(project);
   } catch (error) {
-    $("project-create-status").textContent = `Projektet kunde inte skapas: ${error.message}. Försök igen; samma idempotensnyckel används.`;
+    $("project-create-status").textContent = `Projektet kunde inte skapas: ${error.message}`;
   } finally {
     $("project-create-submit").disabled = false;
   }
@@ -379,9 +379,9 @@ async function loadModels() {
   models = [];
   showModelDetails();
   select.disabled = true;
-  select.replaceChildren(new Option("Hämtar modeller …", ""));
+  select.replaceChildren(new Option("Hämtar AI-modeller …", ""));
   $("retry-models").hidden = true;
-  $("models-status").textContent = "Hämtar tillgängliga modeller …";
+  $("models-status").textContent = "Hämtar AI-modeller …";
   const provider = $("provider").value;
   const generation = providerGeneration;
   updateStart();
@@ -390,7 +390,7 @@ async function loadModels() {
       request(`/v1/providers/${encodeURIComponent(provider)}/models`), savedModel(provider)]);
     if (generation !== providerGeneration) return;
     if (!Array.isArray(data.models) || !data.models.length) {
-      throw new Error("Inga tillgängliga modeller hittades.");
+      throw new Error("Inga AI-modeller.");
     }
     models = data.models;
     select.replaceChildren();
@@ -398,10 +398,10 @@ async function loadModels() {
     select.value = data.models.some(model => model.id === saved) ? saved : data.models[0].id;
     select.disabled = false;
     showModelDetails();
-    $("models-status").textContent = `${data.models.length} ${data.models.length === 1 ? "modell" : "modeller"} tillgänglig${data.models.length === 1 ? "" : "a"}.`;
+    $("models-status").textContent = `${data.models.length} ${data.models.length === 1 ? "AI-modell" : "AI-modeller"}.`;
   } catch (error) {
     if (generation !== providerGeneration) return;
-    select.replaceChildren(new Option("Inga modeller hämtade", ""));
+    select.replaceChildren(new Option("Inga AI-modeller", ""));
     $("models-status").textContent = error.message;
     $("retry-models").hidden = false;
   }
@@ -423,13 +423,13 @@ async function selectProvider() {
   models = [];
   showModelDetails();
   $("model").disabled = true;
-  $("model").replaceChildren(new Option("Välj eller logga in på provider", ""));
+  $("model").replaceChildren(new Option("Välj leverantör eller logga in", ""));
   $("retry-models").hidden = true;
   $("models-status").textContent = "";
   const provider = providers.find(item => item.id === $("provider").value);
   const generation = providerGeneration;
   $("login").disabled = !provider || !provider.enabled || !provider.requiresLogin;
-  $("login-status").textContent = provider?.requiresLogin ? "Logga in för att hämta modeller." : "";
+  $("login-status").textContent = provider?.requiresLogin ? "Logga in för att hämta AI-modeller." : "";
   if (provider?.enabled && provider.requiresLogin) {
     try {
       const status = await request(`/v1/providers/${encodeURIComponent(provider.id)}/login`);
@@ -489,7 +489,7 @@ async function loadProviders() {
     const data = await request("/v1/providers");
     if (!Array.isArray(data.providers)) throw new Error("Ogiltigt providersvar.");
     providers = data.providers.filter(provider => provider.enabled);
-    if (!providers.length) throw new Error("Inga aktiva providers hittades.");
+    if (!providers.length) throw new Error("Ingen aktiv leverantör.");
     $("provider").replaceChildren();
     for (const provider of providers) $("provider").add(new Option(provider.name || provider.id, provider.id));
     $("provider").value = (providers.find(item => item.id === lastChoice.provider) ?? providers[0]).id;
@@ -975,7 +975,7 @@ function answerMetrics(stats) {
   add("Tokens ut", u.outputTokens);
   add("Resonemangstokens", u.reasoningTokens);
   time("Modelltid (JAIne)", stats.modelTimeMs);
-  time("Första token", u.firstTokenMs);
+  time("Tid till svar", u.firstTokenMs);
   if (available(u.totalNs)) time("Total tid (provider)", u.totalNs / 1e6);
   if (available(u.loadNs)) time("Modelladdning", u.loadNs / 1e6);
   if (available(u.prefillNs)) time("Prefill", u.prefillNs / 1e6);
@@ -984,10 +984,10 @@ function answerMetrics(stats) {
   speed("Genereringshastighet", u.outputTokens, u.decodeNs);
   if (available(u.nanoAiu)) rows.push(["AI-credits (Copilot)", (u.nanoAiu / 1e9).toLocaleString("sv-SE", { maximumSignificantDigits: 6 })]);
   if (available(u.cost)) rows.push(["Modellfaktor (Copilot)", u.cost.toLocaleString("sv-SE", { maximumSignificantDigits: 8 })]);
-  add("Förfrågningsstorlek", u.requestBodyBytes, " byte");
+  add("Frågans storlek", u.requestBodyBytes, " byte");
   add("Modellanrop", stats.modelCalls);
   add("Verktygsanrop", stats.toolCalls);
-  if (u.finishReason === "length") rows.push(["Svaret klipptes vid längdgränsen.", undefined, "metric-warning"]);
+  if (u.finishReason === "length") rows.push(["Svaret kortades.", undefined, "metric-warning"]);
   else if (u.finishReason) rows.push(["Avslut", u.finishReason === "stop" ? "Normalt" : u.finishReason]);
   return rows;
 }
@@ -1032,7 +1032,7 @@ function messageFooter(element, role, text, meta) {
           copy.setAttribute("aria-label", "Kopiera svar");
         }, 2000);
       } catch {
-        JAIneFeedback.notify("Kunde inte kopiera svaret. Kontrollera webbläsarens behörigheter.", { error: true });
+        JAIneFeedback.notify("Kunde inte kopiera.", { error: true });
       }
     });
     const info = action("info", "Svarsstatistik");
@@ -1078,15 +1078,14 @@ function showMessage(role, text, scroll = true, meta = {}) {
 function decisionSummary(approvals) {
   const outcomes = { approved: "godkänt", denied: "nekat", timedOut: "inget svar i tid",
     unavailable: "kunde inte visas",
-    notRecorded: "godkänt men inte sparat, utfördes inte" };
+    notRecorded: "godkänt men inte utfört" };
   return approvals.map(item => `${item.tool}: ${
     item.bySession === true && item.decision === "approved"
-      ? "godkänt automatiskt för sessionen" : outcomes[item.decision] || "okänt"}`).join("\n");
+      ? "godkänt automatiskt" : outcomes[item.decision] || "okänt"}`).join("\n");
 }
 
 function changeWarning(approved) {
-  return `Svaret misslyckades, men godkända anrop kan redan ha utförts: ${approved.join(", ")}. ` +
-    "Kontrollera i 2c8 innan du försöker igen.";
+  return `Svaret misslyckades. Godkända ändringar kan vara gjorda: ${approved.join(", ")}.`;
 }
 
 function progressText(progress) {
@@ -1094,7 +1093,7 @@ function progressText(progress) {
   const steps = progress.steps || [];
   const count = progress.count || 0;
   const model = progress.draft ? "skriver svaret"
-    : progress.thinking ? "modellen tänker" : "väntar på modellen";
+    : progress.thinking ? "AI-modellen tänker" : "väntar på AI-modellen";
   const doing = { model, tool: `kör ${progress.tool}` }[progress.phase];
   const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
   const calls = steps.map(step => step.failed ? `${step.tool} (misslyckades)` : step.tool);
@@ -1197,7 +1196,7 @@ const CALL_VERBS = {
   create_process_model: "Skapa processmodell",
   create_process_map: "Skapa processkarta",
   create_symbol: "Skapa symbol",
-  apply_model_proposal: "Genomföra ett förslag till modellen",
+  apply_model_proposal: "Genomföra förslag",
   update_swimlane_settings: "Ändra inställningar för simbanor",
   confirm_translations: "Bekräfta översättningar",
   delete_model: "Ta bort modellen",
@@ -1219,7 +1218,7 @@ const CALL_VERBS = {
   delete_document_root: "Ta bort dokumentrot",
   delete_model_context: "Ta bort modellkontext",
   unlink_document: "Ta bort dokumentlänk från symbol",
-  link_documents_to_exclusive_model_symbol: "Länka dokument till symboler som bara används i modellen",
+  link_documents_to_exclusive_model_symbol: "Länka dokument till modellens egna symboler",
   create_repository: "Skapa repo",
   create_model_version: "Skapa modellversion",
   create_model_context: "Skapa modellkontext",
@@ -1262,7 +1261,7 @@ function namedTargets(approval) {
 function readableArguments(approval) {
   const names = approval.names || {};
   const replace = value => {
-    if (typeof value === "string" && UUID_TEXT.test(value)) return nameOf(names[value.toLowerCase()]) || "(okänd post)";
+    if (typeof value === "string" && UUID_TEXT.test(value)) return nameOf(names[value.toLowerCase()]) || "(okänt objekt)";
     if (Array.isArray(value)) return value.map(replace);
     if (value && typeof value === "object") {
       return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replace(item)]));
@@ -1274,7 +1273,7 @@ function readableArguments(approval) {
 
 // Says in plain words what is changed, so that the user knows what is approved.
 function describeCall(approval) {
-  const verb = CALL_VERBS[approval.tool] || `Köra ${approval.tool}`;
+  const verb = CALL_VERBS[approval.tool] || `Använda ${approval.tool}`;
   const args = approval.arguments || {};
   let what = verb;
   if (approval.tool === "move_canvas_vertices" && Array.isArray(args.vertices)) {
@@ -1316,7 +1315,7 @@ function symbolLines(approval) {
   const walk = (value, key) => {
     if (Array.isArray(value)) value.forEach(item => walk(item, key));
     else if (value && typeof value === "object") Object.entries(value).forEach(([k, v]) => walk(v, k));
-    else if (/symbol/i.test(key)) add(SYMBOL_ROLES[key.toLowerCase()] || "Berör", value);
+    else if (/symbol/i.test(key)) add(SYMBOL_ROLES[key.toLowerCase()] || "Gäller", value);
   };
   walk(approval.arguments, "");
   return lines;
@@ -1349,10 +1348,10 @@ function askApproval(approval) {
     title.textContent = "Bekräfta ändring i 2c8";
     const summary = document.createElement("div");
     summary.textContent = `${describeCall(approval)}. (Anrop: ${approval.tool}.)` +
-      (approval.destructive ? " Anropet tar bort eller låser upp något och kan inte ångras här." : "") +
-      ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.` +
+      (approval.destructive ? " Kan inte ångras." : "") +
+      ` Nekas efter ${Math.round(approval.expiresInSeconds / 60)} min.` +
       (approval.sessionApprovable === true
-        ? " Godkänner du alla i sessionen frågar JAIne inte om några fler ändringar här."
+        ? " JAIne frågar inte igen."
         : "");
     const shown = visibleArguments(approval);
     const details = document.createElement("pre");
@@ -1361,7 +1360,7 @@ function askApproval(approval) {
     const deny = document.createElement("button");
     const approveAll = document.createElement("button");
     approve.type = deny.type = approveAll.type = "button";
-    approveAll.textContent = "Godkänn alla ändringar i sessionen";
+    approveAll.textContent = "Godkänn alla";
     approve.textContent = "Godkänn";
     deny.textContent = "Neka";
     deny.className = "deny";
@@ -1377,7 +1376,7 @@ function askApproval(approval) {
       openDecision = null;
       clearTimeout(expiry);
       approve.disabled = deny.disabled = approveAll.disabled = true;
-      answered(text || (approved === "session" ? "Godkänt för sessionen."
+      answered(text || (approved === "session" ? "Alla godkända."
         : approved ? "Godkänt." : "Nekat."));
       resolve(approved);
     };
@@ -1421,7 +1420,7 @@ async function waitForLogin(provider, generation) {
 
 $("login").addEventListener("click", async () => {
   $("login").disabled = true;
-  $("login-status").textContent = "Slutför inloggningen i sidan som öppnas.";
+  $("login-status").textContent = "Slutför inloggningen i webbläsaren.";
   const provider = $("provider").value;
   const generation = providerGeneration;
   try {
@@ -1449,7 +1448,7 @@ async function loadRepositories() {
   select.replaceChildren(new Option("Välj repo", ""));
   for (const repo of data.repositories) select.add(new Option(repo.name, repo.id));
   if (!data.repositories.length) {
-    throw new Error("Inga repon hittades. Starta om JAIne och kontrollera 2c8-adressen och nyckeln.");
+    throw new Error("Inga repon. Kontrollera adress och nyckel.");
   }
   select.disabled = false;
   if (data.repositories.some(repo => repo.id === lastChoice.repositoryId)) {
@@ -1462,8 +1461,8 @@ async function loadRepositories() {
   if (typeof data.writesAllowed === "boolean") $("writes").checked = data.writesAllowed;
   const access = $("writes").checked ? "tillåtna" : "avstängda";
   $("connect-status").textContent =
-    `${data.repositories.length} repon hämtade. Ändring och radering är ${access}. ` +
-    "Ändrade inställningar gäller efter att JAIne har startats om.";
+    `${data.repositories.length} repon. Ändring och radering ${access}. ` +
+    "Gäller efter omstart.";
   updateStart();
 }
 
@@ -1473,12 +1472,11 @@ async function waitForModelm8() {
     if (health.modelm8ProcessConnected) return;
     if (health.modelm8Process?.state === "failed") {
       throw new Error(
-        "modelM8 kunde inte starta med de här inställningarna. Ändra dem och spara, " +
-        "starta sedan om JAIne.");
+        "modelM8 kunde inte starta med inställningarna. Ändra och starta om.");
     }
     await new Promise(resolve => setTimeout(resolve, 1000));
   }
-  throw new Error("Anslutningen tog för lång tid. Starta om JAIne och försök igen.");
+  throw new Error("Anslutningen tog för lång tid. Starta om.");
 }
 
 async function connect() {
@@ -1513,18 +1511,18 @@ $("save-settings").addEventListener("click", async () => {
     if ($("api-key").value) body.apiKey = $("api-key").value;
     await request("/v1/settings/2c8", { method: "PUT", body: JSON.stringify(body) });
     $("api-key").value = "";
-    $("connect-status").textContent = "Sparat. Starta om JAIne för att använda inställningarna.";
+    $("connect-status").textContent = "Sparat. Gäller efter omstart.";
   } catch (error) {
     $("connect-status").textContent = error.message;
   }
 });
 
-confirmed($("forget-settings"), "Bekräfta: glöm sparade inställningar", async () => {
+confirmed($("forget-settings"), "Bekräfta: glöm inställningarna", async () => {
   try {
     await request("/v1/settings", { method: "DELETE" });
     $("api-key").value = "";
     $("connect-status").textContent =
-      "Sparade inställningar borttagna. JAIne ansluter inte själv nästa gång.";
+      "Inställningarna borttagna.";
   } catch (error) {
     $("connect-status").textContent = error.message;
   }
@@ -1538,7 +1536,7 @@ async function resumeConnection() {
         // Started by itself with the settings saved at the last start.
         lockConnection();
         $("connect").disabled = true;
-        $("connect-status").textContent = "Ansluter med sparade inställningar …";
+        $("connect-status").textContent = "Ansluter …";
         await waitForModelm8();
         await loadRepositories();
       } else if (health.modelm8Process?.state === "awaiting_key") {
@@ -1547,8 +1545,7 @@ async function resumeConnection() {
         // The saved settings were not accepted. Say so where it is seen.
         lockConnection();
         $("connect-status").textContent =
-          "Anslutningen med de sparade inställningarna misslyckades. Ändra dem och spara, " +
-          "starta sedan om JAIne, eller glöm dem.";
+          "Anslutningen misslyckades. Ändra och starta om, eller glöm inställningarna.";
         openSettings();
       }
       return;
@@ -1597,7 +1594,7 @@ async function deleteChat(id) {
     const active = activeChat && (!id || id === activeChat);
     if (active) activeChat = null;
     $("saved-status").textContent = active
-      ? "Den pågående chatten sparas inte längre. Kryssa ur och i rutan för att spara den igen."
+      ? "Chatten sparas inte längre."
       : "";
   } catch (error) {
     $("saved-status").textContent = error.message;
@@ -1665,7 +1662,7 @@ $("save-chats").addEventListener("change", async () => {
     await request("/simple/chats/saving",
       { method: "POST", body: JSON.stringify({ saving }) });
     $("saved-status").textContent = saving
-      ? "" : "Inget nytt sparas. Sparade chattar ligger kvar tills du tar bort dem.";
+      ? "" : "Nya chattar sparas inte.";
     if (saving && session) {
       const sessionId = session;
       const chatId = await saveChat(sessionId);
@@ -1681,7 +1678,7 @@ $("save-chats").addEventListener("change", async () => {
   await refreshChats();
 });
 
-confirmed($("delete-chats"), "Bekräfta: ta bort alla sparade chattar",
+confirmed($("delete-chats"), "Bekräfta: ta bort alla",
   () => deleteChat());
 
 function providerName(id) {
@@ -1713,17 +1710,17 @@ async function changeModel() {
     const result = await request("/v1/session/model", { method: "POST",
       body: JSON.stringify({ sessionId: session, provider: sessionProvider, model }) });
     if (generation !== sessionGeneration) return;
-    if (result.model !== model) throw new Error("Ogiltigt svar från agenten.");
+    if (result.model !== model) throw new Error("Ogiltigt svar från JAIne.");
     saveModel(sessionProvider, model);
     showReasoning(models.find(item => item.id === model));
     showSummary(model);
     updateContext();
     warmUp();
-    showNote(`Modell: ${models.find(item => item.id === model)?.name || model}`);
+    showNote(`AI-modell: ${models.find(item => item.id === model)?.name || model}`);
   } catch (error) {
     if (generation !== sessionGeneration) return;
     $("model").value = previous;
-    $("chat-status").textContent = `Modellen kunde inte bytas: ${error.message}`;
+    $("chat-status").textContent = `Kunde inte byta AI-modell: ${error.message}`;
   } finally {
     if (generation === sessionGeneration) $("model").disabled = chatPending;
   }
@@ -1752,14 +1749,13 @@ async function openChat(chat) {
   showView("chat");
   if ($("provider").value !== chat.provider || !loggedIn || !$("model").value) {
     $("saved-status").textContent =
-      `Klicka på Ny chatt, välj providern ${providerName(chat.provider)}, logga in om den kräver det ` +
-      "och välj en modell.";
+      `Välj Ny chatt, ${providerName(chat.provider)} och en AI-modell.`;
     return;
   }
   // Opening it again would lose the answer on its way.
   if (chatPending && chat.id === activeChat) {
     $("saved-status").textContent =
-      "Vänta på svaret eller avbryt det innan du öppnar chatten igen.";
+      "Vänta på svaret eller avbryt det först.";
     return;
   }
   const selectedRepository = $("repository").value;
@@ -1774,17 +1770,17 @@ async function openChat(chat) {
       { method: "POST", body: JSON.stringify({ model: selectedModel }) });
     if (generation !== providerGeneration || previousSessionGeneration !== sessionGeneration
         || selectedRepository !== $("repository").value) {
-      throw new Error("Repo eller provider ändrades; öppna chatten igen.");
+      throw new Error("Repo eller leverantör har ändrats. Öppna igen.");
     }
     if (typeof result.sessionId !== "string" || !result.sessionId ||
         result.provider !== chat.provider || result.model !== selectedModel ||
         result.repositoryId !== selectedRepository || !Array.isArray(result.turns)) {
-      throw new Error("Ogiltigt sessionssvar från agenten.");
+      throw new Error("Ogiltigt svar från JAIne.");
     }
     enterSession(result.sessionId, selectedRepository, result.provider, result.model,
-      "Sparad chatt öppnad. JAIne ser de 16 senaste meddelandena." +
+      "JAIne ser de 16 senaste meddelandena." +
       (result.saving ? "" : " Fortsättningen sparas inte.") +
-      (result.modelWritesBlocked ? " Modellskrivningar är spärrade eftersom chattens ursprungliga scope saknas. Öppna en ny chatt för ändringar." : ""));
+      (result.modelWritesBlocked ? " Ändringar är spärrade: repot är okänt. Öppna en ny chatt." : ""));
     activeChat = result.chatId;
     for (const turn of result.turns) {
       showMessage(turn.role === "User" ? "Du" : "JAIne", turn.content, true, turn);
@@ -1813,7 +1809,7 @@ async function startChat() {
     if (generation !== providerGeneration || previousSessionGeneration !== sessionGeneration
         || selectedRepository !== $("repository").value
         || (activeProject?.id || null) !== selectedProjectId) {
-      throw new Error("Projekt, repo eller provider ändrades; starta sessionen igen.");
+      throw new Error("Projekt, repo eller leverantör har ändrats. Starta en ny chatt.");
     }
     if (typeof result.sessionId !== "string" || !result.sessionId ||
         result.provider !== selectedProvider || result.model !== selectedModel) {
@@ -1821,7 +1817,7 @@ async function startChat() {
     }
     if (selectedProjectId) {
       if (selectedProvider === "copilot-chat-only") {
-        throw new Error("Den här Copilot-varianten kan inte bindas till IMS-projekt. Välj Copilot 2c8 eller Ollama.");
+        throw new Error("Fungerar inte med IMS. Välj Copilot 2c8 eller Ollama.");
       }
       await request("/v1/session/project", {
         method: "POST",
@@ -1836,10 +1832,10 @@ async function startChat() {
     if (generation !== providerGeneration || previousSessionGeneration !== sessionGeneration
         || selectedRepository !== $("repository").value
         || (activeProject?.id || null) !== selectedProjectId) {
-      throw new Error("Projekt, körning, repo eller provider ändrades; starta sessionen igen.");
+      throw new Error("Projekt, körning, repo eller leverantör har ändrats. Starta en ny chatt.");
     }
     enterSession(result.sessionId, selectedRepository, result.provider, selectedModel,
-      `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`);
+      "Startad.");
     activeChat = chatId;
     return true;
   } catch (error) {
@@ -1936,9 +1932,9 @@ $("chat-form").addEventListener("submit", async event => {
     // A rejected request never started.
     const unseen = turn.automatic && error.data?.sessionApproval === undefined &&
       ![400, 401, 409].includes(error.status)
-      ? "Ändringar som godkänts för sessionen kan också ha utförts. Kontrollera i 2c8." : "";
-    const warning = [ran.length ? changeWarning(ran) : "", unseen].filter(Boolean).join(" ");
-    if (warning) showMessage("Kontrollera i 2c8", warning);
+      ? "Automatiskt godkända ändringar kan också vara gjorda." : "";
+    const warning = [ran.length ? changeWarning(ran) : "", unseen].filter(Boolean);
+    if (warning.length) showMessage("Kontrollera i 2c8", [...warning, "Kontrollera i 2c8."].join(" "));
     if (error.data?.sessionApproval !== undefined) {
       showSessionApproval(error.data.sessionApproval === true);
     } else if (turn.automatic) {
@@ -2057,7 +2053,7 @@ async function copyText(text, what) {
     await navigator.clipboard.writeText(text);
     $("copy-status").textContent = `${what} kopierad.`;
   } catch {
-    $("copy-status").textContent = "Kunde inte kopiera. Använd länken som JAIne skrev ut vid start.";
+    $("copy-status").textContent = "Kunde inte kopiera.";
   }
 }
 
@@ -2085,8 +2081,8 @@ async function loadDebugLog() {
   try {
     const log = await request("/v1/debug-log?bytes=200000");
     state.textContent = log.enabled
-      ? `Debugloggning är på. Filen: ${log.path || "okänd"}.`
-      : "Debugloggning är av. Slå på den i tray-appens inställningar och försök igen.";
+      ? `Debugloggning på: ${log.path || "okänd"}`
+      : "Debugloggning är av. Slå på den i tray-appen.";
     $("debug-log-text").hidden = false;
     $("debug-log-text").textContent = log.text || "(Loggen är tom.)";
     $("debug-log-text").scrollTop = $("debug-log-text").scrollHeight;
@@ -2100,7 +2096,7 @@ $("debug-log-clear").addEventListener("click", async () => {
     await request("/v1/debug-log", { method: "DELETE" });
     await loadDebugLog();
   } catch (error) {
-    $("debug-log-state").textContent = `Loggen kunde inte nollställas: ${error.message}`;
+    $("debug-log-state").textContent = `Loggen kunde inte tömmas: ${error.message}`;
   }
 });
 
@@ -2108,8 +2104,8 @@ showView("library");
 if (!token) {
   $("login").disabled = true;
   $("connect").disabled = true;
-  $("login-status").textContent = "Öppna länken som JAIne skrev ut vid start.";
-  $("project-list-status").textContent = "Öppna länken som JAIne skrev ut vid start för att läsa projekt.";
+  $("login-status").textContent = "Öppna JAIne från menyn.";
+  $("project-list-status").textContent = "Öppna JAIne från menyn.";
   $("project-new").disabled = true;
   $("library-new").disabled = true;
   $("empty-new").disabled = true;

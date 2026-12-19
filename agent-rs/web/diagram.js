@@ -44,7 +44,7 @@ async function draw(id, source, theme) {
     const image = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement;
     const box = (image.getAttribute("viewBox") || "").split(/[\s,]+/).map(Number);
     const [, , width, height] = box;
-    if (!width || !height) throw new Error("diagrammet har ingen storlek");
+    if (!width || !height) throw new Error("diagrammet är tomt");
     const start = startAt(source, image, box);
     // Shown as an image, it needs its size said.
     image.setAttribute("width", width);

@@ -135,13 +135,13 @@ fn payload(result: McpTextResult) -> Result<Value, String> {
     let value = match result.structured {
         Some(value) => value,
         None => serde_json::from_str(&result.text)
-            .map_err(|e| format!("modelM8 returnerade inte giltig JSON: {e}"))?,
+            .map_err(|e| format!("modelM8 gav ogiltig JSON: {e}"))?,
     };
     if !value.is_object() {
-        return Err("modelM8 returnerade ett oväntat resultatformat".into());
+        return Err("modelM8 gav oväntat format".into());
     }
     if value.get("preview").is_some() && value["truncated"] == true {
-        return Err("modelM8:s svar är trunkerat; begränsa sökningen".into());
+        return Err("modelM8:s svar kortades. Sök snävare.".into());
     }
     Ok(value)
 }
@@ -329,7 +329,7 @@ async fn search_sources(
         .map(|row| {
             let title = required_text(row, "title")?;
             let id = required_text(row, "uuid")?;
-            Uuid::parse_str(id).map_err(|_| "modelM8 returnerade ett ogiltigt UUID".to_string())?;
+            Uuid::parse_str(id).map_err(|_| "modelM8 gav ogiltigt id".to_string())?;
             Ok(Source {
                 repository_id: repository_id.into(),
                 kind,
@@ -357,14 +357,10 @@ async fn select_source(
         {
             return Ok(Ok(source));
         }
-        return Ok(Err(
-            "Ange namnet på rollen eller processmodellen i frågan.".into()
-        ));
+        return Ok(Err("Ange rollens eller processmodellens namn.".into()));
     }
     if !req.message.to_lowercase().contains(&query.to_lowercase()) {
-        return Ok(Err(
-            "Jag kunde inte identifiera objektet säkert. Ange dess exakta namn eller UUID.".into(),
-        ));
+        return Ok(Err("Ange exakt namn eller id.".into()));
     }
     if let Ok(id) = Uuid::parse_str(query) {
         return Ok(Ok(Source {
@@ -394,7 +390,7 @@ async fn select_source(
     }
     if candidates.is_empty() {
         return Ok(Err(format!(
-            "Ingen träff för \"{query}\" i de sökta uppgifterna. Sökningen kan vara ofullständig."
+            "Ingen träff för \"{query}\". Sökningen kan vara ofullständig."
         )));
     }
     let options = candidates
@@ -404,11 +400,11 @@ async fn select_source(
         .collect::<Vec<_>>()
         .join("\n");
     let kind_name = match kind {
-        SourceKind::Role => "rollens",
-        SourceKind::Process => "processmodellens",
+        SourceKind::Role => "roller",
+        SourceKind::Process => "processmodeller",
     };
     Ok(Err(format!(
-        "Jag kan inte välja ett objekt säkert. Ange {kind_name} UUID:\n{options}\nSökresultatet kan vara ofullständigt."
+        "Flera {kind_name} passar. Ange id:\n{options}"
     )))
 }
 
@@ -432,7 +428,7 @@ async fn render_model_roles(
     )?;
     let performers = result["performers"]
         .as_array()
-        .ok_or("modelM8:s resultat saknar utförare")?;
+        .ok_or("modelM8:s svar saknar utförare")?;
     let mut seen = std::collections::HashSet::new();
     let mut roles = Vec::new();
     for performer in performers {
@@ -450,13 +446,13 @@ async fn render_model_roles(
         }
     }
     let details = if roles.is_empty() {
-        "Inga roller finns i det returnerade modellunderlaget.".to_string()
+        "Modellen har inga roller.".to_string()
     } else {
         roles.join("\n")
     };
     Ok((
         format!(
-            "Roller i det returnerade modellunderlaget för {}:\n{details}\nKälla: 2c8-repo {}, modell {}. Underlaget kan vara ofullständigt eller avse en annan version.",
+            "Roller i {}:\n{details}\nKälla: repo {}, modell {}.",
             source.title, source.repository_id, source.id
         ),
         source,
@@ -504,20 +500,18 @@ async fn render_role_presence(
         }
     }
     let details = if ids.is_empty() && !missing_id {
-        format!(
-            "Ingen roll med namnet \"{role_query}\" finns i modellunderlaget som modelM8 returnerade. Detta utesluter inte att den finns i en annan version eller att underlaget är ofullständigt."
-        )
+        format!("Ingen roll \"{role_query}\" i modellen. Den kan finnas i en annan version.")
     } else {
         let mut lines = vec![format!("Rollen \"{role_query}\" finns i modellunderlaget:")];
         lines.extend(ids.iter().map(|id| format!("- {role_query} ({id})")));
         if missing_id {
-            lines.push("- En förekomst saknar giltigt symbol-id.".into());
+            lines.push("- En förekomst saknar id.".into());
         }
         lines.join("\n")
     };
     Ok((
         format!(
-            "{details}\nKälla: 2c8-repo {}, modell {} ({}).",
+            "{details}\nKälla: repo {}, modell {} ({}).",
             source.repository_id, source.title, source.id
         ),
         source,
@@ -543,7 +537,7 @@ async fn load_process(
     )?;
     let overview = &result["overview"];
     if required_text(overview, "uuid")? != source.id {
-        return Err("modelM8 returnerade en annan modell än den efterfrågade".into());
+        return Err("modelM8 gav fel modell".into());
     }
     let model_type = required_text(overview, "modelType")?.to_lowercase();
     if !["process", "swimlane", "simbane"]
@@ -573,20 +567,20 @@ pub(crate) async fn render_review(
         .map_err(|e| e.to_string())?,
     )?;
     if !required_text(&result, "modelId")?.eq_ignore_ascii_case(&source.id) {
-        return Err("modelM8 returnerade granskning för en annan modell".into());
+        return Err("modelM8 granskade fel modell".into());
     }
     let model_kind = required_text(&result, "modelKind")?;
     let kind_name = match model_kind {
         "process" => "processmodell",
         "process-map" => "processkarta",
-        "unknown" => return Err("modelM8 kunde inte avgöra modellens granskningsomfattning; granskningen är ofullständig".into()),
-        _ => return Err("modelM8 returnerade en okänd modelltyp för granskningen".into()),
+        "unknown" => return Err("Granskningens omfattning är oklar.".into()),
+        _ => return Err("modelM8 gav okänd modelltyp".into()),
     };
     if matches!(
         (description["kind"].as_str(), model_kind),
         (Some("process-map-candidate"), "process") | (Some("activity-process"), "process-map")
     ) {
-        return Err("Modellens typ skiljer sig mellan hämtning och granskning; försök igen".into());
+        return Err("Modellen ändrades under granskningen.".into());
     }
     let findings = result["findings"]
         .as_array()
@@ -602,20 +596,18 @@ pub(crate) async fn render_review(
             "error" => 0,
             "warning" => 1,
             "info" => 2,
-            _ => return Err("modelM8:s fynd har okänd allvarlighetsgrad".into()),
+            _ => return Err("Okänd allvarlighetsgrad från modelM8".into()),
         };
         if !matches!(
             category,
             "methodology" | "layout" | "translation" | "naming"
         ) {
-            return Err("modelM8:s fynd har okänd kategori".into());
+            return Err("Okänd fyndkategori från modelM8".into());
         }
         counts[index] += 1;
         lines.push(format!("- [{severity}/{category}] {id}: {message}"));
         if let Some(suggestion) = finding.get("suggestion") {
-            let suggestion = suggestion
-                .as_str()
-                .ok_or("modelM8:s fynd har ogiltigt förslag")?;
+            let suggestion = suggestion.as_str().ok_or("Ogiltigt förslag från modelM8")?;
             if !suggestion.is_empty() {
                 lines.push(format!("  Förslag: {suggestion}"));
             }
@@ -624,7 +616,7 @@ pub(crate) async fn render_review(
             if let Some(value) = finding.get(field) {
                 let values = value
                     .as_array()
-                    .ok_or("modelM8:s fynd har ogiltiga objektreferenser")?;
+                    .ok_or("Ogiltiga objektreferenser från modelM8")?;
                 let values = values
                     .iter()
                     .map(|v| {
@@ -644,25 +636,23 @@ pub(crate) async fn render_review(
         .zip(counts)
     {
         if summary[*field].as_u64() != Some(count) {
-            return Err(
-                "modelM8:s granskningssammanfattning är ofullständig eller motsägelsefull".into(),
-            );
+            return Err("Granskningens sammanfattning går inte ihop".into());
         }
     }
     if summary["ok"].as_bool() != Some(counts[0] == 0)
         || result["ok"].as_bool() != Some(counts[0] == 0)
     {
-        return Err("modelM8:s granskningsstatus är ofullständig eller motsägelsefull".into());
+        return Err("Granskningens status går inte ihop".into());
     }
     if findings.is_empty() {
-        lines.push("Inga fynd rapporterades av de utförda kontrollerna.".into());
+        lines.push("Inga fynd.".into());
     }
     lines.push(format!(
         "Fynd: {} fel, {} varningar, {} information.",
         counts[0], counts[1], counts[2]
     ));
     lines.push(format!(
-        "Källa: modelM8 review_process_model, 2c8-repo {}, modell {}. Kontrollerna avser metodik och layout, inte källtrohet eller ett godkännande. Detaljmodeller och särskilt layoutläge har inte angetts; omfattningskontroller för processkartor ingår inte.",
+        "Källa: modelM8, repo {}, modell {}. Gäller metod och layout, inte källtrohet. Inget godkännande; omfattningskontroller för processkartor ingår inte.",
         source.repository_id, source.id
     ));
     Ok((lines.join("\n"), source))
@@ -716,19 +706,16 @@ async fn render_role_in_process(
         role.title, process.title
     )];
     if names.is_empty() {
-        lines.push("Inga aktiviteter med RACI-ansvar för rollen hittades i modellens returnerade underlag.".into());
+        lines.push("Rollen har inget RACI-ansvar i modellen.".into());
     } else {
-        lines.push("Aktiviteter med RACI-ansvar kopplat till rollen:".into());
+        lines.push("Aktiviteter där rollen har RACI-ansvar:".into());
         lines.extend(names.into_iter().map(|name| format!("- {name}")));
     }
     if unresolved {
-        lines.push(
-            "Några ansvarslänkar saknar giltigt symbol-id; resultatet kan vara ofullständigt."
-                .into(),
-        );
+        lines.push("Några ansvarslänkar saknar id.".into());
     }
     lines.push(format!(
-        "Källa: 2c8-repo {}, roll {}, modell {}.",
+        "Källa: repo {}, roll {}, modell {}.",
         process.repository_id, role.id, process.id
     ));
     Ok(lines.join("\n"))
@@ -768,7 +755,7 @@ async fn render_source(
             let symbol = &result["symbol"];
             let id = required_text(symbol, "uuid")?;
             if id != source.id {
-                return Err("modelM8 returnerade en annan roll än den efterfrågade".into());
+                return Err("modelM8 gav fel roll".into());
             }
             let object_type = required_text(symbol, "objectType")?;
             if !object_type.eq_ignore_ascii_case("role") {
@@ -780,7 +767,7 @@ async fn render_source(
                 .map(|value| {
                     value
                         .as_u64()
-                        .ok_or("modelM8:s resultat har ogiltigt antal genomsökta modeller")
+                        .ok_or("Ogiltigt antal genomsökta modeller från modelM8")
                 })
                 .transpose()?;
             let truncated = result
@@ -788,15 +775,15 @@ async fn render_source(
                 .map(|value| {
                     value
                         .as_bool()
-                        .ok_or("modelM8:s resultat har ogiltig information om sökbegränsning")
+                        .ok_or("Ogiltig uppgift om sökbegränsning från modelM8")
                 })
                 .transpose()?;
             let usages = result["usages"]
                 .as_array()
-                .ok_or("modelM8:s resultat saknar rollens modellförekomster")?;
+                .ok_or("modelM8 gav inga förekomster för rollen")?;
             let mut lines = vec![format!("Roll: {} ({})", source.title, source.id)];
             if usages.is_empty() {
-                lines.push("Inga förekomster finns i det returnerade underlaget.".into());
+                lines.push("Inga förekomster.".into());
             }
             for usage in usages {
                 let model = required_text(usage, "modelTitle")?;
@@ -805,7 +792,7 @@ async fn render_source(
                     .as_array()
                     .ok_or("modelM8:s resultat saknar aktivitetsansvar")?;
                 if activities.is_empty() {
-                    lines.push(format!("- {model} ({model_id}): inget aktivitetsansvar i det returnerade underlaget."));
+                    lines.push(format!("- {model} ({model_id}): inget aktivitetsansvar."));
                 } else {
                     let names = activities
                         .iter()
@@ -822,10 +809,10 @@ async fn render_source(
             let limitation = match truncated {
                 Some(true) => "Sökningen är begränsad och kan vara ofullständig.",
                 Some(false) => "Sökningen kan vara ofullständig.",
-                None => "Sökningens omfattning är okänd och resultatet kan vara ofullständigt.",
+                None => "Sökningens omfattning är okänd.",
             };
             lines.push(format!(
-                "Källa: 2c8-repo {repo}, roll {}. {scanned} {limitation}",
+                "Källa: repo {repo}, roll {}. {scanned} {limitation}",
                 source.id
             ));
             Ok((lines.join("\n"), source))
@@ -834,13 +821,13 @@ async fn render_source(
             let (result, source) = load_process(config, source, tools_used).await?;
             let summary = required_text(&result, "summaryText")?;
             let note = if result["kind"] == "process-map-candidate" {
-                "\nObservera: detta kan vara en processkarta; aktivitetsbeskrivningen kan vara ofullständig."
+                "\nObs: kan vara en processkarta."
             } else {
                 ""
             };
             Ok((
                 format!(
-                    "{summary}{note}\nKälla: 2c8-repo {}, modell {} ({}).",
+                    "{summary}{note}\nKälla: repo {}, modell {} ({}).",
                     source.repository_id, source.title, source.id
                 ),
                 source,
@@ -900,7 +887,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                 .map_err(GroundedError::Modelm8)?
                 .ok_or_else(|| {
                     GroundedError::Modelm8(format!(
-                        "Hittade inte repositoriet: {}",
+                        "Repot hittades inte: {}",
                         req.context.repository_id
                     ))
                 })?;
@@ -1006,19 +993,14 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                         id: id.to_string(),
                         title: String::new(),
                     }),
-                    Err(_) => Err(
-                        "Aktuell modell har ett ogiltigt UUID. Ange en modell med giltigt UUID."
-                            .into(),
-                    ),
+                    Err(_) => Err("Ogiltigt modell-id. Ange namn eller id.".into()),
                 }
             } else if current_reference {
                 previous
                     .as_ref()
                     .filter(|source| source.kind == SourceKind::Process)
                     .cloned()
-                    .ok_or_else(|| {
-                        "Ange namnet på processmodellen eller välj en aktuell modell.".to_string()
-                    })
+                    .ok_or_else(|| "Ange processmodellens namn.".to_string())
             } else {
                 select_source(
                     config,
@@ -1060,7 +1042,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
             .await
             .map_err(|e| GroundedError::Modelm8(e.to_string()))?;
             format!(
-                "{}\nKälla: modelM8, list_repositories.",
+                "{}\nKälla: repolistan i 2c8.",
                 format_repo_list(
                     result.structured.as_ref(),
                     &result.text,
@@ -1072,7 +1054,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
             let query = query.trim();
             if !query.is_empty() && !req.message.to_lowercase().contains(&query.to_lowercase()) {
                 set_session_source(session_id, None)?;
-                "Jag kunde inte identifiera modellnamnet säkert. Ange det i frågan.".into()
+                "Ange modellens namn.".into()
             } else {
                 let models = search_sources(
                     config,
@@ -1084,7 +1066,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                 .await
                 .map_err(GroundedError::Modelm8)?;
                 let details = if models.is_empty() {
-                    "Inga processmodeller hittades i det returnerade sökresultatet.".to_string()
+                    "Jag hittade inga processmodeller.".to_string()
                 } else {
                     models
                         .iter()
@@ -1101,7 +1083,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                     },
                 )?;
                 format!(
-                    "Processmodeller:\n{details}\nKälla: 2c8-repo {}. Sökresultatet kan vara ofullständigt.",
+                    "Processmodeller:\n{details}\nKälla: repo {}. Kan vara ofullständigt.",
                     req.context.repository_id
                 )
             }
@@ -1147,7 +1129,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                 || query.trim().is_empty()
                 || !contains_role_name(&req.message, role_query)
             {
-                "Jag kunde inte identifiera både rollen och modellen säkert. Ange rollens namn och modellens namn eller UUID tydligt.".into()
+                "Ange rollens och modellens namn.".into()
             } else {
                 match select_source(
                     config,
@@ -1190,7 +1172,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                     .as_ref()
                     .is_some_and(|s| s.kind == SourceKind::Role)
             {
-                let reply = "Vilken roll syftar du på? Ange rollen innan du frågar om dess uppgifter i processen.".to_string();
+                let reply = "Vilken roll menar du?".to_string();
                 append_session_turn(session_id, TurnRole::User, &req.message)?;
                 crate::chat_stats::tools(tools_used.len());
                 append_session_turn(session_id, TurnRole::Assistant, &reply)?;
@@ -1231,9 +1213,9 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
         _ => {
             set_session_source(session_id, None)?;
             if config.use_llm {
-                "Jag kan ge källstyrda svar om roller, processmodeller, modellgranskning och repolistor. Ange ett objekt i 2c8; jag kan inte besvara frågan med generell kunskap.".into()
+                "Jag svarar bara om roller, processmodeller, granskningar och repon i 2c8.".into()
             } else {
-                "Källstyrda frågor om roller och processmodeller kräver USE_LLM=true. Jag kan inte besvara frågan med generell kunskap.".into()
+                "Frågor om roller och processmodeller kräver USE_LLM=true.".into()
             }
         }
     };

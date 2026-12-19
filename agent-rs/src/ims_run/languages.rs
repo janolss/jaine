@@ -64,7 +64,7 @@ pub(super) fn check(decided: &[String], rows: &[Value]) -> Result<(), String> {
         .collect();
     if !missing.is_empty() {
         return Err(format!(
-            "Repot saknar beslutade språk: {}. Beslutade språk: {}.",
+            "Repot saknar språken {}. Beslutade: {}.",
             missing.join(", "),
             decided.join(", ")
         ));
@@ -74,11 +74,9 @@ pub(super) fn check(decided: &[String], rows: &[Value]) -> Result<(), String> {
         .find(|row| row["defaultLanguage"] == true || row["default"] == true);
     match (decided.first(), default) {
         (Some(first), Some(row)) if !keys(row).contains(&key(first)) => {
-            Err(format!("Repots huvudspråk är inte det beslutade: {first}."))
+            Err(format!("Repots huvudspråk är inte {first}."))
         }
-        (Some(first), None) => Err(format!(
-            "Repots huvudspråk kan inte kontrolleras mot det beslutade: {first}."
-        )),
+        (Some(_), None) => Err("Repots huvudspråk kan inte kontrolleras.".to_string()),
         _ => Ok(()),
     }
 }
@@ -91,8 +89,7 @@ pub(super) async fn verify<B: Backend>(
     decided: &[String],
     timeout: Duration,
 ) -> Result<(), String> {
-    const UNREAD: &str =
-        "Repots språk kunde inte läsas, så de beslutade språken är inte kontrollerade.";
+    const UNREAD: &str = "Repots språk kunde inte läsas.";
     if decided.is_empty() {
         return Ok(());
     }

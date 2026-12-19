@@ -85,7 +85,7 @@ impl AgentFactory for Unavailable {
             let _ = job.store.block(
                 &job.run_id,
                 job.epoch,
-                "Ingen agent är konfigurerad för IMS-körningar i den här JAIne-installationen.",
+                "Installationen kan inte köra IMS.",
                 json!({}),
             );
         })
@@ -302,9 +302,9 @@ impl Engine {
         };
         if current_epoch == epoch && matches!(state, RunState::Running | RunState::Reconciling) {
             let why = if panicked {
-                "Agenten avslutades oväntat."
+                "Körningen avbröts oväntat."
             } else {
-                "Agenten avslutades utan att slutföra, blockera eller begära ett beslut."
+                "AI-modellen slutade utan resultat, fråga eller hinder."
             };
             let _ = self
                 .store

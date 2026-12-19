@@ -45,7 +45,10 @@ pub fn install(jar: &Path, ext: &Path) -> Result<PathBuf, String> {
         .map_err(|error| format!("Kunde inte kopiera pluginet: {error}"))?;
     std::fs::rename(&partial, &target).map_err(|error| {
         let _ = std::fs::remove_file(&partial);
-        format!("Kunde inte lägga pluginet i {}: {error}", ext.display())
+        format!(
+            "Kunde inte kopiera pluginet till {}: {error}",
+            ext.display()
+        )
     })?;
     Ok(target)
 }

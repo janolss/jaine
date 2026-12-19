@@ -12,7 +12,7 @@ use crate::simple_web::ims_sources;
 pub(crate) struct Adapter;
 
 fn ids(project_id: &str, manifest_id: &str) -> Result<(Uuid, Uuid), String> {
-    let project = Uuid::parse_str(project_id).map_err(|_| "Ogiltigt projekt-ID".to_owned())?;
+    let project = Uuid::parse_str(project_id).map_err(|_| "Ogiltigt projekt".to_owned())?;
     let manifest = Uuid::parse_str(manifest_id).map_err(|_| "Ogiltigt manifest-ID".to_owned())?;
     Ok((project, manifest))
 }
@@ -54,7 +54,7 @@ impl Sources for Adapter {
             .flatten()
         {
             let entry: super::inventory::SourceEntry = serde_json::from_value(source.clone())
-                .map_err(|e| format!("Ogiltig källa i manifestet: {e}"))?;
+                .map_err(|e| format!("Fel i källförteckningen: {e}"))?;
             summary.push_str(&format!(
                 "- {} (sourceId {}; {}; {} tecken)\n",
                 entry.name, entry.source_id, entry.status, entry.chars
@@ -129,7 +129,7 @@ impl Sources for Adapter {
     ) -> Result<(String, String), String> {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let manifest = ims_sources::load_manifest(data, project, manifest)?;
-        let id = Uuid::parse_str(source_id).map_err(|_| "Ogiltigt käll-ID")?;
+        let id = Uuid::parse_str(source_id).map_err(|_| "Okänd källa")?;
         let source = manifest
             .sources
             .iter()
@@ -138,14 +138,14 @@ impl Sources for Adapter {
                     && source.name == relative_path
                     && source.status == "readable"
             })
-            .ok_or("Röktestet kräver en läsbar källa och dess exakta sökväg i manifestet")?;
+            .ok_or("Dokumenttestet behöver en läsbar källa")?;
         let root = manifest
             .source_folder
-            .ok_or("Källmappens plats saknas i det äldre manifestet; välj mappen igen")?;
+            .ok_or("Källmappens plats saknas. Välj mappen igen.")?;
         let expected = source
             .original_sha256
             .as_deref()
-            .ok_or("Källfilens ursprungsversion saknas; välj mappen igen")?;
+            .ok_or("Källfilens version saknas. Välj mappen igen.")?;
         let file = source_file_with_digest(Path::new(&root), &source.name, expected)?;
         Ok((file, expected.to_owned()))
     }
@@ -186,15 +186,13 @@ impl Sources for Adapter {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let manifest = ims_sources::load_manifest(data, project, manifest)?;
         for id in refs {
-            let parsed = Uuid::parse_str(id).map_err(|_| "Ogiltig källreferens")?;
+            let parsed = Uuid::parse_str(id).map_err(|_| "Okänd källa")?;
             if !manifest
                 .sources
                 .iter()
                 .any(|source| source.source_id == parsed)
             {
-                return Err(format!(
-                    "Källreferensen {id} finns inte i körningens källmanifest"
-                ));
+                return Err(format!("Källan {id} finns inte i körningen"));
             }
         }
         Ok(())
@@ -208,7 +206,7 @@ fn source_file_with_digest(
 ) -> Result<String, String> {
     let file = source_file_in_folder(root, relative_path)?;
     if crate::folder_extract::file_sha256(Path::new(&file))? != expected {
-        return Err("Källfilen har ändrats sedan mappen valdes; välj mappen igen".into());
+        return Err("Källfilen har ändrats. Välj mappen igen.".into());
     }
     Ok(file)
 }
@@ -223,7 +221,7 @@ fn source_file_in_folder(root: &Path, relative_path: &str) -> Result<String, Str
     crate::folder_extract::plain_path(file)
         .to_str()
         .map(str::to_owned)
-        .ok_or_else(|| "Källfilens sökväg kan inte representeras".into())
+        .ok_or_else(|| "Källfilens namn kan inte hanteras".into())
 }
 
 #[cfg(test)]

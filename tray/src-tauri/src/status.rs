@@ -21,9 +21,9 @@ impl Phase {
         match self {
             Phase::Starting => "Startar…",
             Phase::AwaitingKey => "Väntar på 2c8-inställningar",
-            Phase::Running => "Körs",
-            Phase::Disconnected => "2c8 är inte ansluten",
-            Phase::Failed => "Agenten körs inte",
+            Phase::Running => "Igång",
+            Phase::Disconnected => "Ingen anslutning till 2c8",
+            Phase::Failed => "JAIne är stoppad",
         }
     }
 
@@ -51,8 +51,8 @@ pub fn notification(previous: Phase, next: Phase) -> Option<(&'static str, &'sta
         return Some((
             "JAIne",
             match next {
-                Phase::Failed => "Agenten har slutat köra.",
-                _ => "JAIne har tappat anslutningen till 2c8.",
+                Phase::Failed => "JAIne har stannat.",
+                _ => "Ingen anslutning till 2c8.",
             },
         ));
     }

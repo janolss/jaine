@@ -6032,7 +6032,12 @@ async fn source_review_is_explicit_and_session_and_repo_scoped() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(result["reply"].as_str().unwrap().contains("Ange namnet"));
+    assert!(
+        result["reply"]
+            .as_str()
+            .unwrap()
+            .contains("processmodellens namn")
+    );
     let mut switched = source_request("review-isolation-a", "Granska den");
     switched["context"]["repositoryId"] = json!("87654321-4321-4321-4321-cba987654321");
     let (status, result) = send(&client, &agent, switched).await;
@@ -6103,8 +6108,8 @@ async fn source_review_empty_findings_are_not_approval_and_missing_model_is_expl
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let reply = result["reply"].as_str().unwrap();
-    assert!(reply.contains("Inga fynd rapporterades"));
-    assert!(reply.contains("inte källtrohet eller ett godkännande"));
+    assert!(reply.contains("Inga fynd."));
+    assert!(reply.contains("inte källtrohet. Inget godkännande"));
     let mut no_model = source_request("review-missing", "Granska modellen");
     no_model["context"]
         .as_object_mut()
@@ -6112,7 +6117,12 @@ async fn source_review_empty_findings_are_not_approval_and_missing_model_is_expl
         .remove("modelId");
     let (status, result) = send(&client, &agent, no_model).await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(result["reply"].as_str().unwrap().contains("Ange namnet"));
+    assert!(
+        result["reply"]
+            .as_str()
+            .unwrap()
+            .contains("processmodellens namn")
+    );
     state
         .lock()
         .unwrap()
@@ -6209,9 +6219,9 @@ async fn source_review_process_map_accepts_omitted_optional_finding_fields() {
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let reply = result["reply"].as_str().unwrap();
-    assert!(reply.contains("Inga fynd rapporterades"));
+    assert!(reply.contains("Inga fynd."));
     assert!(reply.contains("omfattningskontroller för processkartor ingår inte"));
-    assert!(reply.contains("inte källtrohet eller ett godkännande"));
+    assert!(reply.contains("inte källtrohet. Inget godkännande"));
     crate::sessions::clear_session("review-map").unwrap();
 }
 
@@ -6646,7 +6656,7 @@ async fn source_role_accepts_older_usage_results_and_reports_unknown_scope() {
     assert!(reply.contains("Registrera ärende"));
     assert!(reply.contains("Antal genomsökta modeller: okänt"));
     assert!(reply.contains("Sökningens omfattning är okänd"));
-    assert!(reply.contains("Källa: 2c8"));
+    assert!(reply.contains("Källa: repo"));
     crate::sessions::clear_session("source-role-legacy").unwrap();
 }
 
@@ -6685,7 +6695,13 @@ async fn source_role_rejects_invalid_usage_scope_fields() {
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(result["error"].as_str().unwrap().contains("ogiltig"));
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("ogiltig")
+        );
         crate::sessions::clear_session(session).unwrap();
     }
 }
@@ -6937,7 +6953,12 @@ async fn source_model_list_with_multiple_matches_does_not_choose_for_followup() 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{roles}");
-    assert!(roles["reply"].as_str().unwrap().contains("Ange namnet"));
+    assert!(
+        roles["reply"]
+            .as_str()
+            .unwrap()
+            .contains("processmodellens namn")
+    );
     assert_eq!(roles["toolsUsed"], json!([]));
     assert_eq!(state.lock().unwrap().tools.len(), 1);
     crate::sessions::clear_session(session).unwrap();
@@ -6958,7 +6979,7 @@ async fn source_named_role_in_model_uses_exact_model_underlay() {
             json!([
                 {"title": "VD", "objectType": "ROLE", "symbolId": "22222222-2222-2222-2222-222222222222"}
             ]),
-            "Ingen roll med namnet \"Koncern-VD\"",
+            "Ingen roll \"Koncern-VD\"",
         ),
     ] {
         let state = Arc::new(Mutex::new(MockState {
@@ -7061,7 +7082,7 @@ async fn source_named_role_in_model_rejects_unsafe_planner_selection() {
             result["reply"]
                 .as_str()
                 .unwrap()
-                .contains("identifiera både rollen och modellen säkert")
+                .contains("Ange rollens och modellens namn")
         );
         assert_eq!(result["toolsUsed"], json!([]));
         crate::sessions::clear_session(session).unwrap();
@@ -7471,7 +7492,7 @@ async fn source_role_followup_finds_unique_process_and_uses_its_raci() {
     assert!(reply.contains("Förbereda underlag"));
     assert!(!reply.contains("Fatta beslut"));
     assert!(!reply.contains("Generell processbeskrivning"));
-    assert!(!reply.contains("Ange processmodellens UUID"));
+    assert!(!reply.contains("Flera processmodeller passar"));
     assert_eq!(
         result["toolsUsed"],
         json!([
@@ -7600,7 +7621,7 @@ async fn source_role_process_reports_unidentified_responsibility_links() {
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let reply = result["reply"].as_str().unwrap();
-    assert!(reply.contains("saknar giltigt symbol-id"));
+    assert!(reply.contains("saknar id"));
     assert!(!reply.contains("- Kontrollera"));
     crate::sessions::clear_session(session).unwrap();
 }
@@ -7676,7 +7697,7 @@ async fn source_role_process_keeps_role_while_user_disambiguates() {
         result["reply"]
             .as_str()
             .unwrap()
-            .contains("Ange processmodellens UUID")
+            .contains("Flera processmodeller passar")
     );
     let (status, result) = send(
         &client,
@@ -8102,7 +8123,7 @@ async fn missing_model_and_invalid_tool_arguments_return_503() {
         result["error"]
             .as_str()
             .unwrap()
-            .contains("Ogiltiga argument")
+            .contains("Ogiltiga uppgifter")
     );
     assert!(state.lock().unwrap().tools.is_empty());
     crate::sessions::clear_session("invalid-arguments-test").unwrap();
@@ -8927,10 +8948,10 @@ async fn an_answer_cut_short_for_lack_of_room_says_so() {
             .await
             .unwrap();
         if content.is_empty() {
-            assert!(reply.contains("fick slut på utrymme"), "{reply}");
+            assert!(reply.contains("fick inte plats"), "{reply}");
         } else {
             assert!(reply.contains("Det finns tre"), "{reply}");
-            assert!(reply.contains("Svaret klipptes"), "{reply}");
+            assert!(reply.contains("Svaret kortades"), "{reply}");
         }
         crate::sessions::clear_session(session).unwrap();
     }

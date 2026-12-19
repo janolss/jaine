@@ -60,18 +60,15 @@ pub fn ready_label(version: &str) -> String {
 
 /// The menu row when the app cannot get or install the update itself.
 pub fn fallback_label(version: &str) -> String {
-    format!("Ny version v{} – öppna release-sidan", bare(version))
+    format!("Ny version v{} – visa nedladdningssidan", bare(version))
 }
 
 pub fn notification_text(version: &str, ready: bool) -> String {
     if ready {
-        format!(
-            "JAIne v{} är nedladdad. Välj \"Starta om och uppdatera\" i menyn.",
-            bare(version)
-        )
+        format!("JAIne v{} är nedladdad.", bare(version))
     } else {
         format!(
-            "JAIne v{} finns, men kunde inte hämtas automatiskt. Öppna release-sidan i menyn.",
+            "JAIne v{} kunde inte laddas ner automatiskt.",
             bare(version)
         )
     }
@@ -130,10 +127,10 @@ mod tests {
         assert_eq!(ready_label("v0.6.0"), "Starta om och uppdatera till v0.6.0");
         assert_eq!(
             fallback_label("0.6.0"),
-            "Ny version v0.6.0 – öppna release-sidan"
+            "Ny version v0.6.0 – visa nedladdningssidan"
         );
         assert!(notification_text("0.6.0", true).contains("v0.6.0"));
-        assert!(notification_text("0.6.0", false).contains("release-sidan"));
+        assert!(notification_text("0.6.0", false).contains("automatiskt"));
     }
 
     #[test]

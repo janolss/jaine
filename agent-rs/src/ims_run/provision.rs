@@ -120,17 +120,15 @@ pub(super) async fn verify_target<B: Backend>(
 ) -> Result<(), String> {
     let rows = repositories(backend, timeout)
         .await
-        .map_err(|_| "Kunde inte läsa repolistan från 2c8.".to_owned())?;
+        .map_err(|_| "Repolistan kunde inte hämtas.".to_owned())?;
     let actual = rows
         .iter()
         .find(|row| row_id(row).as_deref() == Some(id))
         .and_then(|row| row["name"].as_str())
-        .ok_or_else(|| {
-            format!("Det godkända målrepot ”{expected}” kunde inte verifieras i 2c8.")
-        })?;
+        .ok_or_else(|| format!("Repot ”{expected}” hittas inte."))?;
     if actual.trim() != expected.trim() {
         return Err(format!(
-            "Målrepot ”{expected}” heter nu ”{actual}”. Skrivning är spärrad. Välj ”Starta i nytt tomt repo” för ett nytt mål eller återställ namnet i 2c8 för att fortsätta i det ursprungliga repot."
+            "Repot ”{expected}” heter nu ”{actual}”. Byt tillbaka och välj Fortsätt, eller starta i nytt repo."
         ));
     }
     Ok(())
@@ -209,13 +207,13 @@ pub(super) async fn carry_out<B: Backend>(
         Ok(Some(pending)) => pending,
         Ok(None) => return Provisioned::Nothing,
         Err(error) => {
-            return Provisioned::Block(format!("Det godkända repot kunde inte läsas: {error}"));
+            return Provisioned::Block(format!("Repot kunde inte läsas: {error}"));
         }
     };
     let name = request.name.clone();
     let retry = |why: &str| {
         Provisioned::Block(format!(
-            "Repot {name} skapades inte än: {why}. Välj Fortsätt för att försöka igen."
+            "Repot {name} kunde inte skapas: {why}. Välj Fortsätt."
         ))
     };
     let existing = match named(backend, &name, timeout).await {
@@ -225,17 +223,17 @@ pub(super) async fn carry_out<B: Backend>(
     // A name match alone cannot prove ownership after an interrupted creation.
     let strict = match store.view(run_id) {
         Ok(Some(view)) => view.new_repository_name.is_some(),
-        _ => return retry("Körningens mål kunde inte verifieras"),
+        _ => return retry("Repot kunde inte kontrolleras"),
     };
     if strict && !existing.is_empty() {
         return Provisioned::Block(format!(
-            "Namnet ”{name}” är upptaget. JAIne kan inte bekräfta att repot skapades av den här körningen och använder det därför inte. Kontrollera repot i 2c8 eller starta i ett nytt tomt repo med annat namn."
+            "Namnet ”{name}” är upptaget av ett annat repo. Starta i nytt repo med annat namn."
         ));
     }
     let bind = |id: &str, note: String| match store.finish_provision(run_id, epoch, id) {
         Ok(()) => Provisioned::Continue(note),
         Err(error) => Provisioned::Block(format!(
-            "Repot {name} finns men kunde inte bindas till körningen: {error}"
+            "Repot {name} kunde inte kopplas till körningen: {error}"
         )),
     };
     let created = |id: &str| {
@@ -251,7 +249,7 @@ pub(super) async fn carry_out<B: Backend>(
         ([id], true) if described(backend, id, timeout).await => return created(id),
         ([_], true) => {
             return Provisioned::Block(format!(
-                "Repot {name} finns men beskrivningstypen Beskrivning/Description kunde inte läsas i det. Lägg till den i 2c8 och välj Fortsätt."
+                "Repot {name} saknar beskrivningstypen Beskrivning/Description. Lägg till den och välj Fortsätt."
             ));
         }
         ([id], false) => {
@@ -263,9 +261,7 @@ pub(super) async fn carry_out<B: Backend>(
             ));
         }
         _ => {
-            return Provisioned::Block(format!(
-                "Det finns flera repon med namnet {name}. Välj vilket som gäller."
-            ));
+            return Provisioned::Block(format!("Flera repon heter {name}. Välj ett."));
         }
     }
     if let Err(error) = store.mark_provision_sent(run_id, epoch, true) {
@@ -303,9 +299,7 @@ pub(super) async fn carry_out<B: Backend>(
             let id = match created_id(&result) {
                 Some(id) => Some(id),
                 None if strict => {
-                    return Provisioned::Block(format!(
-                        "2c8 returnerade inget id för ”{name}”. Kontrollera skapandet i 2c8. JAIne kopplar inte ett repo enbart utifrån namnet."
-                    ));
+                    return Provisioned::Block(format!("2c8 gav inget id för ”{name}”."));
                 }
                 None => named(backend, &name, timeout)
                     .await
@@ -315,7 +309,7 @@ pub(super) async fn carry_out<B: Backend>(
             match id {
                 Some(id) => created(&id),
                 None => Provisioned::Block(format!(
-                    "Repot {name} verkar ha skapats men dess ID kunde inte läsas. Välj Fortsätt för att kontrollera."
+                    "Repot {name} skapades troligen men saknar id. Välj Fortsätt."
                 )),
             }
         }
@@ -327,12 +321,12 @@ pub(super) async fn carry_out<B: Backend>(
                     retry(&why)
                 }
                 _ => Provisioned::Block(format!(
-                    "Repot {name} blev inte komplett: {why}. Åtgärda det i 2c8 och välj Fortsätt."
+                    "Repot {name} blev inte komplett: {why}. Åtgärda och välj Fortsätt."
                 )),
             }
         }
         Ok(Err(BackendError::Unknown(_))) | Err(_) => Provisioned::Block(format!(
-            "Det är oklart om repot {name} skapades. Välj Fortsätt så kontrollerar JAIne det innan något görs om."
+            "Oklart om repot {name} skapades. Välj Fortsätt för att kontrollera."
         )),
     }
 }

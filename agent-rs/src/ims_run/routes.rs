@@ -83,7 +83,7 @@ fn error_response(error: StoreError, current: Option<RunView>) -> Response {
         StoreError::NotFound => respond(StatusCode::NOT_FOUND, json!({"error": "Run not found"})),
         StoreError::Stale => respond(
             StatusCode::CONFLICT,
-            json!({"error": "stale", "message": "Körningen har ändrats; läs om den.", "run": current}),
+            json!({"error": "stale", "message": "Körningen har ändrats. Ladda om.", "run": current}),
         ),
         StoreError::KeyReused => respond(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -92,7 +92,7 @@ fn error_response(error: StoreError, current: Option<RunView>) -> Response {
         StoreError::Invalid(why) => respond(StatusCode::BAD_REQUEST, json!({"error": why})),
         StoreError::Reserved(_) => respond(
             StatusCode::CONFLICT,
-            json!({"error": "repository-reserved", "message": "Målrepot används av en annan körning."}),
+            json!({"error": "repository-reserved", "message": "Repot används av en annan körning."}),
         ),
         StoreError::Storage(why) => {
             tracing::warn!(error = %why, "IMS run storage failed");

@@ -1,7 +1,7 @@
 // The settings window of the JAIne tray app. All work happens in the Rust side.
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
-const COPILOT_LOGIN = { not_started: "Inte inloggad", pending: "Väntar på inloggning i webbläsaren…", ready: "Inloggad", failed: "Inloggningen misslyckades" };
+const COPILOT_LOGIN = { not_started: "Inte inloggad", pending: "Väntar på inloggning …", ready: "Inloggad", failed: "Inloggningen misslyckades" };
 let filled = false;
 let busy = false;
 
@@ -26,18 +26,18 @@ function show(view) {
     $("codex-enabled").checked = !!(view.settings.codex || {}).enabled;
   }
   $("key-hint").textContent = two.hasKey
-    ? "En nyckel är sparad. Lämna tomt för att behålla den."
+    ? "Nyckel sparad. Lämna tomt för att behålla."
     : "Ingen nyckel är sparad.";
   const copilot = ((view.settings || {}).providers || []).find((p) => p.id === "copilot-2c8-grounded");
-  $("copilot-status").textContent = copilot ? COPILOT_LOGIN[copilot.login] || "Okänd" : "Ej tillgängligt";
+  $("copilot-status").textContent = copilot ? COPILOT_LOGIN[copilot.login] || "Okänd" : "Inte tillgängligt";
   $("copilot-login").disabled = !copilot || copilot.login === "ready" || copilot.login === "pending";
   const codex = ((view.settings || {}).providers || []).find((p) => p.id === "codex");
   const codexSettings = (view.settings || {}).codex || {};
-  $("codex-status").textContent = codex ? COPILOT_LOGIN[codex.login] || "Okänd" : codexSettings.enabled && !codexSettings.available ? "Avstängd av miljöinställningen" : "Ej tillgängligt";
+  $("codex-status").textContent = codex ? COPILOT_LOGIN[codex.login] || "Okänd" : codexSettings.enabled && !codexSettings.available ? "Avstängd av miljövariabel" : "Inte tillgängligt";
   $("codex-login").disabled = !codex || codex.login === "ready" || codex.login === "pending";
   $("codex-sandbox-row").hidden = !codexSettings.windowsSandbox;
   $("codex-sandbox").disabled = !codexSettings.available || codexSettings.sandboxSetup === "pending";
-  $("codex-sandbox-status").textContent = ({pending: "Förbereder…", ready: "Klar", failed: "Kunde inte förbereda sandlådan"})[codexSettings.sandboxSetup] || "";
+  $("codex-sandbox-status").textContent = ({pending: "Förbereder…", ready: "Klar", failed: "Sandlådan kunde inte förberedas"})[codexSettings.sandboxSetup] || "";
 }
 
 async function refresh() {
@@ -66,7 +66,7 @@ $("two-c8").addEventListener("submit", (event) => {
 });
 $("copilot-login").addEventListener("click", () => run($("copilot-login"), () => invoke("copilot_login").catch((e) => say(e))));
 $("open-log").addEventListener("click", () => run($("open-log"), () => invoke("open_log").catch((e) => say(e))));
-$("clear-log").addEventListener("click", () => run($("clear-log"), () => invoke("clear_log").then(() => say("Debugloggen är nollställd.")).catch((e) => say(e))));
+$("clear-log").addEventListener("click", () => run($("clear-log"), () => invoke("clear_log").then(() => say("Debugloggen är tömd.")).catch((e) => say(e))));
 $("codex-login").addEventListener("click", () => run($("codex-login"), () => invoke("codex_login").catch((e) => say(e))));
 $("codex-sandbox").addEventListener("click", () => {
   $("codex-sandbox-options").open = false;

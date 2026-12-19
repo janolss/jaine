@@ -306,7 +306,7 @@ pub(crate) fn format_repo_list(
     }
     if rows.is_empty() {
         return if raw_text.is_empty() {
-            "(tom lista från list_repositories)".to_string()
+            "(inga repon)".to_string()
         } else {
             raw_text.to_string()
         };
@@ -608,7 +608,7 @@ fn stopped_reply(
         .unwrap_or_default();
     if !changed.is_empty() {
         reply.push_str(&format!(
-            " Godkända anrop kan ha utförts: {}. Kontrollera i 2c8.",
+            " Godkända ändringar kan vara gjorda: {}.",
             changed.join(", ")
         ));
     }
@@ -646,9 +646,9 @@ async fn grounded_until_stopped<E: From<String>>(
 }
 
 /// Added to an answer that stopped because the model had no room for more.
-const CUT_OFF: &str =
-    "(Svaret klipptes här: modellen hade inte utrymme för mer. Be den fortsätta.)";
-const OUT_OF_ROOM: &str = "Modellen fick slut på utrymme innan den hade svarat. Börja en ny chatt eller ställ en snävare fråga.";
+const CUT_OFF: &str = "(Svaret kortades. Be om fortsättning.)";
+const OUT_OF_ROOM: &str =
+    "AI-modellen fick inte plats med svaret. Starta ny chatt eller fråga snävare.";
 
 /// A task with several changes needs a round per step. Each approval adds one,
 /// so the limit does not cut a turn off after it has changed 2c8.
@@ -3200,7 +3200,7 @@ mod tests {
     #[test]
     fn format_repo_list_empty() {
         let out = format_repo_list(None, "", "abc");
-        assert_eq!(out, "(tom lista från list_repositories)");
+        assert_eq!(out, "(inga repon)");
     }
 
     #[test]

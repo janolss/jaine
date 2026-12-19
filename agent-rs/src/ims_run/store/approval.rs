@@ -221,10 +221,7 @@ pub(super) fn retire_duplicate(
         return Ok(());
     }
     let (approved_id, message) = if let Some(id) = covered_build(tx, row, p)? {
-        (
-            id,
-            "Dubblett borttagen. Det befintliga byggmandatet gäller fortfarande.",
-        )
+        (id, "Dubblett borttagen.")
     } else {
         if p.purpose.as_deref() != Some("pilot_review")
             || !p.classes.is_empty()
@@ -245,10 +242,7 @@ pub(super) fn retire_duplicate(
         {
             return Ok(());
         }
-        (
-            answer.decision_id,
-            "Dubblett borttagen. Det tidigare pilotgodkännandet gäller fortfarande.",
-        )
+        (answer.decision_id, "Dubblett borttagen.")
     };
     let retired = tx.execute(
         "UPDATE decisions SET status='superseded',resolved_at=?3
@@ -330,7 +324,7 @@ pub(super) fn record(
     events.push(ev(
         "evidence.auto",
         Level::Info,
-        "Pilotgodkännandet dokumenterades automatiskt",
+        "Pilotgodkännande sparat",
         json!({"itemId":"pilot_approval","artifactId":id,"decisionId":answer.decision_id}),
     ));
     Ok(())

@@ -242,8 +242,8 @@ async function request(path, options = {}) {
 }
 
 function showError(error) {
-  JAIneFeedback.notify(`Kunde inte bekräfta körningens tillstånd: ${error.message}`, { error: true, key: "connection" });
-  $("connection").textContent = "Tillståndet är inte bekräftat just nu.";
+  JAIneFeedback.notify(`Körningen kunde inte hämtas: ${error.message}`, { error: true, key: "connection" });
+  $("connection").textContent = "Inte hämtat än.";
   $("connection").className = "";
   $("fresh-target").hidden = true;
   $("state").textContent = run ? `${run.state} (inaktuell)` : "Ej ansluten";
@@ -266,26 +266,26 @@ function elapsed(at) {
 
 // The run's five phases, in the order the server reports them.
 const PHASES_INFO = {
-  preparation: ["Inventera och förbered", "Inventera och förbered: underlaget läses", "Läser underlag, skapar processregister och förslag på pilotprocess."],
-  pilot_scope: ["Välj pilotprocess", "Välj pilotprocess: välj första process att skapa ", "En process väljs som pilot och du ger ett begränsat skrivmandat för att skapa den i 2c8."],
-  pilot_review: ["Bygg och granska pilot", "Bygg och granska pilotprocess: pilotprocessen byggs så att du kan granska den", "Pilotprocessen byggs i 2c8 och du granskar den. Pilotens upplägg används sedan som referens för resterande processer."],
-  build: ["Bygg resterande processer", "Bygg resterande processer: processerna byggs en i taget", "Varje process byggs och granskas i 2c8 med utgångspunkt i den pilot du godkände som mall."],
-  delivery: ["Godkänn leverans", "Godkänn leverans: slutkontroll och godkännande", "Helheten kontrolleras (språk, dokumentlänkar, navigation och täckning) och du godkänner leveransen."],
+  preparation: ["Inventera och förbered", "Inventera och förbered: underlaget läses", "Läser underlaget, gör processregister, föreslår pilot."],
+  pilot_scope: ["Välj pilotprocess", "Välj pilotprocess: första processen", "Du väljer pilot och tillåter att den byggs."],
+  pilot_review: ["Bygg och granska pilot", "Bygg och granska pilot", "Piloten byggs och du granskar den. Resten byggs likadant."],
+  build: ["Bygg resterande processer", "Bygg resterande processer: processerna byggs en i taget", "Varje process byggs och granskas enligt piloten."],
+  delivery: ["Godkänn leverans", "Godkänn leverans: slutkontroll", "Språk, dokumentlänkar, navigation och täckning kontrolleras."],
 };
 // What a yes answers, by what the run asks for.
 const APPROVE_TEXT = {
-  preparation_review: ["Ja, förberedelsen stämmer", "Ja betyder att underlaget och processregistret är rätt och att körningen får gå vidare."],
-  pilot_write: ["Ja, bygg pilotprocessen", "Ja betyder att körningen får skriva pilotprocessen i målrepot."],
-  pilot_review: ["Ja, piloten är bra", "Ja betyder att pilotprocessen blir mallen för resten."],
-  build_write: ["Ja, tillåt ändringen i 2c8", "Ja betyder att körningen får göra den ändring i 2c8 som frågan ovan beskriver."],
-  delivery_review: ["Ja, godkänn leveransen", "Ja betyder att helheten är godkänd och körningen avslutas."],
+  preparation_review: ["Ja, förberedelsen stämmer", "Ja: underlaget och processregistret stämmer."],
+  pilot_write: ["Ja, bygg pilotprocessen", "Ja: piloten byggs."],
+  pilot_review: ["Ja, piloten är bra", "Ja: resten byggs som piloten."],
+  build_write: ["Ja, tillåt ändringen i 2c8", "Ja: ändringen görs."],
+  delivery_review: ["Ja, godkänn leveransen", "Ja: körningen avslutas."],
 };
 function clock(at) {
   return Number.isSafeInteger(at) ? new Date(at).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" }) : "";
 }
 
 const TOOL_WORK = {
-  ims_source_list: "Går igenom källistan",
+  ims_source_list: "Går igenom källorna",
   ims_source_search: "Söker i källorna",
   ims_source_read: "Läser en källa",
   ims_flow_inventory: "Noterar flödena i ett dokument",
@@ -293,7 +293,7 @@ const TOOL_WORK = {
   ims_read_artifact: "Läser ett underlag",
   ims_record_plan_item: "Registrerar ett underlag",
   ims_record_model: "Noterar en modell",
-  ims_work_item: "Arbetar med arbetslistan",
+  ims_work_item: "Uppdaterar arbetslistan",
   ims_request_decision: "Förbereder ett beslut",
   get_methodology: "Läser metoden",
   propose_model_from_text: "Tar fram ett modellförslag",
@@ -310,7 +310,7 @@ function showWork() {
     && ["running", "reconciling", "stopping"].includes(run.state);
   $("step-now").hidden = !stale;
   $("step-now").textContent = stale
-    ? TOOL_WORK[working] || `Använder verktyget ${working}`
+    ? TOOL_WORK[working] || working
     : "";
 }
 function showPhases() {
@@ -327,7 +327,7 @@ function showPhases() {
     const note = document.createElement("small");
     const time = clock(phase.at);
     note.textContent = phase.status === "done" ? (time ? (phase.id === "build" ? `klar ${time}` : `godkänd ${time}`) : "klar")
-      : phase.status === "current" ? (waitingForUser ? "väntar på ditt beslut" : time ? `pågår · från ${time}` : "pågår")
+      : phase.status === "current" ? (waitingForUser ? "väntar på ditt beslut" : time ? `pågår sedan ${time}` : "pågår")
       : "väntar";
     item.append(label, note);
     if (phase.status === "current") item.setAttribute?.("aria-current", "step");
@@ -338,8 +338,8 @@ function showPhases() {
   const shown = index < 0 ? phases.length - 1 : index;
   const [, title, text] = PHASES_INFO[phases[shown].id];
   $("phase-title").textContent = title;
-  $("phase-text").textContent = run.state === "completed" ? "Leveransen är godkänd och körningen är klar."
-    : waitingForUser ? "Väntar på ditt beslut. Granska underlaget i kortet bredvid." : text;
+  $("phase-text").textContent = run.state === "completed" ? "Leveransen är godkänd."
+    : waitingForUser ? "Väntar på ditt beslut." : text;
   const work = Array.isArray(run.work) ? run.work : [];
   $("work").hidden = !work.length;
   if (!work.length) return;
@@ -350,7 +350,7 @@ function showPhases() {
   $("work-list").replaceChildren(...work.map(entry => {
     const item = document.createElement("li");
     const mark = { done: "✓ ", active: "▶ ", update: "↻ " }[entry.status] || "○ ";
-    item.textContent = `${mark}${entry.kind === "L0" ? `Översikt (L0) ${entry.name}` : entry.name}`;
+    item.textContent = `${mark}${entry.kind === "L0" ? `Översikt: ${entry.name}` : entry.name}`;
     if (entry.status === "active") item.className = "ims-active";
     return item;
   }));
@@ -401,10 +401,10 @@ function showStatistics(stats) {
       return sums ? format(sums) : "–";
     })));
   }
-  rows.push(row("Klocktid, första till sista händelsen", [duration(stats.totals.clockMs), "", "", ""]));
-  rows.push(row("Övrig tid (egen bearbetning, glapp)", [duration(stats.totals.otherMs), "", "", ""]));
+  rows.push(row("Total tid", [duration(stats.totals.clockMs), "", "", ""]));
+  rows.push(row("Övrig tid", [duration(stats.totals.otherMs), "", "", ""]));
   $("statistics-table").replaceChildren(...rows);
-  $("statistics-note").textContent = "Aktiv tid är modellens anrop och verktygen. Väntan är tiden från att ett beslut begärs till att du svarar. Faserna följer vilken fas varje modellanrop gjordes i.";
+  $("statistics-note").textContent = "Aktiv tid: AI-modellen och verktygen arbetar. Väntan: från fråga till svar.";
   if (stats.sourceCoverage?.summary) $("statistics-note").textContent += " " + stats.sourceCoverage.summary;
   $("statistics").hidden = false;
 }
@@ -422,7 +422,7 @@ async function loadStatistics() {
 }
 function render(snapshot) {
   if (!snapshot || !Number.isSafeInteger(snapshot.revision) || !Number.isSafeInteger(snapshot.eventSeq)) {
-    throw new Error("Ogiltig körningsbild från servern");
+    throw new Error("Ogiltigt svar från JAIne.");
   }
   run = snapshot;
   $("start").hidden = true;
@@ -449,7 +449,7 @@ function render(snapshot) {
   if (attempt) {
     const status = {
       waiting: "väntar",
-      headersReceived: "svar klart · inväntar data",
+      headersReceived: "hämtar resultatet",
       receiving: "tar emot svar",
     }[attempt.state];
     if (status) progress.push(status);
@@ -458,7 +458,7 @@ function render(snapshot) {
   }
   if (lastTool) progress.push(`senaste verktyg: ${lastTool}`);
   $("progress-detail").textContent = run.state === "stopping"
-    ? "Avbrott begärt; ett redan skickat anrop kan fortfarande slutföras."
+    ? "Stopp begärt."
     : progress.join(" · ");
   $("stop").disabled = !["queued", "running", "waitingForDecision", "reconciling"].includes(run.state);
   $("resume").disabled = !["stopped", "blocked"].includes(run.state);
@@ -466,14 +466,14 @@ function render(snapshot) {
   $("message-text").disabled = run.state === "completed" || pendingMessage !== null;
   $("message-send").disabled = run.state === "completed" || sendingMessage;
   $("stop-detail").textContent = run.stopInfo
-    ? "Avbrott bekräftat. Redan utförda ändringar bevaras."
+    ? "Stoppad. Gjorda ändringar ligger kvar."
     : "";
   const unresolved = run.unresolvedOperations || [];
   const target = run.approvedRepositoryName || run.newRepositoryName;
   // A confirmed target needs no reminder; only a repository still to be created is shown.
   $("repository-target").hidden = Boolean(run.repositoryId) || !target;
   $("repository-target").textContent = run.repositoryId
-    ? `Godkänt målrepo: ${target || "befintligt repo"}. Ett meddelande byter inte målrepo.`
+    ? `Repo: ${target || "befintligt repo"}`
     : target ? `Skriver till ett nytt tomt repo med namnet ${target}.` : "";
   // Another target is only an option while the pilot is not approved: after that the target is
   // settled, and a finished run has nothing left to move.
@@ -484,24 +484,22 @@ function render(snapshot) {
   $("block-detail").hidden = run.state !== "blocked" && !unresolved.length;
   const latestStateEvent = stateEvents.findLast(event => event.seq <= run.eventSeq);
   $("block-reason").textContent = run.state === "blocked"
-    ? cursor < run.eventSeq ? "Hämtar blockeringsorsaken …"
+    ? cursor < run.eventSeq ? "Hämtar orsaken …"
       : latestStateEvent?.kind === "run.failed"
       ? `Blockerad: ${fieldText(latestStateEvent.message)}`
-      : "Blockerad: orsaken är ännu inte tillgänglig i händelsehistoriken."
+      : "Blockerad."
     : "";
   $("unresolved-operations").replaceChildren();
   for (const operation of unresolved) {
     const item = document.createElement("li");
-    item.textContent = `${operation.summary || operation.tool || operation.opId} · ${operation.state === "unknown" ? "okänt utfall" : operation.state}`;
+    item.textContent = `${operation.summary || operation.tool || operation.opId} · ${operation.state === "unknown" ? "oklart utfall" : operation.state}`;
     $("unresolved-operations").append(item);
   }
   $("resume-guidance").textContent = unresolved.length
     ? ["stopped", "blocked"].includes(run.state)
-      ? "Välj Fortsätt för att försöka stämma av skrivningarna innan nytt arbete kan börja. Avstämningen kan kräva ytterligare åtgärder."
-      : "Skrivningarnas utfall behöver stämmas av innan nytt arbete kan fortsätta."
-    : run.state === "blocked" && run.repositoryId && !$("fresh-target").hidden
-      ? "Fortsätt återupptar arbetet i samma repo. För ett annat mål väljer du Starta i nytt tomt repo."
-    : run.state === "blocked" ? "Åtgärda orsaken och välj Fortsätt för att försöka återuppta arbetet." : "";
+      ? "Välj Fortsätt för att kontrollera ändringarna."
+      : "Ändringarna måste kontrolleras innan arbetet fortsätter."
+    : run.state === "blocked" ? "Åtgärda orsaken och välj Fortsätt." : "";
   const decision = run.pendingDecision;
   if (targetDecisionId !== decision?.decisionId) {
     targetDecisionId = decision?.decisionId || null;
@@ -521,7 +519,7 @@ function render(snapshot) {
     renderText(summary, decision.summary || "");
     const revision = document.createElement("p");
     revision.className = "ims-muted";
-    revision.textContent = `Underlag revision ${decision.evidenceRevision ?? "okänd"}.`;
+    revision.textContent = `Version ${decision.evidenceRevision ?? "okänd"}.`;
     $("decision-detail").append(heading, summary, revision);
     for (const reference of decision.evidence || []) {
       const artifact = run.artifacts?.find(item => reference === item.artifactId || reference === `artifact:${item.name}`);
@@ -540,34 +538,36 @@ function render(snapshot) {
     const repositoryChange = Boolean(decision.previousRepositoryId);
     const aboutRepository = repositoryChange || Boolean(decision.repositoryId && decision.repositoryId !== run.repositoryId)
       || (writes && !decision.repositoryId);
-    const target = `${decision.repositoryName || (decision.repositoryId ? "målrepot" : "målrepo saknas")}${decision.primaryLocale ? ` · språk: ${decision.primaryLocale}${decision.secondaryLocale ? `, ${decision.secondaryLocale}` : ""}` : ""}${targetRepositoryError ? ` · ${targetRepositoryError}` : ""}`;
+    const target = [decision.repositoryName || (decision.repositoryId ? "repot" : ""),
+      decision.primaryLocale ? `språk: ${[decision.primaryLocale, decision.secondaryLocale].filter(Boolean).join(", ")}` : "",
+      targetRepositoryError].filter(Boolean).join(" · ") || "inget repo valt";
     const rights = decision.classes?.map(value => ({
-      create: "skapa modeller", modify: "ändra modeller", lock: "låsa målrepot",
+      create: "skapa modeller", modify: "ändra modeller", lock: "låsa repot",
     })[value] || value).join(", ");
     const policy = [
-      aboutRepository ? `Målrepo: ${target}` : "",
+      aboutRepository ? `Repo: ${target}` : "",
       decision.pilotTitle ? `pilotmodell: ${decision.pilotTitle}` : "",
-      writes ? `område: ${decision.area || "hela uppdraget"}` : "",
+      writes ? `omfattning: ${decision.area || "hela uppdraget"}` : "",
       rights || "",
     ].filter(Boolean).join(" · ");
-    const change = repositoryChange ? `Byte av målrepo: ${decision.previousRepositoryName || "tidigare repo"} → ${decision.repositoryName || "nytt repo"}. ` : "";
+    const change = repositoryChange ? `Byts från ${decision.previousRepositoryName || "tidigare repo"}. ` : "";
     $("decision-policy").textContent = policy ? `${change}${policy}.` : change;
     $("decision-policy").className = targetRepositoryError ? "ims-error" : "";
     const created = decision.newRepository;
     if (created) {
-      $("decision-policy").textContent = `Nytt repo skapas i 2c8 när du godkänner: ${created.name} · språk: ${[created.primaryLocale, created.secondaryLocale].filter(Boolean).join(", ")}. JAIne kontrollerar att namnet är ledigt. Skrivning i repot kräver ett eget beslut.`;
+      $("decision-policy").textContent = `Repot ${created.name} (${[created.primaryLocale, created.secondaryLocale].filter(Boolean).join(", ")}) skapas. Skrivning godkänns separat.`;
       $("decision-policy").className = "";
     }
     if (decision.kindChange) {
-      $("decision-policy").textContent = "Godkänner du ändras typen i arbetslistan. Skrivrättigheterna påverkas inte.";
+      $("decision-policy").textContent = "Typen byts. Inget annat ändras.";
       $("decision-policy").className = "";
     }
     if (decision.languages?.length && !decision.primaryLocale && (aboutRepository || decision.purpose === "preparation_review")) {
       $("decision-policy").textContent += ` Språk: ${decision.languages.join(", ")}.`;
     }
     const [approveLabel, approveMeaning] = created
-      ? ["Ja, skapa repot och godkänn", "Ja betyder att repot skapas i 2c8 och att du godkänner frågan ovan."]
-      : APPROVE_TEXT[decision.purpose] || ["Ja, godkänn", "Ja betyder att körningen får göra det som frågan ovan beskriver."];
+      ? ["Ja, skapa repot", "Ja: repot skapas."]
+      : APPROVE_TEXT[decision.purpose] || ["Ja, godkänn", ""];
     const options = Array.isArray(decision.options) && decision.options.length >= 2 ? decision.options : [];
     $("yes-no").hidden = options.length > 0;
     $("decision-note-label").textContent = options.length ? "Eller skriv ett eget svar:" : "Om svaret är nej: vad ska göras annorlunda?";
@@ -600,7 +600,7 @@ function render(snapshot) {
       button.disabled = run.state !== "waitingForDecision" || (index === 0 && writes && !decision.repositoryId);
     });
     $("approve").textContent = approveLabel;
-    $("approve-meaning").textContent = `${approveMeaning} Nej betyder att körningen inte gör det och i stället följer det du skriver i rutan.`;
+    $("approve-meaning").textContent = [approveMeaning, "Nej: JAIne följer det du skriver."].filter(Boolean).join(" ");
     $("approve").disabled = run.state !== "waitingForDecision" || (writes && !decision.repositoryId);
     $("request-changes").disabled = run.state !== "waitingForDecision";
   }
@@ -637,7 +637,7 @@ function appendList(container, label, items) {
   }
   if (!list.childElementCount) {
     const li = document.createElement("li");
-    li.textContent = "Inga bekräftade resultat ännu";
+    li.textContent = "Inga resultat än";
     list.append(li);
   }
   container.append(list);
@@ -652,7 +652,7 @@ async function loadDecisionRepository(snapshot, force = false) {
     render(snapshot);
   }
   if (!decision.repositoryId) {
-    targetRepositoryError = "skrivmandat kräver ett utpekat målrepo";
+    targetRepositoryError = "inget repo valt";
     render(snapshot);
     return;
   }
@@ -690,7 +690,7 @@ async function loadSources(snapshot) {
     const data = await request(`/v1/ims/source-manifests/${encodeURIComponent(snapshot.sourceManifestId)}?projectId=${encodeURIComponent(snapshot.projectId)}`);
     if (runId !== snapshot.runId) return;
     if (data.manifestId !== snapshot.sourceManifestId || data.projectId !== snapshot.projectId || !Array.isArray(data.sources)) {
-      throw new Error("Källmanifestet hör inte till körningen");
+      throw new Error("Fel källförteckning");
     }
     manifestSources = data.sources;
     renderSources();
@@ -703,7 +703,7 @@ async function loadSources(snapshot) {
 async function openArtifact(artifactId) {
   const requestedRun = runId;
   const detail = $("artifact-detail");
-  detail.textContent = "Hämtar versionsbundet underlag …";
+  detail.textContent = "Hämtar underlaget …";
   $("debug-card").open = true;
   try {
     const data = await request(`/v1/ims/runs/${encodeURIComponent(requestedRun)}/artifacts/${encodeURIComponent(artifactId)}`);
@@ -712,9 +712,9 @@ async function openArtifact(artifactId) {
     const title = document.createElement("h3");
     title.textContent = `${data.artifact.name} · version ${data.artifact.version}`;
     const sources = document.createElement("p");
-    sources.textContent = `Källor: ${data.sourceRefs?.map(sourceName).join(", ") || "inga angivna"}`;
+    sources.textContent = `Källor: ${data.sourceRefs?.map(sourceName).join(", ") || "inga"}`;
     const content = document.createElement("pre");
-    content.textContent = (data.currentSourceCoverage ? "Aktuell redovisning för körningen\n" + data.currentSourceCoverage + "\n\n" : "") + fieldText(data.content);
+    content.textContent = (data.currentSourceCoverage ? "Läget\n" + data.currentSourceCoverage + "\n\n" : "") + fieldText(data.content);
     detail.append(title, sources, content);
   } catch (error) {
     detail.textContent = `Underlaget kunde inte läsas: ${error.message}`;
@@ -724,8 +724,8 @@ async function openArtifact(artifactId) {
 function toast(event) {
   const kind = event.kind === "run.failed" ? "error" : event.kind === "stop.confirmed" ? "info" : "success";
   JAIneFeedback.notify(event.kind === "stop.confirmed"
-    ? `Avbrottet bekräftat. ${event.data?.unknownWrites ? "Skrivutfall behöver stämmas av." : "Inga okända skrivutfall."}`
-    : fieldText(event.message).split("\nKvarstående granskningsfynd:\n")[0] || (kind === "error" ? "Körningen misslyckades" : "Körningen är klar"),
+    ? `Stoppad.${event.data?.unknownWrites ? " Ändringar kontrolleras vid Fortsätt." : ""}`
+    : fieldText(event.message).split(/\nKvarstående (?:gransknings)?fynd:\n/)[0] || (kind === "error" ? "Körningen misslyckades" : "Körningen är klar"),
   { kind, context: "Körningen", key: "run" });
 }
 
@@ -740,15 +740,15 @@ function appendEvents(events, notify) {
       stateEvents.push(event);
     }
     if (event.kind === "run.completed") {
-      const [summary, ...findingParts] = fieldText(event.message).split("\nKvarstående granskningsfynd:\n");
+      const [summary, ...findingParts] = fieldText(event.message).split(/\nKvarstående (?:gransknings)?fynd:\n/);
       $("completion").hidden = false;
       $("completion-summary").textContent = summary;
       $("completion-findings").replaceChildren();
       if (findingParts.length) {
         const heading = document.createElement("h3");
-        heading.textContent = "Kvarstående granskningsfynd";
+        heading.textContent = "Kvarstående fynd";
         const list = document.createElement("ul");
-        for (const finding of findingParts.join("\nKvarstående granskningsfynd:\n").split(/\n- /)) {
+        for (const finding of findingParts.join("\n").split(/\n- /)) {
           const item = document.createElement("li");
           item.textContent = finding.replace(/^- /, "");
           list.append(item);
@@ -811,7 +811,7 @@ async function refresh() {
     startInitialized = false;
     pendingMessage = null;
     $("chat-log").replaceChildren();
-    throw new Error("Händelsesekvensen ändrades; läs om körningen");
+    throw new Error("Körningen har ändrats. Ladda om.");
   }
   await loadEvents(snapshot.eventSeq, -1);
   render(snapshot);
@@ -821,9 +821,9 @@ async function loadEvents(targetSeq, baseline) {
   do {
     const before = cursor;
     const page = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/events?after=${before}&limit=100`);
-    if (page.gap || !Array.isArray(page.events)) throw new Error("Händelserna är inte sammanhängande; läs om körningen");
+    if (page.gap || !Array.isArray(page.events)) throw new Error("Historiken är ofullständig. Ladda om.");
     for (const event of page.events) appendEvents([event], event.seq > baseline);
-    if (cursor <= before && cursor < targetSeq) throw new Error("Saknade händelser i körningens historik");
+    if (cursor <= before && cursor < targetSeq) throw new Error("Historiken är ofullständig. Ladda om.");
   } while (cursor < targetSeq);
 }
 async function command(name, extra = {}) {
@@ -836,7 +836,7 @@ async function command(name, extra = {}) {
       body: JSON.stringify({ command: name, idempotencyKey: crypto.randomUUID(), expectedRevision, ...extra }),
     });
     if (!outcome.run || (name === "forkFromCheckpoint" && !outcome.forkedRun)) {
-      throw new Error("Ogiltigt kommandosvar från servern");
+      throw new Error("Ogiltigt svar från JAIne. Ladda om.");
     }
     const next = outcome.forkedRun || outcome.run;
     if (next.runId !== runId) {
@@ -862,7 +862,7 @@ async function command(name, extra = {}) {
   } catch (error) {
     if (error.status === 409 && error.body?.run) {
       render(error.body.run);
-      JAIneFeedback.notify("Körningen hade ändrats. Granska den nya revisionen innan du försöker igen.", { error: true });
+      JAIneFeedback.notify("Körningen har ändrats. Försök igen.", { error: true });
     } else {
       showError(error);
     }
@@ -888,13 +888,13 @@ $("message-form").onsubmit = async event => {
     const response = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/messages`, {
       method: "POST", body: JSON.stringify(pendingMessage),
     });
-    if (!Number.isSafeInteger(response.eventSeq)) throw new Error("Ogiltigt meddelandesvar från servern");
+    if (!Number.isSafeInteger(response.eventSeq)) throw new Error("Ogiltigt svar från JAIne.");
     pendingMessage = null;
     $("message-text").value = "";
-    $("message-status").textContent = `Meddelandet sparades (händelse ${response.eventSeq}). Det är inget godkännande.${["stopped", "waitingForDecision"].includes(run.state) ? " Det läses när arbetet fortsätter." : ""}`;
+    $("message-status").textContent = `Sparat. Inget godkännande.${["stopped", "waitingForDecision"].includes(run.state) ? " Läses när arbetet fortsätter." : ""}`;
   } catch (error) {
     if (error.status && error.status < 500) pendingMessage = null;
-    $("message-status").textContent = `Meddelandet kunde inte bekräftas: ${error.message}${pendingMessage ? ". Försök igen med samma meddelande." : ""}`;
+    $("message-status").textContent = `Kom kanske inte fram: ${error.message}${pendingMessage ? ". Skicka igen." : ""}`;
   } finally {
     sendingMessage = false;
     $("message-send").disabled = run?.state === "completed";
@@ -917,7 +917,7 @@ $("fresh-start").onclick = async () => {
   $("fresh-start").disabled = $("fresh-name").disabled = true;
   try {
     const created = await request("/v1/ims/runs", { method: "POST", body: JSON.stringify(pendingFresh) });
-    if (!created.runId || created.newRepositoryName !== name) throw new Error("Nytt målrepo kunde inte bekräftas");
+    if (!created.runId || created.newRepositoryName !== name) throw new Error("Repot kunde inte sparas");
     params.set("runId", created.runId);
     location.href = location.pathname + "?" + params + "#" + encodeURIComponent(token);
   } catch (error) {
@@ -1030,7 +1030,7 @@ function fillRunLevels(chosen) {
   const picked = $("run-model").value || agent.model;
   const levels = levelsOf(runModels.list.find(entry => entry.id === picked)?.metadata);
   for (const [phase] of PHASES) {
-    fillLevels($(`run-reasoning-${phase}`), levels, `Som allmänt (${levelName(agent.reasoningEffort || "standard")})`, chosen[phase]);
+    fillLevels($(`run-reasoning-${phase}`), levels, `Som i övrigt (${levelName(agent.reasoningEffort || "standard")})`, chosen[phase]);
   }
   $("run-reasoning-levels").hidden = !levels.length;
 }
@@ -1089,7 +1089,7 @@ async function loadModels() {
   try {
     const data = await request(`/v1/providers/${encodeURIComponent(provider)}/models`);
     if (generation !== modelLoad) return;
-    if (!Array.isArray(data.models) || !data.models.length) throw new Error("Inga modeller hittades.");
+    if (!Array.isArray(data.models) || !data.models.length) throw new Error("Inga AI-modeller hittades.");
     for (const model of data.models) {
       const option = document.createElement("option");
       option.value = model.id;
@@ -1099,19 +1099,19 @@ async function loadModels() {
     $("model").disabled = false;
     models = data.models;
     showReasoning();
-    $("model-status").textContent = `${data.models.length} modeller tillgängliga.${provider === "codex" ? " Codex är inte stabil för IMS: dess egna verktyg kan inte stängas av helt." : ""}`;
+    $("model-status").textContent = `${data.models.length} ${data.models.length === 1 ? "AI-modell" : "AI-modeller"}.${provider === "codex" ? " Codex kan vara osäkert med IMS." : ""}`;
   } catch (error) {
     if (generation !== modelLoad) return;
-    $("model-status").textContent = `${error.message} Logga in via projektvyn om providern kräver det.`;
+    $("model-status").textContent = `${error.message} Logga in vid behov.`;
   }
 }
 $("provider").onchange = loadModels;
 async function loadProviders() {
   const data = await request("/v1/providers");
-  if (!Array.isArray(data.providers)) throw new Error("Ogiltigt providersvar");
+  if (!Array.isArray(data.providers)) throw new Error("Ogiltigt svar från JAIne.");
   const available = data.providers.filter(provider =>
     provider.enabled && ["ollama", "copilot-2c8-grounded", "codex"].includes(provider.id));
-  if (!available.length) throw new Error("Ingen provider för IMS-körningar är tillgänglig");
+  if (!available.length) throw new Error("Ingen aktiv leverantör");
   for (const provider of available) {
     const option = document.createElement("option");
     option.value = provider.id;
@@ -1122,7 +1122,7 @@ async function loadProviders() {
 }
 $("create").onclick = async () => {
   if (!pendingCreate && (!selectionToken || $("model").disabled || !$("model").value)) {
-    JAIneFeedback.notify("Välj källmapp och en tillgänglig modell.", { error: true }); return;
+    JAIneFeedback.notify("Välj källmapp och AI-modell.", { error: true }); return;
   }
   $("create").disabled = true;
   try {
@@ -1163,7 +1163,7 @@ async function poll() {
 }
 
 if (!projectId || !token) {
-  showError(new Error("Projekt-ID eller behörighet saknas i länken"));
+  showError(new Error("Ofullständig länk"));
 } else if (runId) {
   poll();
 } else {

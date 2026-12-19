@@ -15,7 +15,7 @@ impl Store {
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
             let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
             tx.execute("INSERT INTO model_reviews(run_id,model_id,write_seq,error_count,warning_count,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,model_id) DO UPDATE SET write_seq=excluded.write_seq,error_count=excluded.error_count,warning_count=excluded.warning_count,reviewed_at=excluded.reviewed_at", params![row.run_id,model_id,seq,errors,warnings,now_ms()])?;
-            Ok(((), vec![ev("model.reviewed", Level::Info, "Modellgranskning registrerad", json!({"modelId":model_id,"errors":errors,"warnings":warnings,"writeSeq":seq}))]))
+            Ok(((), vec![ev("model.reviewed", Level::Info, "Modell granskad", json!({"modelId":model_id,"errors":errors,"warnings":warnings,"writeSeq":seq}))]))
         }).map(|(_, view)| view)
     }
 
@@ -56,7 +56,7 @@ impl Store {
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
             let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
             tx.execute("INSERT INTO translation_reviews(run_id,model_id,write_seq,passed,symbol_ids,unchanged) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,model_id) DO UPDATE SET write_seq=excluded.write_seq,passed=excluded.passed,symbol_ids=excluded.symbol_ids,unchanged=excluded.unchanged", params![row.run_id,model_id,seq,passed,json_text(&symbols),json_text(&unchanged)])?;
-            Ok(((), vec![ev("translations.reviewed", Level::Info, "Modellens språk granskade", json!({"modelId":model_id,"passed":passed,"unchanged":unchanged.len()}))]))
+            Ok(((), vec![ev("translations.reviewed", Level::Info, "Språk granskade", json!({"modelId":model_id,"passed":passed,"unchanged":unchanged.len()}))]))
         }).map(|(_, view)| view)
     }
 
@@ -75,7 +75,7 @@ impl Store {
                 vec![ev(
                     "coverage.incomplete",
                     Level::Info,
-                    "Processtäckningen kunde inte verifieras",
+                    "Processtäckningen kunde inte kontrolleras",
                     json!({}),
                 )],
             ))
@@ -109,7 +109,7 @@ impl Store {
                 (Ok(register), Ok(build)) => (register, build),
                 _ => {
                     tx.execute("DELETE FROM coverage_reviews WHERE run_id=?1", [&row.run_id])?;
-                    return Ok(((), vec![ev("coverage.incomplete", Level::Info, "Processtäckningen behöver aktuellt register och byggunderlag", json!({}))]));
+                    return Ok(((), vec![ev("coverage.incomplete", Level::Info, "Täckningskontrollen behöver aktuellt register och byggunderlag", json!({}))]));
                 }
             };
             tx.execute("INSERT INTO coverage_reviews(run_id,write_seq,root_model_id,register_artifact_id,build_artifact_id,expected_count,matched_models,passed,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(run_id) DO UPDATE SET write_seq=excluded.write_seq,root_model_id=excluded.root_model_id,register_artifact_id=excluded.register_artifact_id,build_artifact_id=excluded.build_artifact_id,expected_count=excluded.expected_count,matched_models=excluded.matched_models,passed=excluded.passed,reviewed_at=excluded.reviewed_at", params![row.run_id,seq,root,register,build,expected_count,json_text(&models),passed,now_ms()])?;
@@ -132,7 +132,7 @@ impl Store {
                 vec![ev(
                     "navigation.incomplete",
                     Level::Info,
-                    "Navigationen kunde inte verifieras",
+                    "Navigationen kunde inte kontrolleras",
                     json!({}),
                 )],
             ))
@@ -157,7 +157,7 @@ impl Store {
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
             let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
             tx.execute("INSERT INTO navigation_reviews(run_id,write_seq,root_model_id,reachable_models,reviewed_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(run_id) DO UPDATE SET write_seq=excluded.write_seq,root_model_id=excluded.root_model_id,reachable_models=excluded.reachable_models,reviewed_at=excluded.reviewed_at", params![row.run_id,seq,root,json_text(&models),now_ms()])?;
-            Ok(((), vec![ev("navigation.reviewed", Level::Info, "Modellnavigation granskad", json!({"rootModelId":root,"models":models.len(),"writeSeq":seq}))]))
+            Ok(((), vec![ev("navigation.reviewed", Level::Info, "Navigation granskad", json!({"rootModelId":root,"models":models.len(),"writeSeq":seq}))]))
         }).map(|(_, view)| view)
     }
 

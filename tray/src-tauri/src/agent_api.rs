@@ -63,7 +63,7 @@ impl Endpoint {
             .post(format!("{}/v1/settings/codex/sandbox", self.base_url))
             .header("Authorization", format!("Bearer {}", self.token))
             .send_empty()
-            .map_err(|_| "Kunde inte kontakta agenten".to_string())?;
+            .map_err(|_| "JAIne svarar inte.".to_string())?;
         if reply.status().is_success() {
             Ok(())
         } else {
@@ -162,7 +162,7 @@ impl Endpoint {
         if value["cleared"] == true {
             Ok(())
         } else {
-            Err("Loggen kunde inte nollställas.".into())
+            Err("Loggen kunde inte tömmas.".into())
         }
     }
 

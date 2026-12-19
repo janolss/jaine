@@ -64,7 +64,7 @@ fn manifest_dir(data: &Path, project_id: Uuid, manifest_id: Uuid) -> PathBuf {
 fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     let file = private_fs::open_private(path, false)?;
     if file.metadata().map_err(|error| error.to_string())?.len() > max {
-        return Err("Källan överskrider tillåten storlek".into());
+        return Err("Källan är för stor".into());
     }
     let mut bytes = Vec::new();
     file.take(max + 1)
@@ -92,10 +92,10 @@ pub(crate) fn create_manifest(
     folder: &str,
 ) -> Result<Manifest, String> {
     if !matches!(projects::lookup(data, project_id), ProjectLookup::Found) {
-        return Err("Projektet är inte tillgängligt".into());
+        return Err("Projektet finns inte".into());
     }
     if mission_text.trim().is_empty() || mission_text.len() > MAX_MISSION_BYTES {
-        return Err("Uppdraget måste innehålla text och får vara högst 1 MB".into());
+        return Err("Uppdraget ska ha text, högst 1 MB".into());
     }
     let root = folder_extract::resolve_folder(folder)?;
     let manifest_id = Uuid::new_v4();
@@ -111,17 +111,15 @@ pub(crate) fn create_manifest(
     for entry in entries {
         let source_id = Uuid::new_v4();
         let (status, sha256, chars) = match entry.status {
-            FileStatus::Extracted if entry.ext == "zip" => (
-                "unsupported: arkivlistning är inte källtext".to_owned(),
-                None,
-                0,
-            ),
+            FileStatus::Extracted if entry.ext == "zip" => {
+                ("Arkivlistan är inte källtext".to_owned(), None, 0)
+            }
             FileStatus::Extracted => {
                 total = total
                     .checked_add(entry.text.len())
                     .ok_or("Källmaterialet är för stort")?;
                 if total > MAX_CORPUS_BYTES {
-                    return Err("Källmaterialet överskrider 128 MB; välj ett mindre urval".into());
+                    return Err("Källorna överskrider 128 MB.".into());
                 }
                 let digest = projects::source_digest(&entry.text);
                 write_new(&dir.join(format!("{source_id}.txt")), entry.text.as_bytes())?;
@@ -159,7 +157,7 @@ pub(crate) fn create_manifest(
     };
     let bytes = serde_json::to_vec(&manifest).map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err("Källförteckningen är för stor".into());
+        return Err("Mappen har för många filer".into());
     }
     write_new(&dir.join("manifest.json"), &bytes)?;
     Ok(manifest)
@@ -179,7 +177,7 @@ pub(crate) fn load_manifest(
     )?;
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if manifest.project_id != project_id || manifest.manifest_id != manifest_id {
-        return Err("Källmanifestets projektbindning stämmer inte".into());
+        return Err("Källförteckningen hör till ett annat projekt".into());
     }
     Ok(manifest)
 }
@@ -189,7 +187,7 @@ fn source_text(data: &Path, manifest: &Manifest, source_id: Uuid) -> Result<Stri
         .sources
         .iter()
         .find(|source| source.source_id == source_id)
-        .ok_or("Källan finns inte i manifestet")?;
+        .ok_or("Källan finns inte i förteckningen")?;
     let digest = source
         .sha256
         .as_ref()
@@ -201,7 +199,7 @@ fn source_text(data: &Path, manifest: &Manifest, source_id: Uuid) -> Result<Stri
     )?;
     let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
     if &projects::source_digest(&text) != digest {
-        return Err("Källans innehåll skiljer sig från manifestet".into());
+        return Err("Källan har ändrats. Välj mappen igen.".into());
     }
     Ok(text)
 }
@@ -312,7 +310,7 @@ pub(crate) fn call_with_budget(
             let SearchArgs { query } =
                 serde_json::from_value(args).map_err(|error| error.to_string())?;
             if query.trim().is_empty() || query.len() > 256 {
-                return Err("Söktext måste vara 1–256 tecken".into());
+                return Err("Söktexten ska vara 1–256 tecken".into());
             }
             let needle = query.to_lowercase();
             let mut matches = Vec::new();
@@ -387,7 +385,7 @@ fn inventory_chunk(
 ) -> Result<(String, usize, bool), String> {
     let mut chars = text.chars();
     if offset > 0 && chars.nth(offset - 1).is_none() {
-        return Err("Offset ligger utanför källan".into());
+        return Err("Positionen ligger utanför källan".into());
     }
     let mut chunk = String::new();
     let mut next = offset;

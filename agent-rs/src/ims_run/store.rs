@@ -400,7 +400,7 @@ impl Store {
                 row.event_seq += 1;
                 tx.execute(
                     "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,'model.changed','info',?4,?5)",
-                    params![run_id, row.event_seq, now_ms(), "Modellen ändrades", json!({"from": row.agent.model, "to": model, "by": "user"}).to_string()],
+                    params![run_id, row.event_seq, now_ms(), "AI-modellen byttes", json!({"from": row.agent.model, "to": model, "by": "user"}).to_string()],
                 )?;
                 row.agent.model = model;
             }
@@ -771,7 +771,7 @@ impl Store {
             commit_row(
                 tx,
                 &mut row,
-                vec![ev("run.created", Level::Info, "Körningen skapades", json!({}))],
+                vec![ev("run.created", Level::Info, "Körningen startades", json!({}))],
             )?;
             Ok((view(tx, &row)?, true))
         })
@@ -851,7 +851,7 @@ impl Store {
                     vec![ev(
                         "fork.created",
                         Level::Info,
-                        "En ny gren skapades från kontrollpunkten",
+                        "Omgjord från tidigare punkt",
                         json!({"forkedRunId": id, "checkpointId": command.checkpoint_id}),
                     )]
                 }
@@ -1009,7 +1009,7 @@ impl Store {
                     vec![ev(
                         "repository.created",
                         Level::Success,
-                        "Målrepot skapades och bands till körningen",
+                        "Repot skapades",
                         json!({"repositoryId": repository_id}),
                     )],
                 ))
@@ -1668,7 +1668,7 @@ impl Store {
             if matches!(purpose, Some("pilot_review" | "delivery_review")) {
                 let unchanged = unchanged_titles(tx, row)?;
                 if !unchanged.is_empty() {
-                    summary.push_str(&format!("\n\nLika på alla språk enligt agenten (egennamn – kontrollera): {}", clip(&unchanged.join(", "), 900)));
+                    summary.push_str(&format!("\n\nLika på alla språk (namn, kontrollera): {}", clip(&unchanged.join(", "), 900)));
                 }
             }
             if kind_change.is_none() && purpose.is_none() && request.classes.is_empty() && request.new_repository.is_none()
@@ -2010,7 +2010,7 @@ impl Store {
                     vec![ev(
                         "repository.bound",
                         Level::Info,
-                        "Målrepot reserverades",
+                        "Repot valt",
                         json!({"repositoryId": repository_id}),
                     )],
                 ))
@@ -2222,7 +2222,7 @@ impl Store {
                 return Err(StoreError::Invalid(format!("each plan item needs its own evidence artifact: '{name}' is already the evidence for {other}. Save another artifact for {item_id}")));
             }
             tx.execute("INSERT INTO plan_evidence(run_id, item_id, artifact_id) VALUES (?1, ?2, ?3) ON CONFLICT(run_id, item_id) DO UPDATE SET artifact_id = excluded.artifact_id", params![row.run_id, item_id, artifact_id])?;
-            Ok(((), vec![ev("plan.evidence", Level::Info, format!("Underlag registrerat för {item_id}"), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))]))
+            Ok(((), vec![ev("plan.evidence", Level::Info, format!("Underlag sparat: {}", plan_item_label(item_id)), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))]))
         }).map(|(_, view)| view)
     }
 
@@ -2244,7 +2244,7 @@ impl Store {
                     tx,
                     row,
                     "unknown",
-                    "Modellanropets slutläge kunde inte bekräftas.",
+                    "Oklart hur AI-anropet slutade.",
                 )?;
                 row.state = RunState::Blocked;
                 events.push(ev(
@@ -2275,7 +2275,7 @@ impl Store {
                 vec![ev(
                     "reconcile.done",
                     Level::Info,
-                    "Tidigare skrivningar är avstämda",
+                    "Ändringar kontrollerade",
                     json!({}),
                 )],
             ))
@@ -2549,7 +2549,7 @@ impl Store {
                 vec![ev(
                     "write.reconciled",
                     Level::Info,
-                    format!("Skrivningen stämdes av: {new_state}"),
+                    (if applied { "Ändring kontrollerad: gjord" } else { "Ändring kontrollerad: inte gjord" }).to_string(),
                     json!({"opId": op_id, "applied": applied}),
                 )],
             ))
@@ -2629,13 +2629,13 @@ impl Store {
                             confirmed_at: Some(now_ms()),
                             unknown_writes: unknown,
                         });
-                        let mut events = close_inference(tx, row, "unknown", "Modellanropets slutläge kunde inte bekräftas efter omstart.")?;
+                        let mut events = close_inference(tx, row, "unknown", "Oklart hur AI-anropet slutade.")?;
                         row.state = RunState::Stopped;
                         // Writes with unknown outcome keep the reservation until reconciled.
                         if unknown == 0 {
                             release(tx, &row.run_id)?;
                         }
-                        events.push(ev("stop.confirmed", Level::Info, "Servern startades om; körningen väntar på Fortsätt",
+                        events.push(ev("stop.confirmed", Level::Info, "JAIne startades om. Välj Fortsätt.",
                             json!({"reason": "restart", "unknownWrites": unknown})));
                         Ok(((), events))
                     }
@@ -4232,7 +4232,7 @@ fn confirm_stop(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreE
             "Körningen stoppades".to_owned()
         } else {
             format!(
-                "Körningen stoppades; {unknown} skrivning(ar) har okänt utfall och stäms av vid Fortsätt"
+                "Stoppad. {unknown} oklara ändringar kontrolleras vid Fortsätt."
             )
         },
         json!({"unknownWrites": unknown}),
@@ -4264,7 +4264,7 @@ fn stop(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> {
         [&row.run_id],
         |r| r.get(0),
     )?;
-    let mut events = close_inference(tx, row, "cancelled", "JAIne avbröt väntan på modellen.")?;
+    let mut events = close_inference(tx, row, "cancelled", "Väntan på AI-modellen avbröts.")?;
     // The old worker can never reach the gate again, even if it is still alive.
     row.worker_epoch += 1;
     let requested = now_ms();
@@ -4313,7 +4313,7 @@ fn resume(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> 
     events.push(ev(
         "resume.requested",
         Level::Info,
-        "Fortsätt begärt; tillståndet verifieras före nytt arbete",
+        "Fortsätter.",
         json!({"unresolvedWrites": unresolved}),
     ));
     Ok(events)
@@ -4853,7 +4853,7 @@ fn fork(
     let mut events = vec![ev(
         "run.created",
         Level::Info,
-        format!("Gren från kontrollpunkten ”{label}”"),
+        format!("Omgjord från ”{label}”"),
         json!({"forkedFrom": row.run_id, "checkpointId": checkpoint_id, "carriedArtifacts": carried}),
     )];
     events.extend(inherited_events);
@@ -4913,4 +4913,22 @@ fn need_row(tx: &Transaction, run_id: &str, id: &str) -> Result<Option<Value>, S
             },
         )
         .optional()?)
+}
+
+/// The plan item as the user reads it in an event.
+fn plan_item_label(item_id: &str) -> &str {
+    match item_id {
+        "sources" => "källor",
+        "register" => "processregister",
+        "preparation" => "förberedelse",
+        "design" => "design",
+        "pilot_scope" => "pilotval",
+        "repository_setup" => "repo",
+        "pilot_build" => "pilotbygge",
+        "pilot_approval" => "pilotgodkännande",
+        "build" => "bygge",
+        "review" => "granskning",
+        "delivery" => "leverans",
+        other => other,
+    }
 }

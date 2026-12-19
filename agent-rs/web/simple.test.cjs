@@ -373,13 +373,13 @@ test("the model is changed in a running chat, within the provider, and the chat 
   assert.equal(calls.filter(call => call.url === "/v1/sessions").length, 1);
   assert.match(elements["session-summary"].textContent, /Lokal · fast/);
   assert.equal(elements["reasoning-container"].hidden, false);
-  assert.equal(elements.conversation.children.at(-1).textContent, "Modell: Fast");
+  assert.equal(elements.conversation.children.at(-1).textContent, "AI-modell: Fast");
   assert.equal(elements.model.disabled, false);
   // A refused change leaves the chat and the select as they were.
   elements.model.value = "auto";
   await elements.model.emit("change");
   assert.equal(elements.model.value, "fast");
-  assert.match(elements["chat-status"].textContent, /Modellen kunde inte bytas/);
+  assert.match(elements["chat-status"].textContent, /Kunde inte byta AI-modell/);
   assert.equal(elements.conversation.children.length, 1);
 });
 
@@ -493,7 +493,7 @@ test("a saved chat is continued in a new session with its earlier messages", asy
   assert.deepEqual(elements.conversation.children.map(item => item.children[0].textContent),
     ["Du", "JAIne"]);
   assert.equal(elements.conversation.children[1].children[1].textContent, "<b>Nio</b>");
-  assert.match(elements["session-status"].textContent, /Sparad chatt öppnad/);
+  assert.match(elements["session-status"].textContent, /16 senaste meddelandena/);
   assert.doesNotMatch(elements["session-status"].textContent, /sparas inte/);
   elements.message.value = "Mer";
   await elements["chat-form"].emit("submit");
@@ -510,7 +510,7 @@ test("a saved chat of another provider is not sent to the chosen one", async () 
   await ready;
   await choose(elements);
   await elements["saved-chats"].children[0].children[2].emit("click");
-  assert.match(elements["saved-status"].textContent, /Ny chatt, välj providern copilot-2c8-grounded/);
+  assert.match(elements["saved-status"].textContent, /Ny chatt, copilot-2c8-grounded och en AI-modell/);
   assert.equal(calls.some(call => call.url.endsWith("/open")), false);
 });
 
@@ -742,7 +742,7 @@ test("model fetch failure and empty list keep chat disabled and permit retry", a
   assert.equal(elements["models-status"].textContent, "Modellerna kunde inte hämtas");
   assert.equal(elements["retry-models"].hidden, false);
   await elements["retry-models"].emit("click");
-  assert.match(elements["models-status"].textContent, /Inga tillgängliga/);
+  assert.match(elements["models-status"].textContent, /Inga AI-modeller/);
   assert.equal(elements.start.disabled, true);
   await elements["retry-models"].emit("click");
   assert.equal(elements.model.value, "retry-id");
@@ -892,12 +892,12 @@ test("each change waits for the user's approval or denial", async () => {
   const [card] = cards(elements);
   const [, summary, details, approve] = card.children;
   assert.match(summary.textContent, /update_titles/);
-  assert.doesNotMatch(summary.textContent, /kan inte ångras/);
+  assert.doesNotMatch(summary.textContent, /Kan inte ångras/);
   assert.equal(details.textContent, JSON.stringify({ title: "<ny>" }, null, 2));
   approve.emit("click");
   await settled();
   const [, warning, , , deny] = cards(elements)[1].children;
-  assert.match(warning.textContent, /delete_model.*kan inte ångras/);
+  assert.match(warning.textContent, /delete_model.*Kan inte ångras/);
   // A second click on an answered card does not answer the next question.
   approve.emit("click");
   await settled();
@@ -1086,8 +1086,8 @@ test("a change can be approved for the whole session and revoked again", async (
   await settled();
   const [, summary, approve, all, deny] = cards(elements)[0].children;
   assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
-    ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
-  assert.match(summary.textContent, /inte om (några )?fler/);
+    ["Godkänn", "Godkänn alla", "Neka"]);
+  assert.match(summary.textContent, /JAIne frågar inte igen/);
   all.emit("click");
   await pending;
   const answer = calls.find(call => call.url === `/v1/approvals/${id}`);
@@ -1095,7 +1095,7 @@ test("a change can be approved for the whole session and revoked again", async (
     { sessionId: "session", approve: true, forSession: true });
   assert.equal(elements["session-approval"].hidden, false);
   assert.match(elements.conversation.children.at(-1).children[1].textContent,
-    /godkänt automatiskt för sessionen/);
+    /update_titles: godkänt automatiskt$/);
   await elements["revoke-approval"].emit("click");
   assert.equal(elements["session-approval"].hidden, true);
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { sessionId: "session" });
@@ -1110,7 +1110,7 @@ test("a call that must be approved alone offers no approval for the session", as
   const pending = elements["chat-form"].emit("submit");
   await settled();
   const buttons = cards(elements)[0].children.map(item => item.textContent);
-  assert.equal(buttons.includes("Godkänn alla ändringar i sessionen"), false);
+  assert.equal(buttons.includes("Godkänn alla"), false);
   cards(elements)[0].children[3].emit("click");
   await pending;
   assert.equal("forSession" in JSON.parse(calls.at(-1).options.body), false);
@@ -1139,7 +1139,7 @@ test("a failed turn warns that automatically approved changes may have run", asy
       approvals: [{ tool: "reuse_symbol", decision: "approved", bySession: true }] },
       /update_titles, reuse_symbol/],
     // Without a report, say that more may have run.
-    [null, /update_titles.*godkänts för sessionen kan också/],
+    [null, /update_titles.*Automatiskt godkända ändringar kan också/],
   ]) {
     const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc23";
     const { elements } = await localChat({
@@ -1302,7 +1302,7 @@ test("progress is shown on the status line while the answer runs and cleared whe
   await poll();
   assert.equal(line.textContent, "Förbereder svaret …");
   await poll();
-  assert.equal(line.textContent, "Väntar på modellen (8 s). Anrop: search_symbols.");
+  assert.equal(line.textContent, "Väntar på AI-modellen (8 s). Anrop: search_symbols.");
   await poll();
   assert.equal(line.textContent, "Kör update_titles (1 s). Anrop: …, search_symbols (misslyckades).");
   // A failed poll changes nothing.
@@ -1338,7 +1338,7 @@ test("the answer appears while it is written and gives way to the finished one",
   await settled();
   const [poll] = intervals.values();
   await poll();
-  assert.equal(elements["chat-status"].textContent, "Modellen tänker (4 s).");
+  assert.equal(elements["chat-status"].textContent, "AI-modellen tänker (4 s).");
   assert.equal(draft.hidden, true);
   await poll();
   assert.equal(elements["chat-status"].textContent, "Skriver svaret (4 s).");

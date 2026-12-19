@@ -20,7 +20,7 @@
       <h2 class="side-title">Sparade chattar</h2>
       <p id="saved-status" role="status"></p>
       <div id="saved-chats"></div>
-      <p class="side-hint">Chattarna visas för valt repository på den anslutna 2c8-adressen. Slå på sparande i inställningarna.</p>
+      <p class="side-hint">Sparade chattar för valt repo.</p>
       <footer class="profile">
         <button id="settings-open" type="button" class="icon" aria-label="Inställningar" title="Inställningar">⚙</button>
       </footer>
@@ -54,7 +54,7 @@
         <div id="project-cards" class="project-cards"></div>
         <div id="project-empty" class="empty-projects" hidden>
           <h2>Inga projekt ännu</h2>
-          <p id="empty-intro">Skapa ett projekt och välj mappen med era dokument..</p>
+          <p id="empty-intro">Skapa ett projekt och välj mappen med dokumenten.</p>
           <button id="empty-new" type="button" class="primary">Skapa ditt första projekt</button>
         </div>
       </section>
@@ -63,18 +63,18 @@
       <section class="chat" aria-label="Chatt">
         <!-- Shown until a chat has started: the provider is chosen here. -->
         <div id="setup-notes" class="empty-state">
-          <h1>Välj modellprovider</h1>
+          <h1>Välj leverantör</h1>
           <div id="provider-choices" class="choices" role="radiogroup" aria-label="Leverantör"></div>
           <select id="provider" class="visually-hidden" aria-hidden="true" tabindex="-1" disabled><option value="">Hämtar leverantörer …</option></select>
           <div class="login-row">
             <button id="login" type="button" class="quiet" disabled>Logga in</button>
             <span id="login-status" role="status"></span>
           </div>
-          <p id="connect-hint" class="hint">Anslut till 2c8 i inställningarna (kugghjulet) för att välja repository.</p>
+          <p id="connect-hint" class="hint">Anslut till 2c8 i inställningarna.</p>
           <p id="models-status" role="status"></p>
-          <button id="retry-models" type="button" class="quiet" hidden>Hämta modeller igen</button>
+          <button id="retry-models" type="button" class="quiet" hidden>Hämta igen</button>
           <details id="model-details-container" hidden>
-            <summary>Debug: Modelldata från leverantören</summary>
+            <summary>Felsökning: modelldata</summary>
             <pre id="model-details"></pre>
           </details>
         </div>
@@ -82,7 +82,7 @@
         <!-- Outside the live region, so a screen reader is not read every change. -->
         <div id="chat-draft" class="message draft" hidden></div>
         <div id="session-approval" class="message approval" role="status" hidden>
-          <span>Alla ändringar godkänns automatiskt i den här chatten.</span>
+          <span>Alla ändringar godkänns automatiskt.</span>
           <button id="revoke-approval" type="button">Fråga mig om varje ändring igen</button>
         </div>
       </section>
@@ -92,7 +92,7 @@
         <!-- One frame holds the message, the choices for it and the button that sends it. -->
         <div class="composer-box">
           <label for="message" class="visually-hidden">Meddelande</label>
-          <textarea id="message" rows="6" placeholder="Vad vill du göra i repositoryt?" disabled></textarea>
+          <textarea id="message" rows="6" placeholder="Vad vill du göra?" disabled></textarea>
           <div class="composer-bar">
             <!-- Repository, model and reasoning level, in that order. -->
             <div id="setup" class="pick-group">
@@ -102,7 +102,7 @@
               </div>
               <div class="pick">
                 <label for="model" class="visually-hidden">Modell</label>
-                <select id="model" disabled><option value="">Välj leverantör för att hämta modeller</option></select>
+                <select id="model" disabled><option value="">Välj leverantör</option></select>
               </div>
               <div id="reasoning-container" class="pick" hidden>
                 <label for="reasoning" class="visually-hidden">Resonemangsnivå</label>
@@ -116,7 +116,7 @@
                   <circle id="context-fill" cx="12" cy="12" r="9" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 12 12)"/>
                 </svg>
               </button>
-              <button id="stop" type="button" class="deny" hidden>Avbryt svaret</button>
+              <button id="stop" type="button" class="deny" hidden>Stoppa svaret</button>
               <button id="send" class="primary" aria-label="Skicka" title="Skicka" disabled><span aria-hidden="true">↑</span></button>
             </div>
           </div>
@@ -133,7 +133,7 @@
       <label for="project-name">Projektnamn</label>
       <input id="project-name" maxlength="256" required placeholder="Till exempel: Kundserviceprocesser">
       <label for="project-scope">Kort beskrivning <span>Valfritt</span></label>
-      <textarea id="project-scope" rows="3" maxlength="8192" placeholder="Grundinformation till agenten, till exempel omfattning, språk och reponamn"></textarea>
+      <textarea id="project-scope" rows="3" maxlength="8192" placeholder="Omfattning, språk, reponamn"></textarea>
       <p id="project-create-status" role="status"></p>
       <div class="dialog-actions">
         <button id="project-create-cancel" type="button">Avbryt</button>
@@ -146,14 +146,14 @@
     <h2 id="settings-title">Inställningar</h2>
     <section>
       <h3>2c8-anslutning</h3>
-      <p class="hint">Adress och nyckel sparas krypterat på den här datorn. De används nästa gång JAIne startar.</p>
-      <label for="base-url">Adress till 2c8-backend</label>
+      <p class="hint">Sparas krypterat. Gäller vid nästa start.</p>
+      <label for="base-url">Adress till 2c8</label>
       <input id="base-url" type="url" placeholder="https://.../mt-backend">
       <label for="api-key">2c8 API-nyckel</label>
-      <input id="api-key" type="password" autocomplete="off" placeholder="Lämna tomt för att behålla den sparade nyckeln (samma adress)">
-      <label class="checkbox"><input id="writes" type="checkbox"> Tillåt ändring och radering i testmiljön (du godkänner varje anrop)</label>
-      <button id="connect" type="button" class="primary">Anslut och hämta repositoryn</button>
-      <button id="save-settings" type="button" hidden>Spara för nästa start</button>
+      <input id="api-key" type="password" autocomplete="off" placeholder="Lämna tomt för att behålla nyckeln">
+      <label class="checkbox"><input id="writes" type="checkbox"> Tillåt ändring och radering</label>
+      <button id="connect" type="button" class="primary">Anslut</button>
+      <button id="save-settings" type="button" hidden>Spara</button>
       <button id="forget-settings" type="button" class="deny">Glöm sparade inställningar</button>
       <p id="connect-status" role="status"></p>
     </section>
@@ -164,15 +164,15 @@
     </section>
     <section>
       <h3>Felsökning</h3>
-      <p class="hint">Debugloggen visar tekniska uppgifter om anrop. Äldre loggar och utökad felsökning kan innehålla dokumenttext. Den slås på i tray-appens inställningar (Debugloggning) och är avstängd som standard.</p>
+      <p class="hint">Loggar tekniska uppgifter om anrop. Äldre loggar kan innehålla dokumenttext. Slås på i tray-appen.</p>
       <p id="debug-log-state" class="hint"></p>
       <button id="debug-log-open" type="button" class="quiet">Visa debugloggen</button>
-      <button id="debug-log-clear" type="button" class="quiet">Nollställ loggen</button>
+      <button id="debug-log-clear" type="button" class="quiet">Töm loggen</button>
       <pre id="debug-log-text" class="debug-log" tabindex="0" hidden></pre>
     </section>
     <section>
       <h3>Plugin</h3>
-      <p class="hint">Pluginet i Modeling Tool hittar agenten själv och använder samma inställningar. Om du måste ange dem för hand kan du kopiera dem här.</p>
+      <p class="hint">Pluginet i Modeling Tool använder samma inställningar. Kopiera dem här vid behov.</p>
       <button id="copy-address" type="button" class="quiet">Kopiera agentens adress</button>
       <button id="copy-token" type="button" class="quiet">Kopiera agenttoken</button>
       <p id="copy-status" role="status"></p>

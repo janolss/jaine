@@ -152,10 +152,7 @@ pub fn activate(app: &AppHandle, stop: impl FnOnce() -> Result<(), String>, resu
     };
     if let Err(error) = stop() {
         *state.ready.lock().unwrap() = Some(ready);
-        say(
-            app,
-            format!("Uppdateringen startades inte: {error} Försök igen om en stund."),
-        );
+        say(app, format!("Uppdateringen misslyckades: {error}"));
         return;
     }
     let version = ready.update.version.clone();

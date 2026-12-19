@@ -398,7 +398,7 @@ fn item_event(action: &str, work: &WorkItem, done: i64, total: i64) -> NewEvent 
     let label = if action == "finished" {
         "Klar:"
     } else {
-        "Arbetspost:"
+        "Post:"
     };
     ev(
         "item.changed",

@@ -80,7 +80,7 @@ test("enabled Codex can be selected for IMS and loads its models with a warning"
   assert.ok(h.calls.some(call => call.url === "/v1/providers/codex/models"));
   assert.equal(h.node("model").disabled, false);
   assert.equal(h.node("model").children[0].value, "codex-model");
-  assert.match(h.node("model-status").textContent, /Codex är inte stabil för IMS/);
+  assert.match(h.node("model-status").textContent, /Codex kan vara osäkert med IMS/);
 });
 
 test("disabled Codex is not offered for IMS", async () => {
@@ -195,8 +195,8 @@ test("blocked run restores current reason and unknown writes without replaying o
   await flush();
   assert.equal(h.node("block-detail").hidden, false);
   assert.match(h.node("block-reason").textContent, /Skrivningens utfall är okänt/);
-  assert.equal(h.node("unresolved-operations").children[0].textContent, "Skriv <pilot> · okänt utfall");
-  assert.match(h.node("resume-guidance").textContent, /Fortsätt.*stämma av/);
+  assert.equal(h.node("unresolved-operations").children[0].textContent, "Skriv <pilot> · oklart utfall");
+  assert.match(h.node("resume-guidance").textContent, /Fortsätt.*kontrollera/);
   assert.equal(h.node("resume").disabled, false);
   assert.equal(h.node("app-feedback").hidden, true);
   await h.node("resume").onclick();
@@ -211,7 +211,7 @@ test("blocked run does not attribute an old failure after resume", async () => {
     response({ events: [event(1, "run.failed"), event(2, "resume.requested"), event(3, "progress")], gap: false }),
   ]);
   await flush();
-  assert.match(h.node("block-reason").textContent, /orsaken är ännu inte tillgänglig/);
+  assert.match(h.node("block-reason").textContent, /^Blockerad\.$/);
   assert.doesNotMatch(h.node("block-reason").textContent, /run.failed/);
 });
 
@@ -415,7 +415,7 @@ test("free chat saves a run message without approving a pending decision", async
   const sent = h.calls.find(call => call.url.endsWith("/messages"));
   assert.equal(JSON.parse(sent.options.body).text, "Behöver vi ändra piloten?");
   assert.equal(h.calls.some(call => call.url.endsWith("/commands")), false);
-  assert.match(h.node("message-status").textContent, /inget godkännande/);
+  assert.match(h.node("message-status").textContent, /Inget godkännande/);
   h.timers.shift()();
   await flush();
   assert.match(h.node("chat-log").children[0].textContent, /Du: Behöver vi ändra piloten/);
@@ -455,7 +455,7 @@ test("writing approval names the repo and approves without checking for existing
   const policy = h.node("decision-policy").textContent;
   assert.match(policy, /TechSeed IMS/);
   assert.match(policy, /sv_SE, en_GB/);
-  assert.match(policy, /Byte av målrepo: Gamla repot/);
+  assert.match(policy, /Byts från Gamla repot/);
   assert.doesNotMatch(policy, /Innehåller|Inga modeller|Körningen får skriva|Godkännandet gäller/);
   assert.doesNotMatch(h.node("decision-policy").className, /warning|error/);
   assert.equal(h.node("approve").disabled, false);
@@ -471,7 +471,7 @@ test("the buttons say what a yes means, and a note for no does not follow to the
   ]);
   await flush();
   assert.equal(h.node("approve").textContent, "Ja, tillåt ändringen i 2c8");
-  assert.match(h.node("approve-meaning").textContent, /Ja betyder .*Nej betyder/);
+  assert.match(h.node("approve-meaning").textContent, /Ja: .*Nej: /);
   assert.match(fs.readFileSync(path.join(__dirname, "ims-run.html"), "utf8"), />Nej, gör så här i stället</);
   h.node("decision-note").value = "Gör det annorlunda";
   h.timers.shift()();
@@ -582,8 +582,8 @@ test("a decision that creates a repository says what will be created and can be 
     response({ events: [event(1, "decision.requested")], gap: false }),
   ]);
   await flush();
-  assert.match(h.node("decision-policy").textContent, /skapas i 2c8 när du godkänner: TechSeed IMS · språk: sv_SE, en_GB/);
-  assert.equal(h.node("approve").textContent, "Ja, skapa repot och godkänn");
+  assert.match(h.node("decision-policy").textContent, /Repot TechSeed IMS \(sv_SE, en_GB\) skapas/);
+  assert.equal(h.node("approve").textContent, "Ja, skapa repot");
   assert.equal(h.node("approve").disabled, false);
 });
 
@@ -657,10 +657,10 @@ test("the five phases and the work list show where the run is", async () => {
   const list = h.node("phase-list").children;
   assert.deepEqual(list.map(item => item.className), ["done", "done", "done", "current", "waiting"]);
   assert.equal(list[3].children[0].textContent, "Bygg resterande processer");
-  assert.match(list[3].children[1].textContent, /^pågår · från /);
+  assert.match(list[3].children[1].textContent, /^pågår sedan /);
   assert.equal(h.node("work-count").textContent, "1 av 3 processer klara");
   assert.equal(h.node("work-bar").value, 1);
-  assert.deepEqual(h.node("work-list").children.map(item => item.textContent), ["✓ Sales", "▶ Delivery", "○ Översikt (L0) TechSeed IMS"]);
+  assert.deepEqual(h.node("work-list").children.map(item => item.textContent), ["✓ Sales", "▶ Delivery", "○ Översikt: TechSeed IMS"]);
 });
 
 test("a run without phases shows no stepper", async () => {
@@ -733,7 +733,7 @@ test("a finished run shows totals and a column for each phase", async () => {
   assert.deepEqual(text(rows[1]), ["Modellanrop", "3", "1", "0", "2"]);
   const waited = rows.find(row => text(row)[0] === "Väntat på ditt beslut");
   assert.deepEqual(text(waited), ["Väntat på ditt beslut", "2 h 00 min", "0 s", "0 s", "0 s"]);
-  const clock = rows.find(row => text(row)[0].startsWith("Klocktid"));
+  const clock = rows.find(row => text(row)[0] === "Total tid");
   assert.equal(text(clock)[1], "5 h 05 min");
   assert.ok(h.calls.some(call => call.url === "/v1/ims/runs/r/statistics"));
 });
@@ -762,7 +762,7 @@ test("a blocked pilot can start fresh with the same sources and no old target or
   ]);
   await flush();
   assert.equal(h.node("fresh-target").hidden, false);
-  assert.match(h.node("resume-guidance").textContent, /samma repo/);
+  assert.match(h.node("resume-guidance").textContent, /Åtgärda orsaken/);
   h.node("fresh-name").value = " T8 ";
   await h.node("fresh-start").onclick();
   const post = h.calls.find(c => c.options.method === "POST");

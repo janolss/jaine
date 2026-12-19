@@ -156,7 +156,7 @@ pub(crate) trait Sources: Send + Sync {
         _source_id: &str,
         _relative_path: &str,
     ) -> Result<(String, String), String> {
-        Err("Källfilens plats kan inte verifieras".into())
+        Err("Källfilens plats kan inte kontrolleras".into())
     }
     /// A readable original (id, path in the folder) the document smoke test can link.
     fn smoke_candidate(
@@ -174,7 +174,7 @@ pub(crate) struct NoSources;
 
 impl Sources for NoSources {
     fn context(&self, _: &Path, _: &str, _: &str) -> Result<AgentContext, String> {
-        Err("Källtillgången är inte ansluten i den här JAIne-installationen.".into())
+        Err("Källorna kan inte läsas.".into())
     }
     fn call(
         &self,
@@ -184,7 +184,7 @@ impl Sources for NoSources {
         _: &str,
         _: Map<String, Value>,
     ) -> Result<String, String> {
-        Err("Källtillgången är inte ansluten.".into())
+        Err("Källorna kan inte läsas.".into())
     }
     fn verify(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
         Err("Källtillgången är inte ansluten.".into())
@@ -516,9 +516,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let _ = store.block(run_id, epoch, &why, json!({}));
             return End::Settled;
         }
-        Ok(Err(_)) => return End::Failed("Källunderlaget kunde inte förberedas.".into()),
+        Ok(Err(_)) => return End::Failed("Källorna kunde inte läsas in.".into()),
         Err(_) => {
-            return End::Failed("Tidsgränsen för att förbereda källunderlaget överskreds.".into());
+            return End::Failed("Inläsningen tog för lång tid.".into());
         }
     };
     if let Err(e) = store.remember_manifest(run_id, epoch, &ctx.sources) {
@@ -563,10 +563,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         let reason = match provision::named(d.backend, name, d.call_timeout).await {
             Ok(ids) if ids.is_empty() => None,
             Ok(_) => Some(format!(
-                "Namnet ”{name}” är upptaget. JAIne använder inte det befintliga repot. Frigör namnet i 2c8 och välj Fortsätt eller starta i ett nytt tomt repo med annat namn."
+                "Namnet ”{name}” är upptaget. Byt namn på det i 2c8 och välj Fortsätt, eller starta i nytt repo."
             )),
             Err(_) => Some(format!(
-                "Kunde inte kontrollera om namnet ”{name}” är ledigt i 2c8. Kontrollera anslutningen och välj Fortsätt."
+                "Kunde inte kontrollera om ”{name}” är ledigt. Välj Fortsätt."
             )),
         };
         if let Some(reason) = reason {
@@ -595,7 +595,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let _ = store.block(
                 run_id,
                 epoch,
-                &format!("{why} Lägg till språken i repot i 2c8 och välj Fortsätt."),
+                &format!("{why} Lägg till språken och välj Fortsätt."),
                 json!({}),
             );
             return End::Settled;
@@ -772,12 +772,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let details = json!({"rounds":idle_streak,"tools":direct_tools});
             if recovery == ToolRecovery::Restarted {
                 let why = if direct_call_failed {
-                    "Modellen fick inget verktygsanrop att lyckas inom sex rundor efter att kontexten startades om. Se verktygsloggen för det senaste felet.".to_owned()
+                    "AI-modellen misslyckades med verktygen sex gånger. Se loggen.".to_owned()
                 } else if direct_tools.is_empty() {
-                    "Modellen fortsätter att enbart rapportera steg eller ladda verktyg även efter omstart av kontexten.".to_owned()
+                    "AI-modellen rapporterar bara och arbetar inte.".to_owned()
                 } else {
                     format!(
-                        "Modellen försöker fortfarande aktivera redan tillgängliga verktyg efter omstart av kontexten ({}). Aktivering utför inget arbete.",
+                        "AI-modellen försöker slå på verktyg som redan är på ({}).",
                         direct_tools.join(", ")
                     )
                 };
@@ -801,7 +801,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     run_id,
                     epoch,
                     "tools.redirect",
-                    "Modellen uppmanades att anropa verktygen direkt med bibehållen historik.",
+                    "AI-modellen ombads använda verktygen direkt.",
                     details,
                 );
             } else {
@@ -826,7 +826,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     run_id,
                     epoch,
                     "tools.recovery",
-                    "Verktygsloopen avbröts. Fortsätter från sparat läge.",
+                    "Avbrutet. Fortsätter från sparat läge.",
                     details,
                 );
             }
@@ -850,7 +850,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 *in_use = current.agent.model.clone();
             } else {
                 return End::Failed(
-                    "Den här modellleverantören kan inte byta modell under en körning.".into(),
+                    "Leverantören kan inte byta AI-modell under körningen.".into(),
                 );
             }
         }
@@ -892,7 +892,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         state = now;
         let pending = match store.undelivered_messages(run_id) {
             Ok(pending) => pending,
-            Err(_) => return End::Failed("Nya kommentarer kunde inte läsas.".into()),
+            Err(_) => return End::Failed("Nya meddelanden kunde inte läsas.".into()),
         };
         for (seq, text) in &pending {
             messages.push(Message::new(
@@ -960,7 +960,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 .keep_result(run_id, &result.id, &result.tool, &result.content)
                 .is_err()
             {
-                return End::Failed("Ett tidigare verktygsresultat kunde inte sparas.".into());
+                return End::Failed("Ett resultat kunde inte sparas.".into());
             }
         }
         let compacted = !reduction.moved.is_empty();
@@ -1029,11 +1029,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             warned = true;
             let message = match limit {
                 Some(limit) => format!(
-                    "Anropet kan bli omkring {} tokens och ryms inte i modellens kontextgräns {limit} med {} tokens för svaret. Körningen fortsätter.",
+                    "Anropet blir ca {} tokens och ryms inte i gränsen {limit} med {} för svaret.",
                     estimate.cautious,
                     budget::REPLY_TOKENS
                 ),
-                None => "Modelltjänsten anger ingen kontextgräns; JAIne mäter anropen men kan inte kontrollera att de ryms.".to_owned(),
+                None => "Leverantören anger ingen kontextgräns.".to_owned(),
             };
             let _ = store.activity(
                 run_id,
@@ -1078,7 +1078,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         let _ = store.report_progress(
                             run_id,
                             epoch,
-                            "Modellens verktygsanrop kunde inte läsas. Ber den skriva det igen.",
+                            "AI-modellens verktygsanrop kunde inte läsas. Ber om nytt.",
                         );
                         messages.push(Message::new("user", format!(
                             "Your last tool call could not be read by the model server, so nothing was done ({}). Write the call again as valid JSON arguments: quote every string the same way, close every array and object, and save a long text in parts with append.",
@@ -1113,7 +1113,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if let Some((seq, _)) = pending.last()
             && store.acknowledge_messages(run_id, epoch, *seq).is_err()
         {
-            return End::Failed("Leveransen av nya kommentarer kunde inte sparas.".into());
+            return End::Failed("Kunde inte notera att meddelandena lästs.".into());
         }
         if crate::debuglog::enabled() {
             crate::debuglog::log(
@@ -1131,7 +1131,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let _ = store.block(
                     run_id,
                     epoch,
-                    "Agenten slutade arbeta utan att slutföra, begära ett beslut eller blockera.",
+                    "AI-modellen slutade utan resultat, fråga eller hinder.",
                     json!({"lastReply": clip(&reply, 500)}),
                 );
                 return End::Settled;
@@ -1338,7 +1338,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     _ => false,
                 };
                 if !valid {
-                    let why = "Den verifierade källfilen för dokumentröktestet är ändrad eller saknas; verifiera källorna och kör ett nytt röktest innan en modell skapas.";
+                    let why = "Dokumenttestets källfil har ändrats eller saknas. Testet görs om.";
                     tool_error("smokeSourceCheckFailed", why);
                     let mut message = Message::new("tool", json!({"error": why}).to_string());
                     message.tool_name = Some(name);
@@ -1383,7 +1383,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let query = search_query.as_str();
                 store.earlier_search(run_id, query, &view.source_manifest_id).ok().flatten().filter(|found| *found == 0).and_then(|_| {
                     store.note_search(run_id, query, &view.source_manifest_id, 0).ok()?;
-                    let _ = store.activity(run_id, epoch, "search.reused", "Upprepad sökning besvarad utan sökning", json!({"previousMatches": 0, "sourceRegistryChanged": false, "queryChars": query.chars().count()}));
+                    let _ = store.activity(run_id, epoch, "search.reused", "Upprepad sökning; förra svaret används", json!({"previousMatches": 0, "sourceRegistryChanged": false, "queryChars": query.chars().count()}));
                     Some(json!({"status": "already_investigated", "query": query, "previousMatches": 0, "sourceRegistryChanged": false,
                         "note": "The same search of the same sources found nothing before. Record it with ims_information_need (not_found, run_sources) and go on, or search for something different."}).to_string())
                 })
@@ -1592,7 +1592,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 let _ = store.block(
                                     run_id,
                                     epoch,
-                                    "Navigationskontrollen kunde inte sparas; läs trädet igen.",
+                                    "Navigationskontrollen kunde inte sparas. Görs om.",
                                     json!({}),
                                 );
                                 return End::Settled;
@@ -1612,7 +1612,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 let _ = store.block(
                                     run_id,
                                     epoch,
-                                    "Processtäckningen kunde inte sparas; kontrollera igen.",
+                                    "Täckningskontrollen kunde inte sparas. Görs om.",
                                     json!({}),
                                 );
                                 return End::Settled;
@@ -1637,7 +1637,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 )
                                 .is_err()
                             {
-                                let _ = store.block(run_id, epoch, "Dokumentkontrollen kunde inte sparas; kontrollera länkarna igen.", json!({}));
+                                let _ = store.block(run_id, epoch, "Dokumentkontrollen kunde inte sparas. Görs om.", json!({}));
                                 return End::Settled;
                             }
                         }
@@ -1660,7 +1660,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         json!({"ok": false, "outcome": "unknown", "opId": op_id}),
                     );
                     // Further writes are refused; the run waits for Fortsätt and a read-back.
-                    let _ = store.block(run_id, epoch, &format!("En skrivning har okänt utfall ({reason}). Inga fler skrivningar skickas före avstämning."), json!({}));
+                    let _ = store.block(run_id, epoch, &format!("Oklart om en ändring blev gjord ({reason}). Inga fler ändringar före kontroll."), json!({}));
                     return End::Settled;
                 }
                 // A built model is always reviewed next, so JAIne does that itself.
@@ -1858,7 +1858,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let _ = store.block(
         run_id,
         epoch,
-        "Agenten nådde rundgränsen; Fortsätt för att gå vidare från sparat läge.",
+        "Stegsgränsen nådd. Välj Fortsätt.",
         json!({}),
     );
     End::Settled
@@ -2188,7 +2188,7 @@ fn register_repository_setup<P: LlmProvider, B: Backend>(
             Err(_) => "failed",
         }
     };
-    let _ = store.activity(run_id, d.job.epoch, "evidence.auto", "Underlag registrerat av JAIne", json!({
+    let _ = store.activity(run_id, d.job.epoch, "evidence.auto", "Underlag sparat", json!({
         "itemId": "repository_setup", "origin": "verified_tool_results", "outcome": outcome,
         "checks": checks.iter().map(|c| json!({"type": c["type"], "passed": c["passed"]})).collect::<Vec<_>>()}));
 }
@@ -2272,7 +2272,7 @@ pub(super) fn register_build_evidence_with(
             .map(|(_, content, _)| (id.to_owned(), content))
     };
     let skipped = |reason: &str| {
-        let _ = store.activity(run_id, epoch, "evidence.auto", "Underlag registrerades inte av JAIne", json!({"itemId": "build", "origin": "work_list", "outcome": "skipped", "reason": reason}));
+        let _ = store.activity(run_id, epoch, "evidence.auto", "Underlaget kunde inte sparas", json!({"itemId": "build", "origin": "work_list", "outcome": "skipped", "reason": reason}));
         Err(reason.to_owned())
     };
     let (Some((pilot_build, _)), Some((_, approval))) =
@@ -2344,8 +2344,8 @@ async fn checked_smoke_source<P: LlmProvider, B: Backend>(
         () = d.job.cancel.cancelled() => Err("Körningen stoppades.".into()),
         result = tokio::time::timeout(d.call_timeout, check) => match result {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("Röktestets källa kunde inte kontrolleras.".into()),
-            Err(_) => Err("Tidsgränsen för kontroll av röktestets källa överskreds.".into()),
+            Ok(Err(_)) => Err("Dokumenttestets källa kunde inte kontrolleras.".into()),
+            Err(_) => Err("Kontrollen tog för lång tid.".into()),
         },
     }
 }
@@ -2536,7 +2536,7 @@ fn record_review(
     };
     if view.instruction_version == "ims-plan-v3" {
         store.record_model_review(run_id, epoch, &model, errors, warnings)
-            .map_err(|_| "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.")?;
+            .map_err(|_| "Granskningen kunde inte sparas. Görs om vid Fortsätt.")?;
         let kind = result
             .get("overviewKind")
             .and_then(Value::as_str)
@@ -2546,7 +2546,7 @@ fn record_review(
         // A check that did not cover every decided language does not pass.
         if let Some((passed, symbols, unchanged)) = translations_of(result) {
             store.record_translation_review(run_id, epoch, &model, passed && checked_languages(store, run_id, result), &symbols, &unchanged)
-                .map_err(|_| "Språkkontrollen kunde inte sparas; granska modellen igen efter återupptagning.")?;
+                .map_err(|_| "Språkkontrollen kunde inte sparas. Görs om vid Fortsätt.")?;
         }
         // The review read the model back, so a model the run created needs no extra call.
         if mode != Mode::Reconcile
@@ -2556,7 +2556,7 @@ fn record_review(
             store
                 .record_model(run_id, epoch, &model, title, true)
                 .map_err(
-                    |_| "Modellen kunde inte registreras; granska den igen efter återupptagning.",
+                    |_| "Modellen kunde inte noteras. Granskas om vid Fortsätt.",
                 )?;
             recorded = true;
         }
@@ -3588,7 +3588,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                         .map(|r| r.id.clone())
                         .collect::<Vec<_>>()
                 };
-                let _ = store.activity(run_id, epoch, "readiness.checked", "Beslutsförutsättningar kontrollerade", json!({
+                let _ = store.activity(run_id, epoch, "readiness.checked", "Beslutsunderlag kontrollerat", json!({
                     "purpose": purpose, "ready": requirements.iter().all(|r| r.status == "satisfied"),
                     "satisfied": ids("satisfied"), "missing": ids("missing"), "stale": ids("stale")}));
                 let evidence = store.decision_evidence(run_id, purpose).map_err(|e| {
@@ -3728,7 +3728,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             }
             let mut summary = need("summary")?.to_owned();
             if !findings.is_empty() {
-                summary.push_str("\nKvarstående granskningsfynd:\n- ");
+                summary.push_str("\nKvarstående fynd:\n- ");
                 summary.push_str(&findings.join("\n- "));
             }
             store.complete(run_id, epoch, &summary).map_err(err)?;
@@ -3943,23 +3943,23 @@ impl super::engine::AgentFactory for ProviderAgent {
             };
             let Some(registered) = crate::provider::registered_provider(&view.agent.provider)
             else {
-                return block("Den valda modellleverantören finns inte.");
+                return block("Leverantören finns inte.");
             };
             if !registered.enabled(&config) {
-                return block("Den valda modellleverantören är inte aktiverad.");
+                return block("Leverantören är inte aktiv.");
             }
             let client = match registered.model_client(&config, &view.agent.model, None, false) {
                 Ok(client) => client
                     .with_thinking(view.agent.reasoning_effort.as_deref())
                     .with_max_output(budget::REPLY_TOKENS),
-                Err(error) => return block(&format!("Modellklienten kunde inte startas: {error}")),
+                Err(error) => return block(&format!("AI-modellen kunde inte anslutas: {error}")),
             };
             let (Some(shared), Some(command)) = (
                 config.modelm8_process.clone(),
                 config.modelm8_command.clone(),
             ) else {
                 return block(
-                    "IMS-körningar kräver modelM8 via stdio; den anslutningen finns inte.",
+                    "modelM8 är inte igång. Starta om JAIne.",
                 );
             };
             let writer = if view.mandate.is_some()
@@ -3974,7 +3974,7 @@ impl super::engine::AgentFactory for ProviderAgent {
                     Ok(manager) => Some(Arc::new(manager)),
                     Err(error) => {
                         return block(&format!(
-                            "Körningens modelM8-process kunde inte startas: {error}"
+                            "modelM8 kunde inte starta: {error}"
                         ));
                     }
                 }
@@ -4064,15 +4064,20 @@ impl super::engine::AgentFactory for ProviderAgent {
                     if let Some(writer) = &writer {
                         let _ = writer.close().await;
                     }
+                    let mut lacking: Vec<&str> = missing.iter().map(|part| part.as_ref()).collect();
+                    if !scoped_documents {
+                        lacking.push("dokumentlänkning");
+                    }
+                    if !smoke_tool {
+                        lacking.push("dokumenttest");
+                    }
                     return block(&format!(
-                        "Den installerade modelM8-versionen saknar metod eller verktyg för IMS. Saknade metoddelar: {}. Dokumentkopplingsverktyg tillgängligt: {}. Dokumentröktest tillgängligt: {}. Uppdatera modelM8 och fortsätt körningen.",
-                        missing.join(", "),
-                        scoped_documents,
-                        smoke_tool
+                        "modelM8 saknar delar för IMS: {}. Uppdatera JAIne.",
+                        lacking.join(", ")
                     ));
                 }
                 if !missing.is_empty() || !scoped_documents || !smoke_tool {
-                    method.note = Some("Den installerade modelM8-versionen saknar delar av IMS-metoden; modellskrivning kräver en version som tillhandahåller dem.".into());
+                    method.note = Some("modelM8 saknar delar av IMS-metoden. Uppdatera JAIne.".into());
                 }
             }
             if job.cancel.is_cancelled() {

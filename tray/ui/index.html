@@ -22,7 +22,7 @@
         <input id="api-key" type="password" autocomplete="off" spellcheck="false">
         <small id="key-hint"></small>
       </label>
-      <label class="check"><input id="allow-writes" type="checkbox"> Tillåt att JAIne ändrar modeller i 2c8</label>
+      <label class="check"><input id="allow-writes" type="checkbox"> Tillåt ändring av modeller</label>
       <div class="row">
         <button id="save" type="submit">Spara</button>
         <span id="save-result" role="status"></span>
@@ -40,12 +40,12 @@
     <section>
       <h2>Codex</h2>
       <label class="check"><input id="codex-enabled" type="checkbox"> Aktivera Codex</label>
-      <small>Codex är inte stabil för IMS: leverantörens egna verktyg (kommandokörning, filändringar med mera) går inte att stänga av helt. En IMS-körning kan därför inte garanteras använda enbart JAIne:s verktyg. Aktivera bara om du förstår risken.</small>
+      <small>Codex kan vara osäkert med IMS: dess egna verktyg går inte att stänga av.</small>
       <div class="row"><span id="codex-status"></span><button id="codex-login" type="button">Logga in med ChatGPT</button></div>
       <div id="codex-sandbox-row" hidden>
         <details id="codex-sandbox-options">
           <summary>Förbered Windows-sandlådan</summary>
-          <p>Detta kan ändra lokala sandlådeinställningar och behörigheter.</p>
+          <p>Ändrar sandlådans inställningar och behörigheter.</p>
           <button id="codex-sandbox" type="button">Godkänn och förbered</button>
         </details>
         <span id="codex-sandbox-status" role="status"></span>
@@ -54,15 +54,15 @@
 
     <section>
       <h2>Program</h2>
-      <p id="settings-warning" role="status" hidden>Inställningarna kunde inte läsas. Uppdateringskontrollen är avstängd. Kontrollera dina val och ändra en inställning för att spara igen.</p>
+      <p id="settings-warning" role="status" hidden>Inställningarna kunde inte läsas. Uppdateringskontrollen är av.</p>
       <label class="check"><input id="autostart" type="checkbox"> Starta JAIne vid inloggning</label>
-      <label class="check"><input id="notify" type="checkbox"> Visa notis när JAIne slutar fungera</label>
+      <label class="check"><input id="notify" type="checkbox"> Notis när JAIne slutar fungera</label>
       <label class="check"><input id="check-updates" type="checkbox"> Sök efter uppdateringar</label>
-      <small>Appen frågar var sjätte timme github.com om det finns en ny version. Om rutan är avbockad skickas inget.</small>
+      <small>Frågar github.com var sjätte timme.</small>
       <label class="check"><input id="debug-log" type="checkbox"> Debugloggning</label>
-      <small>Loggar tekniska uppgifter om anrop. Ändringen startar om agenten. Äldre loggar kan innehålla dokumenttext.</small>
-      <div class="row"><button id="open-log" type="button">Öppna loggfil</button><button id="clear-log" type="button">Nollställ loggen</button></div>
-      <div class="row"><button id="restart" type="button">Starta om agenten</button></div>
+      <small>Loggar tekniska uppgifter om anrop. Äldre loggar kan innehålla dokumenttext.</small>
+      <div class="row"><button id="open-log" type="button">Öppna loggen</button><button id="clear-log" type="button">Töm loggen</button></div>
+      <div class="row"><button id="restart" type="button">Starta om</button></div>
     </section>
   </main>
   <script src="main.js"></script>

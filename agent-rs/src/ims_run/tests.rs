@@ -4274,7 +4274,7 @@ pub(crate) mod agent_loop {
                 assert!(
                     events
                         .iter()
-                        .any(|e| e.message.contains("fortfarande aktivera"))
+                        .any(|e| e.message.contains("slå på verktyg som redan är på"))
                 );
             }
         }
@@ -5103,7 +5103,7 @@ pub(crate) mod agent_loop {
                 .lock()
                 .unwrap()
                 .join("\n")
-                .contains("saknar beslutade språk: de_DE")
+                .contains("saknar språken de_DE")
         );
         assert!(
             store.decided_languages(&run).unwrap().is_empty(),
@@ -5894,7 +5894,7 @@ pub(crate) mod agent_loop {
             .find(|e| e.kind == "run.completed")
             .expect("completed with the explanation");
         assert!(
-            done.message.contains("Kvarstående granskningsfynd"),
+            done.message.contains("Kvarstående fynd"),
             "{}",
             done.message
         );

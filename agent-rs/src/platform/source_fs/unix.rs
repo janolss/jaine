@@ -149,7 +149,7 @@ impl Root {
             let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
             if fd < 0 {
                 return Err(format!(
-                    "Källan kunde inte öppnas utan symlänkar: {}",
+                    "Källan är en symlänk: {}",
                     std::io::Error::last_os_error()
                 ));
             }
