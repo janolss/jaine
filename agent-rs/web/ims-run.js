@@ -277,7 +277,7 @@ const APPROVE_TEXT = {
   preparation_review: ["Ja, förberedelsen stämmer", "Ja betyder att underlaget och processregistret är rätt och att körningen får gå vidare."],
   pilot_write: ["Ja, bygg pilotprocessen", "Ja betyder att körningen får skriva pilotprocessen i målrepot."],
   pilot_review: ["Ja, piloten är bra", "Ja betyder att pilotprocessen blir mallen för resten."],
-  build_write: ["Ja, tillåt ändringen i 2c8", "Ja betyder att körningen får göra den ändring i målrepot som frågan ovan beskriver."],
+  build_write: ["Ja, tillåt ändringen i 2c8", "Ja betyder att körningen får göra den ändring i 2c8 som frågan ovan beskriver."],
   delivery_review: ["Ja, godkänn leveransen", "Ja betyder att helheten är godkänd och körningen avslutas."],
 };
 function clock(at) {
@@ -475,7 +475,11 @@ function render(snapshot) {
   $("repository-target").textContent = run.repositoryId
     ? `Godkänt målrepo: ${target || "befintligt repo"}. Ett meddelande byter inte målrepo.`
     : target ? `Kräver ett nytt tomt repo med namnet ${target}.` : "";
-  $("fresh-target").hidden = !["stopped", "blocked", "completed"].includes(run.state)
+  // Another target is only an option while the pilot is not approved: after that the target is
+  // settled, and a finished run has nothing left to move.
+  const phase = Array.isArray(run.phases) ? run.phases.find(item => item.status === "current")?.id : undefined;
+  $("fresh-target").hidden = !["stopped", "blocked"].includes(run.state)
+    || !["preparation", "pilot_scope", "pilot_review"].includes(phase)
     || unresolved.length > 0 || !run.sourceManifestId || !run.agent;
   $("block-detail").hidden = run.state !== "blocked" && !unresolved.length;
   const latestStateEvent = stateEvents.findLast(event => event.seq <= run.eventSeq);

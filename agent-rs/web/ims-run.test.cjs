@@ -751,7 +751,8 @@ test("a run that is not finished shows no totals", async () => {
 test("a blocked pilot can start fresh with the same sources and no old target or mandate", async () => {
   const previous = { ...view(7, 1, "blocked"), repositoryId: "old", approvedRepositoryName: "T8",
     lastCheckpoint: { checkpointId: "cp" }, sourceManifestId: "manifest-1",
-    agent: { provider: "ollama", model: "model", reasoningEffort: "low" }, mandate: { repositoryId: "old" } };
+    agent: { provider: "ollama", model: "model", reasoningEffort: "low" }, mandate: { repositoryId: "old" },
+    phases: [{ id: "preparation", status: "done" }, { id: "pilot_scope", status: "done" }, { id: "pilot_review", status: "current" }] };
   const h = harness([
     response(previous),
     response({ models: [] }),
@@ -769,6 +770,25 @@ test("a blocked pilot can start fresh with the same sources and no old target or
   assert.deepEqual(JSON.parse(post.options.body), { projectId: "p", sourceManifestId: "manifest-1",
     provider: "ollama", model: "model", reasoningEffort: "low", newRepositoryName: "T8", idempotencyKey: "unique-key" });
   assert.match(h.context.location.href, /runId=fresh/);
+});
+
+test("once the pilot is approved, and after the delivery, no other target is offered", async () => {
+  for (const [state, current] of [["completed", "delivery"], ["blocked", "build"], ["stopped", "delivery"]]) {
+    const run = { ...view(7, 1, state), repositoryId: "repo", approvedRepositoryName: "T7-2",
+      lastCheckpoint: { checkpointId: "cp" }, sourceManifestId: "manifest-1",
+      agent: { provider: "ollama", model: "model", reasoningEffort: "low" },
+      phases: ["preparation", "pilot_scope", "pilot_review", "build", "delivery"].map(id => ({ id, status: id === current ? "current" : "done" })) };
+    const h = harness([
+      response(run),
+      response({ models: [] }),
+      response({ manifestId: "manifest-1", projectId: "p", sources: [] }),
+      response({ events: [event(1, state === "completed" ? "run.completed" : "run.failed")], gap: false }),
+    ]);
+    await flush();
+    assert.equal(h.node("fresh-target").hidden, true, `${state} in ${current}`);
+    assert.equal(h.node("repository-target").hidden, true, `${state} in ${current}`);
+    assert.doesNotMatch(h.node("resume-guidance").textContent, /nytt tomt repo/);
+  }
 });
 
 const ID = "5d49559b-1c34-46d0-8e24-e48593f6c39d";
