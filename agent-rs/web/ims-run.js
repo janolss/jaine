@@ -296,6 +296,7 @@ const TOOL_WORK = {
   ims_work_item: "Uppdaterar arbetslistan",
   ims_request_decision: "Förbereder ett beslut",
   get_methodology: "Läser metoden",
+  check_titles: "Kontrollerar namn",
   propose_model_from_text: "Tar fram ett modellförslag",
   apply_model_proposal: "Skapar modellen i 2c8",
   create_process_model: "Skapar en modell i 2c8",

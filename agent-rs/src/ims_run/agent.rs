@@ -2814,10 +2814,103 @@ fn review_errors_of(result: &Value) -> Option<(String, i64, i64)> {
     Some((model, errors, warnings))
 }
 
+/// The language the register's process names are written in: the decided default language
+/// once there is one, else the one the register states. Both, when given, are the same.
+fn register_language(register: &Value, decided: &[String]) -> Result<String, String> {
+    let stated = register
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    match (decided.first(), stated) {
+        (Some(first), Some(stated)) if !super::languages::same_language(first, stated) => Err(format!(
+            "the register says its names are in {stated}, but the default language of the run is {first}. Write every process name in {first}, set \"language\": \"{first}\" and save the register again."
+        )),
+        (Some(first), _) => Ok(first.clone()),
+        (None, Some(stated)) => Ok(stated.to_owned()),
+        (None, None) => Err("register needs \"language\": the default language of the repository, the first one in the assignment (for example \"sv_SE\"). Every process name is written in it.".into()),
+    }
+}
+
+/// The register's names that break modelM8's naming rules for processes, all in one message.
+/// The main map (L0) is the management system's name and is checked only for its language.
+async fn register_name_problems<B: Backend>(
+    backend: &B,
+    processes: &[Value],
+    language: &str,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    const UNCHECKED: &str = "modelM8 could not check the process names (check_titles). Try again; the register is not recorded until its names are checked.";
+    let titles: Vec<Value> = processes
+        .iter()
+        .filter_map(|p| {
+            let name = p.get("name").and_then(Value::as_str)?.trim();
+            let kind = if p.get("level").and_then(Value::as_str) == Some("L0") { "processMap" } else { "process" };
+            Some(json!({"title": name, "objectType": kind}))
+        })
+        .collect();
+    if titles.is_empty() {
+        return Ok(None);
+    }
+    let read = tokio::time::timeout(
+        timeout,
+        backend.call("check_titles", json!({"titles": titles, "language": language})),
+    )
+    .await
+    .map_err(|_| UNCHECKED)?
+    .map_err(|_| UNCHECKED)?;
+    let issues = read
+        .get("issues")
+        .or_else(|| read.pointer("/data/issues"))
+        .and_then(Value::as_array)
+        .ok_or(UNCHECKED)?;
+    if issues.is_empty() {
+        return Ok(None);
+    }
+    // A name can break several rules: one line per name, with each rule once.
+    let mut names: Vec<(&str, Vec<String>)> = Vec::new();
+    for issue in issues {
+        let title = issue["title"].as_str().unwrap_or_default();
+        let rule = issue["rule"].as_str().unwrap_or_default();
+        let hint = issue["hint"].as_str().unwrap_or_default().trim();
+        let found = format!("{rule}: {hint}");
+        match names.iter_mut().find(|(name, _)| *name == title) {
+            Some((_, rules)) if !rules.contains(&found) => rules.push(found),
+            Some(_) => {}
+            None => names.push((title, vec![found])),
+        }
+    }
+    let lines: Vec<String> = names
+        .iter()
+        .map(|(name, rules)| format!("- \"{name}\": {}", rules.join(" ")))
+        .collect();
+    Ok(Some(format!(
+        "the register is not recorded: {} process name(s) break modelM8's naming rules. A process is named with an infinitive verb and a noun, 2-4 words, in {language}, never the heading of a source as it stands and never two names joined with '/' or '&'. Rename each of these in the register, keep the ids, and save and record it again:\n{}",
+        names.len(),
+        lines.join("\n")
+    )))
+}
+
+/// Why the pilot choice does not name a process of the register, with the id to use.
+fn pilot_process_problem(scope: &Value, register: &[Value]) -> Option<String> {
+    let ids: Vec<&str> = register.iter().filter_map(|p| p["id"].as_str()).collect();
+    if scope["processId"].as_str().is_some_and(|id| ids.contains(&id)) {
+        return None;
+    }
+    let by_name = context::process_named(register, scope["pilotTitle"].as_str().unwrap_or_default());
+    Some(match by_name {
+        Some(id) => format!(
+            "pilot_scope needs \"processId\": the register id of the pilot process. The pilot \"{}\" is the register's {id}; save the pilot_scope again with \"processId\": \"{id}\".",
+            scope["pilotTitle"].as_str().unwrap_or_default()
+        ),
+        None => "pilot_scope needs \"processId\": the register id of the pilot process, one of the register's ids, and a pilotTitle that is that process's name. Save the pilot_scope again.".into(),
+    })
+}
+
 /// The field a plan item's evidence must have for JAIne to use it later.
 fn evidence_shape(item: &str) -> Option<(&'static str, &'static str)> {
     Some(match item {
-        "pilot_scope" => ("pilotTitle", r#"{"pilotTitle":"…"}"#),
+        "pilot_scope" => ("pilotTitle", r#"{"pilotTitle":"…","processId":"…"}"#),
         "pilot_approval" => (
             "decisions",
             r#"{"pilotBuildArtifactId":"…","pilotReviewDecisionId":"…","feedbackDecisionIds":[],"feedbackMessageSeqs":[],"decisions":[]}"#,
@@ -3291,6 +3384,31 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     &view.source_manifest_id,
                     &refs,
                 )?;
+                // The names go into every model, so they are checked here, before any is used.
+                if !context::pilot_approved(store, run_id) {
+                    let decided = store.decided_languages(run_id).map_err(err)?;
+                    let language = register_language(&value, &decided)?;
+                    if let Some(problem) =
+                        register_name_problems(d.backend, processes, &language, d.call_timeout)
+                            .await?
+                    {
+                        return Err(problem);
+                    }
+                }
+            }
+            let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+            if item == "pilot_scope" && view.instruction_version == "ims-plan-v3" {
+                let (_, content, _) = store
+                    .artifact(run_id, artifact_id)
+                    .map_err(err)?
+                    .ok_or("no such artifact")?;
+                let scope: Value = serde_json::from_str(&content)
+                    .map_err(|_| "pilot_scope must be JSON like {\"pilotTitle\":\"…\",\"processId\":\"…\"}")?;
+                let register = context::register_entries(store, &view)
+                    .ok_or("record the register before the pilot_scope")?;
+                if let Some(problem) = pilot_process_problem(&scope, &register) {
+                    return Err(problem);
+                }
             }
             // The build and review evidence of a finished work list is JAIne's. A record the agent
             // writes by hand has replaced it before, with other field names, and every such
@@ -3531,6 +3649,20 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 purpose == Some("preparation_review") || creates || request.repository_id.is_some();
             if view.instruction_version == "ims-plan-v3" && needed && languages.is_empty() {
                 return Err("state every repository language in `languages`, the default first, for example [\"sv_SE\", \"en_US\"]".into());
+            }
+            // The register's names were checked in its language, which has to be the default one.
+            if view.instruction_version == "ims-plan-v3"
+                && purpose == Some("preparation_review")
+                && let Some(first) = languages.first()
+                && let Some(register) = context::register_value(store, &view)
+            {
+                let stated = register["language"].as_str().unwrap_or_default();
+                if !super::languages::same_language(first, stated) {
+                    return Err(format!(
+                        "the register's process names are checked in {}, but the default language is {first}. Write every process name in {first}, set \"language\": \"{first}\" in the register, save and record it again, then ask for the decision.",
+                        if stated.is_empty() { "no language" } else { stated }
+                    ));
+                }
             }
             // The target named here, or the one the run already has, is checked before the user is asked.
             if !creates
@@ -4028,6 +4160,11 @@ impl super::engine::AgentFactory for ProviderAgent {
                         .iter()
                         .any(|tool| tool["function"]["name"] == "run_ims_document_smoke")
                 });
+                // The register's names are checked by modelM8 while the register can change.
+                let names_checked = context::pilot_approved(&store, &view.run_id)
+                    || catalogue.as_array().is_some_and(|tools| {
+                        tools.iter().any(|tool| tool["function"]["name"] == "check_titles")
+                    });
                 // Without an index these are the topics an older modelM8 has.
                 let wanted = match &method.index {
                     Some(index) => index.methods.clone(),
@@ -4058,6 +4195,7 @@ impl super::engine::AgentFactory for ProviderAgent {
                 }
                 if !job.cancel.is_cancelled()
                     && (analysis_method_missing
+                        || !names_checked
                         || (view.mandate.is_some()
                             && (!scoped_documents || !smoke_tool || !missing.is_empty())))
                 {
@@ -4070,6 +4208,9 @@ impl super::engine::AgentFactory for ProviderAgent {
                     }
                     if !smoke_tool {
                         lacking.push("dokumenttest");
+                    }
+                    if !names_checked {
+                        lacking.push("namnkontroll");
                     }
                     return block(&format!(
                         "modelM8 saknar delar för IMS: {}. Uppdatera JAIne.",
@@ -4122,5 +4263,102 @@ mod round_limit_tests {
         assert!(!limit.reached(2 * MAX_ROUNDS - 1, 3));
         assert!(limit.reached(2 * MAX_ROUNDS, 2), "redoing is no progress");
         assert!(limit.reached(2 * MAX_ROUNDS, 3));
+    }
+}
+
+#[cfg(test)]
+mod register_name_tests {
+    use super::super::gate::BackendError;
+    use super::*;
+
+    /// modelM8's check_titles as it answers, or a reply without issues.
+    struct Titles(Option<Value>, std::sync::Mutex<Vec<Value>>);
+
+    impl Backend for Titles {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, BackendError> {
+            assert_eq!(tool, "check_titles");
+            self.1.lock().unwrap().push(args);
+            Ok(self.0.clone().unwrap_or_else(|| json!({"ok": true})))
+        }
+    }
+
+    fn register() -> Vec<Value> {
+        vec![
+            json!({"id": "L0", "level": "L0", "name": "Ledningssystem"}),
+            json!({"id": "S", "level": "L1", "name": "Sales"}),
+            json!({"id": "LG", "level": "L2", "name": "Lead Generation"}),
+        ]
+    }
+
+    #[test]
+    fn the_names_are_in_the_default_language_stated_or_decided() {
+        let decided = vec!["sv_SE".to_owned(), "en_GB".to_owned()];
+        assert_eq!(register_language(&json!({}), &decided).unwrap(), "sv_SE");
+        assert_eq!(
+            register_language(&json!({"language": "Svenska"}), &decided).unwrap(),
+            "sv_SE"
+        );
+        let other = register_language(&json!({"language": "en_GB"}), &decided).unwrap_err();
+        assert!(other.contains("sv_SE"), "{other}");
+        assert_eq!(
+            register_language(&json!({"language": "sv_SE"}), &[]).unwrap(),
+            "sv_SE"
+        );
+        assert!(register_language(&json!({}), &[]).unwrap_err().contains("\"language\""));
+    }
+
+    #[tokio::test]
+    async fn every_broken_name_is_named_and_the_register_is_refused() {
+        let backend = Titles(
+            Some(json!({"ok": false, "checked": 3, "issues": [
+                {"title": "Sales", "objectType": "process", "rule": "title-verb-form", "hint": "Börja med ett verb i infinitiv."},
+                {"title": "Lead Generation", "objectType": "process", "rule": "title-language", "hint": "Skriv på svenska."},
+                {"title": "Sales", "objectType": "process", "rule": "title-length", "hint": "Verb i infinitiv och substantiv."}
+            ]})),
+            Default::default(),
+        );
+        let problem = register_name_problems(&backend, &register(), "sv_SE", Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(problem.contains("2 process name(s)"), "{problem}");
+        assert!(
+            problem.contains("- \"Sales\": title-verb-form: Börja med ett verb i infinitiv. title-length: Verb i infinitiv och substantiv."),
+            "{problem}"
+        );
+        assert!(problem.contains("- \"Lead Generation\": title-language: Skriv på svenska."), "{problem}");
+        let sent = backend.1.lock().unwrap()[0].clone();
+        assert_eq!(sent["language"], "sv_SE");
+        assert_eq!(sent["titles"][0]["objectType"], "processMap", "the main map's name is no process name");
+        assert_eq!(sent["titles"][2], json!({"title": "Lead Generation", "objectType": "process"}));
+    }
+
+    #[tokio::test]
+    async fn good_names_pass_and_an_unclear_answer_does_not() {
+        let fine = Titles(Some(json!({"ok": true, "checked": 3, "issues": []})), Default::default());
+        assert_eq!(
+            register_name_problems(&fine, &register(), "sv_SE", Duration::from_secs(1)).await,
+            Ok(None)
+        );
+        let unclear = Titles(None, Default::default());
+        let error = register_name_problems(&unclear, &register(), "sv_SE", Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(error.contains("could not check"), "{error}");
+    }
+
+    #[test]
+    fn the_pilot_choice_names_a_process_of_the_register() {
+        let register = register();
+        assert_eq!(pilot_process_problem(&json!({"pilotTitle": "Lead Generation", "processId": "LG"}), &register), None);
+        let named = pilot_process_problem(&json!({"pilotTitle": "lead generation "}), &register).unwrap();
+        assert!(named.contains("\"processId\": \"LG\""), "{named}");
+        let unknown = pilot_process_problem(&json!({"pilotTitle": "Annat", "processId": "X"}), &register).unwrap();
+        assert!(unknown.contains("one of the register's ids"), "{unknown}");
+        // A pilot choice recorded before the id was required still finds its process.
+        assert_eq!(context::pilot_process(&json!({"pilotTitle": "Lead Generation"}), &register).as_deref(), Some("LG"));
+        assert_eq!(context::pilot_process(&json!({"pilotTitle": "Lead Generation", "processId": "X"}), &register).as_deref(), Some("LG"));
+        let twice = [register.clone(), vec![json!({"id": "LG2", "level": "L2", "name": "Lead generation"})]].concat();
+        assert_eq!(context::pilot_process(&json!({"pilotTitle": "Lead Generation"}), &twice), None);
     }
 }

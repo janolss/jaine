@@ -55,6 +55,11 @@ pub(super) fn same(a: &[String], b: &[String]) -> bool {
     all(a) == all(b) && a.first().map(|l| key(l)) == b.first().map(|l| key(l))
 }
 
+/// Whether two labels, such as `sv_SE` and `Svenska`, name the same language.
+pub(super) fn same_language(a: &str, b: &str) -> bool {
+    key(a) == key(b)
+}
+
 /// What the repository's language rows lack of the decided languages.
 pub(super) fn check(decided: &[String], rows: &[Value]) -> Result<(), String> {
     let missing: Vec<&str> = decided

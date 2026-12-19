@@ -381,22 +381,46 @@ fn pilot_scope_text(store: &Store, view: &RunView) -> Option<String> {
             .map(|(_, content, _)| content)
     };
     let mut scope = evidence("pilot_scope")?;
-    let process = serde_json::from_str::<Value>(&scope)
-        .ok()
-        .and_then(|value| value["processId"].as_str().map(str::to_owned));
-    let register =
-        evidence("register").and_then(|content| serde_json::from_str::<Value>(&content).ok());
-    if let (Some(process), Some(register)) = (process, register)
-        && let Some(entry) = register["processes"]
-            .as_array()
-            .and_then(|all| all.iter().find(|entry| entry["id"] == process.as_str()))
+    let register = register_entries(store, view);
+    if let (Ok(value), Some(register)) = (serde_json::from_str::<Value>(&scope), register)
+        && let Some(process) = pilot_process(&value, &register)
+        && let Some(entry) = register.iter().find(|entry| entry["id"] == process.as_str())
     {
         scope.push_str(&with_flow(store, view, entry));
     }
     Some(scope)
 }
 
-fn register_entries(store: &Store, view: &RunView) -> Option<Vec<Value>> {
+/// The id of the one register process with this name, case and spacing aside.
+pub(super) fn process_named(register: &[Value], name: &str) -> Option<String> {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    let mut found = register.iter().filter(|p| {
+        p["name"]
+            .as_str()
+            .is_some_and(|n| n.trim().to_lowercase() == name)
+    });
+    let one = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    one["id"].as_str().map(str::to_owned)
+}
+
+/// The register id of the pilot process: its processId, or else the one process named as
+/// the pilot, for a pilot choice recorded before JAIne required the id.
+pub(super) fn pilot_process(scope: &Value, register: &[Value]) -> Option<String> {
+    let id = scope["processId"].as_str().map(str::trim).unwrap_or_default();
+    if !id.is_empty() && register.iter().any(|p| p["id"] == id) {
+        return Some(id.to_owned());
+    }
+    process_named(register, scope["pilotTitle"].as_str().unwrap_or_default())
+}
+
+/// The recorded register, as JSON.
+pub(super) fn register_value(store: &Store, view: &RunView) -> Option<Value> {
     let id = view
         .plan_items
         .iter()
@@ -404,9 +428,11 @@ fn register_entries(store: &Store, view: &RunView) -> Option<Vec<Value>> {
         .artifact_id
         .as_deref()?;
     let (_, content, _) = store.artifact(&view.run_id, id).ok().flatten()?;
-    serde_json::from_str::<Value>(&content).ok()?["processes"]
-        .as_array()
-        .cloned()
+    serde_json::from_str::<Value>(&content).ok()
+}
+
+pub(super) fn register_entries(store: &Store, view: &RunView) -> Option<Vec<Value>> {
+    register_value(store, view)?["processes"].as_array().cloned()
 }
 
 /// Puts the register's processes on the work list once the pilot is approved. Safe to repeat.
@@ -429,7 +455,7 @@ pub(super) fn seed_work(store: &Store, view: &RunView) {
         .and_then(|i| i.artifact_id.as_deref())
         .and_then(|id| store.artifact(&view.run_id, id).ok().flatten())
         .and_then(|(_, content, _)| serde_json::from_str::<Value>(&content).ok())
-        .and_then(|scope| scope["processId"].as_str().map(str::to_owned));
+        .and_then(|scope| pilot_process(&scope, &processes));
     let model = store
         .pilot_review_state(&view.run_id)
         .ok()
