@@ -452,6 +452,14 @@ fn change_work_item(
                     "this model already belongs to another work item".into(),
                 ));
             }
+            if let Some(own) = current.model_id.as_deref()
+                && own != model
+            {
+                return Err(StoreError::Invalid(format!(
+                    "the model of {} is {own}, created for it: build it there and finish with modelId {own}",
+                    current.name
+                )));
+            }
             let warnings = work_model_ready(tx, row, model)?;
             work_review_kind_ok(tx, run_id, current, model)?;
             if warnings > 0 && explanation.is_none_or(|t| t.trim().len() < 20) {

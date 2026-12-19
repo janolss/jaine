@@ -7203,6 +7203,45 @@ fn the_delivery_refusal_does_not_ask_the_agent_for_evidence_jaine_writes() {
 }
 
 #[test]
+fn a_work_item_keeps_the_model_created_for_it() {
+    use store::WorkAction;
+    let (store, run, epoch) = build_items("item-model");
+    let make = |tool: &str, class: ToolClass, args: Value| store::OpIntent {
+        tool: tool.into(),
+        class,
+        repository_id: REPO.into(),
+        target: None,
+        args_digest: "digest".into(),
+        summary: tool.into(),
+        args,
+    };
+    let created = "0b27715e-7e88-4dd0-befd-14afbcb8c20c";
+    let op = store
+        .begin_operation(&run, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Alpha"})))
+        .unwrap();
+    store
+        .finish_operation(&run, &op, store::OpResult::Succeeded, json!({"createdModelId": created}))
+        .unwrap();
+    assert_eq!(
+        store.active_work_item(&run).unwrap().unwrap().model_id.as_deref(),
+        Some(created)
+    );
+    // A second model for the same item is refused, with the one to build in.
+    let refused = store
+        .begin_operation(&run, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Alpha igen"})))
+        .unwrap_err();
+    assert!(format!("{refused:?}").contains(created), "{refused:?}");
+    // And the item cannot be finished with another model, leaving its own behind.
+    let Err(finish) = store
+        .change_work_item(&run, epoch, WorkAction::Finish { model: MODEL_A, explanation: None, advance: false })
+    else {
+        panic!("finished with another model");
+    };
+    let finish = finish.to_string();
+    assert!(finish.contains(created), "{finish}");
+}
+
+#[test]
 fn build_transition_checks_review_and_survives_lost_reply() {
     use store::WorkAction;
     let (store, run, epoch) = build_items("atomic-finish");

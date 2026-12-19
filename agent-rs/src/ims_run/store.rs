@@ -2481,6 +2481,8 @@ impl Store {
                 && let Some(model) = evidence.get("createdModelId").or_else(|| evidence.get("pilotModelId"))
                     .and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()) {
                     tx.execute("INSERT INTO models(run_id,model_id,title,verified) VALUES (?1,?2,'',0) ON CONFLICT(run_id,model_id) DO NOTHING", params![run_id, model.to_string()])?;
+                    // The model created while an item is active is that item's model.
+                    tx.execute("UPDATE work_items SET model_id=?2 WHERE run_id=?1 AND status='active' AND model_id IS NULL", params![run_id, model.to_string()])?;
                 }
             let evidence = bounded(evidence);
             tx.execute(
@@ -3015,6 +3017,22 @@ fn validate_write_scope(
     };
     validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| e.to_string())?;
     if decision.purpose.as_deref() == Some("build_write") {
+        // A work item has one model. One created for it is built on, also after a change of
+        // its kind; a second one would be left behind empty.
+        if intent.tool == "create_process_model"
+            && let Some((name, model)) = tx
+                .query_row(
+                    "SELECT name, model_id FROM work_items WHERE run_id=?1 AND status='active' AND model_id IS NOT NULL",
+                    [&row.run_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+        {
+            return Err(format!(
+                "the active item {name} has its model already: {model}. Build it in that model (modelId {model}), also after a change of its kind; do not create another"
+            ));
+        }
         if matches!(
             intent.tool.as_str(),
             "create_process_map" | "apply_model_proposal"
