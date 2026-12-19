@@ -686,6 +686,74 @@ fn a_kind_change_is_applied_when_the_user_approves_and_keeps_the_write_mandate()
     assert_eq!(store.view(&run).unwrap().unwrap().mandate, mandate);
 }
 
+#[test]
+fn a_plain_question_keeps_the_mandate_and_is_not_asked_again_unchanged() {
+    let (store, run, epoch) = approved_pilot("plain-question");
+    let mandate = store.view(&run).unwrap().unwrap().mandate;
+    assert!(mandate.is_some());
+    let question = DecisionRequest {
+        title: "Typbyte".into(),
+        summary: "Får jag göra kartan till en grupperad översikt?".into(),
+        evidence: vec![],
+        repository_id: None,
+        classes: vec![],
+        area: None,
+        new_repository: None,
+        languages: vec![],
+        options: Vec::new(),
+    };
+    let ask = |request: &DecisionRequest| {
+        let epoch = store.current_epoch(&run).unwrap();
+        store.request_decision_traced(&run, epoch, request, None, None, None, None)
+    };
+    let answer = |decision: &PendingDecision, kind: CommandKind, note: Option<&str>| {
+        let mut command = cmd(
+            &decision.decision_id,
+            store.view(&run).unwrap().unwrap().revision,
+            kind,
+        );
+        command.decision_id = Some(decision.decision_id.clone());
+        command.note = note.map(str::to_owned);
+        store.command(&run, &command).unwrap().run
+    };
+    // The user asks for changes: the mandate stays as it was, not revision only.
+    let first = store
+        .request_decision_traced(&run, epoch, &question, None, None, None, None)
+        .unwrap();
+    let after = answer(
+        &first,
+        CommandKind::RequestChanges,
+        Some("Ställ det som ett typbyte"),
+    );
+    assert_eq!(after.mandate, mandate);
+    // The same question again is refused, with the user's answer in the refusal.
+    let refused = ask(&question).unwrap_err().to_string();
+    assert!(
+        refused.contains("asks the same again unchanged"),
+        "{refused}"
+    );
+    assert!(refused.contains("Ställ det som ett typbyte"), "{refused}");
+    assert!(
+        store
+            .view(&run)
+            .unwrap()
+            .unwrap()
+            .pending_decision
+            .is_none(),
+        "nothing waits for the user"
+    );
+    // A changed question is asked, and approving it takes nothing away either.
+    let changed = DecisionRequest {
+        summary: "Får jag behålla flödeskartan och rätta detaljflödena?".into(),
+        ..question.clone()
+    };
+    let second = ask(&changed).unwrap();
+    let after = answer(&second, CommandKind::Approve, None);
+    assert_eq!(after.mandate, mandate);
+    // Once the user approved something, the earlier question may be asked again.
+    assert!(ask(&question).is_ok());
+}
+
 #[tokio::test]
 async fn an_error_answer_goes_back_to_the_agent_and_never_stops_the_run() {
     let (store, run, epoch) = approved_pilot("error-answers");

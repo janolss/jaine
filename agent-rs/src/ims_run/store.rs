@@ -1705,6 +1705,15 @@ impl Store {
                 new_repository: request.new_repository.clone(),
                 requested_at: now_ms(),
             };
+            // The user asked for changes: the same question again cannot be the answer.
+            if let Some((previous, note)) = changes_requested_last(tx, &row.run_id)?
+                && previous.same_question(&decision)
+            {
+                return Err(StoreError::Invalid(format!(
+                    "the user asked for changes to this decision, and this asks the same again unchanged. The user's answer: {}. Do what it says instead of asking the same question.",
+                    clip(note.trim(), 600)
+                )));
+            }
             tx.execute(
                 "INSERT INTO decisions (decision_id, run_id, request, evidence_revision, status, requested_at)
                  VALUES (?1,?2,?3,?4,'pending',?5)",
@@ -4362,6 +4371,59 @@ impl PendingDecision {
             options: self.options.clone(),
         }
     }
+
+    /// A question that asks for nothing JAIne grants: no purpose, no permission, no
+    /// repository other than the run's, no new repository and no change of the work list.
+    /// Its answer leaves the mandate as it is.
+    fn asks_nothing(&self, row: &Row) -> bool {
+        row.instruction_version == "ims-plan-v3"
+            && self.purpose.is_none()
+            && self.classes.is_empty()
+            && self.new_repository.is_none()
+            && self.kind_change.is_none()
+            && self
+                .repository_id
+                .as_ref()
+                .is_none_or(|repo| row.repository_id.as_ref() == Some(repo))
+    }
+
+    /// Whether the user would read the same question again: everything they see and
+    /// everything an approval grants is unchanged.
+    fn same_question(&self, other: &PendingDecision) -> bool {
+        self.purpose == other.purpose
+            && self.title == other.title
+            && self.summary == other.summary
+            && self.options == other.options
+            && self.evidence == other.evidence
+            && self.repository_id == other.repository_id
+            && self.classes == other.classes
+            && self.area == other.area
+            && self.new_repository == other.new_repository
+            && self.kind_change == other.kind_change
+    }
+}
+
+/// The decision resolved last, with the user's note, when the user asked for changes to it.
+fn changes_requested_last(
+    tx: &Transaction,
+    run_id: &str,
+) -> Result<Option<(PendingDecision, String)>, StoreError> {
+    let last: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT request, status, COALESCE(note, '') FROM decisions
+             WHERE run_id=?1 AND status NOT IN ('pending','superseded')
+             ORDER BY resolved_at DESC, rowid DESC LIMIT 1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(last
+        .filter(|(_, status, _)| status == "changesRequested")
+        .and_then(|(request, _, note)| {
+            serde_json::from_str::<PendingDecision>(&request)
+                .ok()
+                .map(|decision| (decision, note))
+        }))
 }
 
 fn approve(
@@ -4371,6 +4433,8 @@ fn approve(
     note: Option<&str>,
 ) -> Result<Vec<NewEvent>, StoreError> {
     let decision = pending(row, decision_id)?.clone();
+    // Before the run's repository can change below.
+    let asks_nothing = decision.asks_nothing(row);
     check_target(
         tx,
         row,
@@ -4454,9 +4518,9 @@ fn approve(
     if let Some(change) = &decision.kind_change {
         work::apply_kind_change(tx, &row.run_id, change)?;
     }
-    // A change of kind asks for no permission, so it takes none away either.
+    // A change of kind or a plain question asks for no permission, so it takes none away either.
     row.mandate = match (&decision.repository_id, decision.classes.is_empty()) {
-        _ if decision.kind_change.is_some() => row.mandate.take(),
+        _ if decision.kind_change.is_some() || asks_nothing => row.mandate.take(),
         (Some(repo), false) => Some(Mandate {
             decision_id: decision.decision_id.clone(),
             repository_id: repo.clone(),
@@ -4517,6 +4581,7 @@ fn request_changes(
         && row.mandate.as_ref().map(|mandate| &mandate.repository_id)
             == decision.repository_id.as_ref();
     if decision.kind_change.is_none()
+        && !decision.asks_nothing(row)
         && !same_repository
         && (row.instruction_version != "ims-plan-v3"
             || decision.purpose.as_deref() != Some("pilot_review"))
