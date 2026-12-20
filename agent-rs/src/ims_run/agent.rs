@@ -715,6 +715,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut wrote_since_read = false;
     let mut review_errors: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
+    // Proposals whose names broke the naming rules: they are not applied.
+    let mut unchecked_proposals: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut nudges = 0;
     let mut round = 0;
     let mut reconcile_reads = 0;
@@ -1539,8 +1542,35 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 if name == "review_process_model" {
                     with_proper_names(store, run_id, &mut args);
                 }
+                // Names are checked in the run's default language, from the first proposal on.
+                let default_language =
+                    if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
+                        store
+                            .decided_languages(run_id)
+                            .ok()
+                            .and_then(|languages| languages.into_iter().next())
+                    } else {
+                        None
+                    };
+                if name == "propose_model_from_text"
+                    && let Some(language) = &default_language
+                    && args.get("language").is_none_or(Value::is_null)
+                {
+                    args.insert("language".into(), json!(language));
+                }
+                let unchecked_proposal = (name == "apply_model_proposal")
+                    .then(|| args.get("proposalId").and_then(Value::as_str))
+                    .flatten()
+                    .filter(|id| unchecked_proposals.contains(*id))
+                    .map(str::to_owned);
                 let execute = handle.execute_traced(&name, args, has_repo, Some(tool_trace));
-                let outcome = if class == Some(ToolClass::Read) {
+                let outcome = if let Some(id) = unchecked_proposal {
+                    Outcome::Refused {
+                        reason: format!(
+                            "the proposal {id} has names that break modelM8's naming rules. Change them in the text, propose again and apply the new proposalId."
+                        ),
+                    }
+                } else if class == Some(ToolClass::Read) {
                     tokio::select! {
                         biased;
                         () = d.job.cancel.cancelled() => return End::Cancelled,
@@ -1549,6 +1579,34 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 } else {
                     execute.await
                 };
+                let mut proposal_note = None;
+                if name == "propose_model_from_text"
+                    && let Some(language) = &default_language
+                    && let Outcome::Done { result, .. } = &outcome
+                {
+                    let proposal = result
+                        .get("data")
+                        .filter(|data| data.get("proposalId").is_some())
+                        .unwrap_or(result);
+                    let names = super::names::proposed(proposal, None);
+                    let checked =
+                        super::names::problems(d.backend, &names, &[], language, d.call_timeout)
+                            .await;
+                    let problem = match checked {
+                        Ok(lines) if lines.is_empty() => None,
+                        Ok(lines) => Some(format!(
+                            "this proposal is NOT applied as it stands: {} apply_model_proposal with this proposalId is refused. Write the names this way in the text and propose again.",
+                            super::names::refusal(&lines)
+                        )),
+                        Err(why) => Some(why),
+                    };
+                    if let Some(problem) = problem {
+                        if let Some(id) = proposal["proposalId"].as_str() {
+                            unchecked_proposals.insert(id.to_owned());
+                        }
+                        proposal_note = Some(problem);
+                    }
+                }
                 let mut model_recorded = false;
                 match (&outcome, class) {
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
@@ -1733,9 +1791,14 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 && view.instruction_version == "ims-plan-v3"
                                 && mode != Mode::Reconcile =>
                         {
-                            super::compact::proposal(result)
+                            let text = super::compact::proposal(result)
                                 .filter(|text| text.len() <= MAX_TOOL_TEXT)
-                                .unwrap_or_else(|| clip(&outcome.for_model(&name), MAX_TOOL_TEXT))
+                                .unwrap_or_else(|| clip(&outcome.for_model(&name), MAX_TOOL_TEXT));
+                            // What stops the proposal is said whole, after the proposal.
+                            match &proposal_note {
+                                Some(note) => format!("{text}\n\nJAIne: {note}"),
+                                None => text,
+                            }
                         }
                         _ => clip(&outcome.for_model(&name), MAX_TOOL_TEXT),
                     },
@@ -2849,44 +2912,16 @@ async fn register_name_problems<B: Backend>(
             Some(json!({"title": name, "objectType": kind}))
         })
         .collect();
-    if titles.is_empty() {
-        return Ok(None);
-    }
-    let read = tokio::time::timeout(
-        timeout,
-        backend.call("check_titles", json!({"titles": titles, "language": language})),
-    )
-    .await
-    .map_err(|_| UNCHECKED)?
-    .map_err(|_| UNCHECKED)?;
-    let issues = read
-        .get("issues")
-        .or_else(|| read.pointer("/data/issues"))
-        .and_then(Value::as_array)
-        .ok_or(UNCHECKED)?;
+    let issues = super::names::check(backend, titles, language, timeout)
+        .await
+        .map_err(|()| UNCHECKED)?;
     if issues.is_empty() {
         return Ok(None);
     }
-    // A name can break several rules: one line per name, with each rule once.
-    let mut names: Vec<(&str, Vec<String>)> = Vec::new();
-    for issue in issues {
-        let title = issue["title"].as_str().unwrap_or_default();
-        let rule = issue["rule"].as_str().unwrap_or_default();
-        let hint = issue["hint"].as_str().unwrap_or_default().trim();
-        let found = format!("{rule}: {hint}");
-        match names.iter_mut().find(|(name, _)| *name == title) {
-            Some((_, rules)) if !rules.contains(&found) => rules.push(found),
-            Some(_) => {}
-            None => names.push((title, vec![found])),
-        }
-    }
-    let lines: Vec<String> = names
-        .iter()
-        .map(|(name, rules)| format!("- \"{name}\": {}", rules.join(" ")))
-        .collect();
+    let lines = super::names::listed(&issues);
     Ok(Some(format!(
         "the register is not recorded: {} process name(s) break modelM8's naming rules. A process is named with an infinitive verb and a noun, 2-4 words, in {language}, never the heading of a source as it stands and never two names joined with '/' or '&'. Rename each of these in the register, keep the ids, and save and record it again:\n{}",
-        names.len(),
+        lines.len(),
         lines.join("\n")
     )))
 }

@@ -406,11 +406,43 @@ impl<B: Backend> RunHandle<'_, B> {
                     };
                 }
             };
-            if let Err(reason) =
-                super::languages::verify(self.backend, &repository, &decided, self.call_timeout)
-                    .await
+            let rows = if decided.is_empty() {
+                Vec::new()
+            } else {
+                match super::languages::rows(self.backend, &repository, self.call_timeout).await {
+                    Ok(rows) => rows,
+                    Err(reason) => return Outcome::Refused { reason },
+                }
+            };
+            if !decided.is_empty()
+                && let Err(reason) = super::languages::check(&decided, &rows)
             {
                 return Outcome::Refused { reason };
+            }
+            // Every name is checked before it is written, in the language it is written in.
+            if view.instruction_version == "ims-plan-v3"
+                && let Some(default) = decided.first()
+            {
+                let names = super::names::written(tool, &args);
+                if !names.is_empty() {
+                    match super::names::problems(
+                        self.backend,
+                        &names,
+                        &rows,
+                        default,
+                        self.call_timeout,
+                    )
+                    .await
+                    {
+                        Ok(lines) if lines.is_empty() => {}
+                        Ok(lines) => {
+                            return Outcome::Refused {
+                                reason: super::names::refusal(&lines),
+                            };
+                        }
+                        Err(reason) => return Outcome::Refused { reason },
+                    }
+                }
             }
         }
         let frozen = match freeze(&repository, tool, args, schema_has_repository) {

@@ -86,18 +86,13 @@ pub(super) fn check(decided: &[String], rows: &[Value]) -> Result<(), String> {
     }
 }
 
-/// Reads all of the repository's languages and checks them. A repository that cannot be
-/// read does not pass.
-pub(super) async fn verify<B: Backend>(
+/// Reads all of the repository's languages. A repository that cannot be read gives an error.
+pub(super) async fn rows<B: Backend>(
     backend: &B,
     repository: &str,
-    decided: &[String],
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<Vec<Value>, String> {
     const UNREAD: &str = "Repots språk kunde inte läsas.";
-    if decided.is_empty() {
-        return Ok(());
-    }
     let mut rows: Vec<Value> = Vec::new();
     loop {
         let args = json!({"repositoryId": repository, "startAt": rows.len(), "maxResults": PAGE});
@@ -114,9 +109,23 @@ pub(super) async fn verify<B: Backend>(
             && total.is_some_and(|total| ((rows.len() + page.len()) as u64) < total);
         rows.extend(page.iter().cloned());
         if !more {
-            return check(decided, &rows);
+            return Ok(rows);
         }
     }
+}
+
+/// Reads all of the repository's languages and checks them. A repository that cannot be
+/// read does not pass.
+pub(super) async fn verify<B: Backend>(
+    backend: &B,
+    repository: &str,
+    decided: &[String],
+    timeout: Duration,
+) -> Result<(), String> {
+    if decided.is_empty() {
+        return Ok(());
+    }
+    check(decided, &rows(backend, repository, timeout).await?)
 }
 
 #[cfg(test)]

@@ -480,6 +480,10 @@ fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
 
 /// A run whose pilot write has been approved.
 fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
+    approved_pilot_in(key, &[])
+}
+
+fn approved_pilot_in(key: &str, languages: &[&str]) -> (Arc<Store>, String, i64) {
     let store = store();
     let (run, _) = store
         .create_run(PROJECT, key, "m1", "ims-plan-v3", &agent())
@@ -514,7 +518,7 @@ fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
         classes: vec![],
         area: None,
         new_repository: None,
-        languages: vec![],
+        languages: languages.iter().map(|l| (*l).to_owned()).collect(),
         options: Vec::new(),
     };
     let prep = store
@@ -3810,6 +3814,92 @@ pub(crate) mod agent_loop {
         for kind in ["model.reviewed", "model.recorded"] {
             assert!(events.iter().any(|e| e.kind == kind), "{kind}");
         }
+    }
+
+    struct EnglishRole(std::sync::Mutex<Vec<(String, Value)>>);
+    impl Backend for EnglishRole {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, super::BackendError> {
+            self.0.lock().unwrap().push((tool.to_owned(), args.clone()));
+            Ok(match tool {
+                "propose_model_from_text" => json!({"proposalId":"p", "modelType":"process",
+                    "title":"Genomföra försäljning", "steps":[], "namingChecks":[],
+                    "activities":[{"title":"Kvalificera affär","performers":["Account Manager"]}]}),
+                "check_titles" => {
+                    let issues: Vec<Value> = args["titles"].as_array().unwrap().iter()
+                        .filter(|t| t["title"] == "Account Manager")
+                        .map(|t| json!({"title": t["title"], "objectType": t["objectType"],
+                            "rule": "title-language", "hint": "Looks en (manager), the model is sv."}))
+                        .collect();
+                    json!({"ok": issues.is_empty(), "issues": issues})
+                }
+                "list_languages" => {
+                    json!({"data":[{"uuid":"sv","name":"Svenska","defaultLanguage":true}]})
+                }
+                _ => json!({"data":[]}),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proposal_with_a_name_against_the_rules_is_not_applied() {
+        let (store, run, epoch) = super::approved_pilot_in("proposal-names", &["sv_SE"]);
+        let backend = EnglishRole(Default::default());
+        let provider = Provider::new(vec![
+            vec![(
+                "propose_model_from_text",
+                json!({"text":"Kvalificera affär"}),
+            )],
+            vec![(
+                "apply_model_proposal",
+                json!({"repositoryId": REPO, "modelId": OTHER, "proposalId": "p"}),
+            )],
+            vec![("ims_block", json!({"reason": "slut"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([
+            {"type": "function", "function": {"name": "propose_model_from_text", "parameters": {}}, "baseFor": ["model"]},
+            {"type": "function", "function": {"name": "apply_model_proposal", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
+        ]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let calls = backend.0.lock().unwrap().clone();
+        let proposed = calls
+            .iter()
+            .find(|(tool, _)| tool == "propose_model_from_text")
+            .unwrap();
+        assert_eq!(
+            proposed.1["language"], "sv_SE",
+            "the proposal is made in the default language"
+        );
+        assert!(
+            calls.iter().any(|(tool, _)| tool == "check_titles"),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(tool, _)| tool == "apply_model_proposal"),
+            "{calls:?}"
+        );
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert!(
+            heard.contains("this proposal is NOT applied") && heard.contains("Account Manager"),
+            "{heard}"
+        );
+        assert!(
+            heard.contains("the proposal p has names that break"),
+            "{heard}"
+        );
     }
 
     /// A document of two pages.
@@ -7662,4 +7752,99 @@ fn active_build_survives_repeated_requests_and_legacy_pilot_write() {
                 .contains("Continue the active work item")
         );
     }
+}
+
+/// Answers like modelM8 for the name check: a title with Manager is not Swedish.
+struct NamingRules {
+    checked: std::sync::Mutex<Vec<Value>>,
+}
+
+impl Backend for NamingRules {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, BackendError> {
+        match tool {
+            "list_repositories" => Ok(json!({"data":[{"uuid":REPO,"name":"Serverrepo"}]})),
+            "list_languages" => Ok(json!({"data":[
+                {"uuid":"language-sv","locale":"sv_SE","defaultLanguage":true},
+                {"uuid":"language-en","locale":"en_GB"}]})),
+            "check_titles" => {
+                self.checked.lock().unwrap().push(args.clone());
+                let swedish = args["language"]
+                    .as_str()
+                    .is_some_and(|l| l.starts_with("sv"));
+                let issues: Vec<Value> = args["titles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|t| swedish && t["title"].as_str().is_some_and(|t| t.contains("Manager")))
+                    .map(|t| json!({"title": t["title"], "objectType": t["objectType"], "rule": "title-language", "hint": "Looks en (manager), the model is sv."}))
+                    .collect();
+                Ok(json!({"ok": issues.is_empty(), "checked": 1, "issues": issues}))
+            }
+            _ => Ok(json!({"ok": true})),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_breaks_the_rules_is_not_written() {
+    let (store, run, epoch) = approved_pilot_in("names-checked", &["sv_SE", "en_GB"]);
+    let backend = NamingRules {
+        checked: std::sync::Mutex::new(Vec::new()),
+    };
+    let h = gate::RunHandle {
+        store: &store,
+        backend: &backend,
+        run_id: &run,
+        epoch,
+        call_timeout: Duration::from_secs(5),
+    };
+    let refused = h
+        .execute(
+            "set_activity_performer",
+            args(json!({"modelId": OTHER, "performerTitle": "Account Manager"})),
+            true,
+        )
+        .await;
+    let Outcome::Refused { reason } = &refused else {
+        panic!("{refused:?}")
+    };
+    assert!(reason.contains("\"Account Manager\""), "{reason}");
+    assert!(reason.contains("(in sv_SE)"), "{reason}");
+    // A product keeps its name, and a name in the other language is checked in that one.
+    let kept = h
+        .execute(
+            "set_activity_used_by",
+            args(json!({"modelId": OTHER, "usedByTitle": "Manager Portal"})),
+            true,
+        )
+        .await;
+    assert!(
+        !kept
+            .for_model("set_activity_used_by")
+            .contains("naming rules"),
+        "{kept:?}"
+    );
+    let english = h
+        .execute(
+            "update_titles",
+            args(json!({"modelId": OTHER, "title": "Manage sales", "languageId": "language-en"})),
+            true,
+        )
+        .await;
+    assert!(
+        !english.for_model("update_titles").contains("naming rules"),
+        "{english:?}"
+    );
+    let checked = backend.checked.lock().unwrap();
+    assert_eq!(checked.len(), 3);
+    assert_eq!(checked[2]["language"], "en_GB");
+    assert_eq!(
+        store
+            .view(&run)
+            .unwrap()
+            .unwrap()
+            .unresolved_operations
+            .len(),
+        0
+    );
 }

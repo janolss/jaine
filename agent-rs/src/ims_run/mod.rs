@@ -18,6 +18,7 @@ mod inference;
 mod int_tests;
 mod inventory;
 mod languages;
+mod names;
 mod provision;
 mod register;
 pub(crate) mod routes;
