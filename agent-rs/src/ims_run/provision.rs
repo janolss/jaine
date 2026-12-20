@@ -16,11 +16,29 @@ const PAGE: usize = 200;
 pub(super) const MAX_NAME: usize = 160;
 
 pub(super) fn valid_locale(code: &str) -> bool {
+    written_like_a_locale(code) && regions(&code[..2]).is_none_or(|known| known.contains(&&code[3..]))
+}
+
+fn written_like_a_locale(code: &str) -> bool {
     let bytes = code.as_bytes();
     bytes.len() == 5
         && bytes[2] == b'_'
         && bytes[..2].iter().all(u8::is_ascii_lowercase)
         && bytes[3..].iter().all(u8::is_ascii_uppercase)
+}
+
+/// The countries 2c8 has a language in, for the languages JAIne names. A language and a
+/// country that do not go together, such as en_SE, make 2c8 refuse the new repository.
+fn regions(language: &str) -> Option<&'static [&'static str]> {
+    Some(match language {
+        "sv" => &["SE", "FI"],
+        "en" => &["GB", "US", "AU", "CA", "IE", "NZ", "ZA", "IN", "SG"],
+        "nb" => &["NO"],
+        "da" => &["DK"],
+        "fi" => &["FI"],
+        "de" => &["DE", "AT", "CH", "LU"],
+        _ => return None,
+    })
 }
 
 /// A language the agent wrote with `-` instead of `_` is the same language.
@@ -30,6 +48,16 @@ pub(super) fn normalized_locale(code: &str) -> String {
 
 /// Names the value that is wrong, so the agent does not have to guess which one.
 pub(super) fn locale_error(code: &str) -> String {
+    if written_like_a_locale(code)
+        && let Some(known) = regions(&code[..2])
+    {
+        let codes: Vec<String> = known.iter().take(2).map(|region| format!("{}_{region}", &code[..2])).collect();
+        return format!(
+            "\"{code}\" is not a language 2c8 has: {} is written {}. Use the language's own country, not the organisation's",
+            language_name(code),
+            codes.join(" or ")
+        );
+    }
     let hint = if code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase()) {
         " (the language alone is not enough: add a region, for example en_GB or en_US)"
     } else {
@@ -328,5 +356,25 @@ pub(super) async fn carry_out<B: Backend>(
         Ok(Err(BackendError::Unknown(_))) | Err(_) => Provisioned::Block(format!(
             "Oklart om repot {name} skapades. Välj Fortsätt för att kontrollera."
         )),
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+
+    #[test]
+    fn a_language_is_written_with_its_own_country() {
+        for code in ["sv_SE", "en_GB", "en_US", "de_CH", "fr_FR"] {
+            assert!(valid_locale(code), "{code}");
+        }
+        for code in ["en_SE", "sv_GB", "en", "en-GB", "en_gb"] {
+            assert!(!valid_locale(code), "{code}");
+        }
+        assert_eq!(
+            locale_error("en_SE"),
+            "\"en_SE\" is not a language 2c8 has: English is written en_GB or en_US. Use the language's own country, not the organisation's"
+        );
+        assert!(locale_error("en").contains("add a region"));
     }
 }
