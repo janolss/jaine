@@ -573,7 +573,8 @@ fn approving_the_preparation_lets_the_pilot_be_built_in_the_new_repository() {
     assert_eq!(granted["decision"]["pilotTitle"], "Pilot");
     assert_eq!(granted["decision"]["repositoryId"], REPO);
     let view = store.view(&run).unwrap().unwrap();
-    assert!(view.phases.iter().any(|p| p.id == "pilot_scope" && p.status == "done"));
+    assert!(view.phases.iter().any(|p| p.id == "preparation" && p.status == "done"));
+    assert!(view.phases.iter().any(|p| p.id == "pilot_review" && p.status == "current"));
     // The pilot is not asked about a second time.
     let again = DecisionRequest {
         title: "Pilot".into(),
@@ -1557,27 +1558,14 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store
         .record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id)
         .unwrap();
-    let build = DecisionRequest {
-        title: "Bygg".into(),
-        summary: "Fortsätt".into(),
-        evidence: vec![approval.artifact_id],
-        repository_id: Some(REPO.into()),
-        classes: vec![ToolClass::Create],
-        area: None,
-        new_repository: None,
-        languages: vec![],
-        options: Vec::new(),
-    };
-    let build = store
-        .request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write"))
-        .unwrap();
-    let mut approve = cmd(
-        "approve-build",
-        store.view(&run.run_id).unwrap().unwrap().revision,
-        CommandKind::Approve,
-    );
-    approve.decision_id = Some(build.decision_id);
-    store.command(&run.run_id, &approve).unwrap();
+    let granted = store
+        .mandate(&run.run_id)
+        .unwrap()
+        .expect("the approved pilot lets the rest be built once its decisions are documented");
+    assert!(store.decision_history(&run.run_id).unwrap().iter().any(|d| {
+        d["decision"]["decisionId"] == granted.decision_id.as_str()
+            && d["decision"]["purpose"] == "build_write"
+    }));
     epoch = store.current_epoch(&run.run_id).unwrap();
     let updated = store
         .save_artifact(
@@ -1632,27 +1620,14 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store
         .record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id)
         .unwrap();
-    let build = DecisionRequest {
-        title: "Bygg".into(),
-        summary: "Fortsätt".into(),
-        evidence: vec![approval.artifact_id],
-        repository_id: Some(REPO.into()),
-        classes: vec![ToolClass::Create],
-        area: None,
-        new_repository: None,
-        languages: vec![],
-        options: Vec::new(),
-    };
-    let build = store
-        .request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write"))
-        .unwrap();
-    let mut approve = cmd(
-        "approve-build-2",
-        store.view(&run.run_id).unwrap().unwrap().revision,
-        CommandKind::Approve,
-    );
-    approve.decision_id = Some(build.decision_id);
-    store.command(&run.run_id, &approve).unwrap();
+    let granted = store
+        .mandate(&run.run_id)
+        .unwrap()
+        .expect("the approved pilot lets the rest be built once its decisions are documented");
+    assert!(store.decision_history(&run.run_id).unwrap().iter().any(|d| {
+        d["decision"]["decisionId"] == granted.decision_id.as_str()
+            && d["decision"]["purpose"] == "build_write"
+    }));
     epoch = store.current_epoch(&run.run_id).unwrap();
     assert!(
         store
@@ -6579,7 +6554,6 @@ fn a_new_run_is_in_its_first_phase_and_the_others_wait() {
         ids,
         [
             ("preparation", "current"),
-            ("pilot_scope", "waiting"),
             ("pilot_review", "waiting"),
             ("build", "waiting"),
             ("delivery", "waiting")
@@ -7283,7 +7257,14 @@ fn fresh_target_never_accepts_an_existing_repository_or_inherits_permissions() {
 }
 
 fn pilot_review_fixture(key: &str) -> (Arc<Store>, String, DecisionRequest, PendingDecision) {
-    let (store, run, epoch) = approved_pilot(key);
+    pilot_review_fixture_in(key, &[])
+}
+
+fn pilot_review_fixture_in(
+    key: &str,
+    languages: &[&str],
+) -> (Arc<Store>, String, DecisionRequest, PendingDecision) {
+    let (store, run, epoch) = approved_pilot_in(key, languages);
     store.bind_test_pilot(&run, OTHER);
     store
         .record_model(&run, epoch, OTHER, "Pilot", true)
@@ -7333,46 +7314,26 @@ fn approve_review(store: &Store, run: &str, pending: &PendingDecision) {
     store.command(run, &command).unwrap();
 }
 
-fn assert_ready_for_build_request(store: &Store, run: &str, approved: &str) {
-    request_test_build(store, run, approved, vec![]);
-}
-
-fn request_test_build(store: &Store, run: &str, approved: &str, languages: Vec<String>) {
+/// The user's yes to the pilot let the rest be built: no build question follows.
+fn assert_build_granted(store: &Store, run: &str, approved: &str) {
     let view = store.view(run).unwrap().unwrap();
-    assert!(view.mandate.is_none() && view.pending_decision.is_none());
-    let hint = context::next_decision(store, &view).unwrap();
-    assert!(
-        hint.contains("Next decision: build_write")
-            && hint.contains("already approved")
-            && hint.contains("record is registered"),
-        "{hint}"
-    );
+    assert!(view.pending_decision.is_none());
+    let mandate = view.mandate.clone().expect("the approved pilot lets the rest be built");
+    let granted = store
+        .decision_history(run)
+        .unwrap()
+        .into_iter()
+        .find(|d| d["decision"]["decisionId"] == mandate.decision_id.as_str())
+        .unwrap();
+    assert_eq!(granted["status"], "approved");
+    assert_eq!(granted["decision"]["purpose"], "build_write");
     let evidence = store.decision_evidence(run, "build_write").unwrap();
     let content = store.artifact(run, &evidence[0]).unwrap().unwrap().1;
     let record: Value = serde_json::from_str(&content).unwrap();
     assert_eq!(record["pilotReviewDecisionId"], approved);
     assert_eq!(record["decisions"], json!([]));
-    let build = DecisionRequest {
-        title: "Bygg".into(),
-        summary: "Bygg".into(),
-        repository_id: view.repository_id,
-        evidence,
-        area: None,
-        new_repository: None,
-        classes: vec![ToolClass::Create, ToolClass::Modify],
-        languages,
-        options: vec![],
-    };
-    store
-        .request_decision_with_identity(
-            run,
-            store.current_epoch(run).unwrap(),
-            &build,
-            None,
-            Some("build_write"),
-        )
-        .unwrap();
-    assert!(store.mandate(run).unwrap().is_none());
+    let hint = context::next_decision(store, &view).unwrap();
+    assert!(!hint.contains("Next decision: build_write"), "{hint}");
 }
 
 const MODEL_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -7382,11 +7343,7 @@ fn build_items(key: &str) -> (Arc<Store>, String, i64) {
     use store::WorkAction;
     let (store, run, _, pending) = pilot_review_fixture(key);
     approve_review(&store, &run, &pending);
-    assert_ready_for_build_request(&store, &run, &pending.decision_id);
-    let waiting = store.view(&run).unwrap().unwrap();
-    let mut approve = cmd("approve-build", waiting.revision, CommandKind::Approve);
-    approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
-    store.command(&run, &approve).unwrap();
+    assert_build_granted(&store, &run, &pending.decision_id);
     let epoch = store.current_epoch(&run).unwrap();
     store
         .seed_work_items(
@@ -7622,7 +7579,7 @@ fn multiple_calls_leave_selection_to_the_explicit_next_call() {
 
 #[test]
 fn build_brief_keeps_shared_sections_before_item_state() {
-    let (store, run, _, pending) = pilot_review_fixture("brief-order");
+    let (store, run, _, pending) = pilot_review_fixture_in("brief-order", &["sv_SE", "en_US"]);
     let ctx = super::agent::AgentContext {
         mission_text: "Bygg flöden".into(),
         sources: vec![],
@@ -7646,16 +7603,7 @@ fn build_brief_keeps_shared_sections_before_item_state() {
             .any(|(id, _)| matches!(*id, "repositoryContext" | "workRegister" | "modelRegistry"))
     );
     approve_review(&store, &run, &pending);
-    request_test_build(
-        &store,
-        &run,
-        &pending.decision_id,
-        vec!["sv_SE".into(), "en_US".into()],
-    );
-    let waiting = store.view(&run).unwrap().unwrap();
-    let mut approve = cmd("approve-build", waiting.revision, CommandKind::Approve);
-    approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
-    store.command(&run, &approve).unwrap();
+    assert_build_granted(&store, &run, &pending.decision_id);
     store
         .seed_work_items(
             &run,
@@ -7714,7 +7662,7 @@ fn build_brief_keeps_shared_sections_before_item_state() {
 }
 
 #[test]
-fn unchanged_pilot_is_approved_once_and_recorded_without_granting_a_build() {
+fn unchanged_pilot_is_approved_once_and_lets_the_rest_be_built() {
     let (store, run, mut request, pending) = pilot_review_fixture("auto-review");
     approve_review(&store, &run, &pending);
     request.evidence.push(pending.decision_id.clone());
@@ -7728,13 +7676,17 @@ fn unchanged_pilot_is_approved_once_and_recorded_without_granting_a_build() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("already approved"), "{err}");
-    assert_ready_for_build_request(&store, &run, &pending.decision_id);
+    assert_build_granted(&store, &run, &pending.decision_id);
 }
 
 #[test]
 fn revised_pilot_needs_a_new_decision_and_a_matching_record() {
+    // A comment leaves the approved pilot waiting for its documentation, and so without a build.
     let (store, run, mut request, first) = pilot_review_fixture("revision");
+    store.post_message(&run, "comment", "Tydligare roller").unwrap();
+    let message = store.take_messages(&run).unwrap()[0].0;
     approve_review(&store, &run, &first);
+    assert!(store.mandate(&run).unwrap().is_none());
     let epoch = store.current_epoch(&run).unwrap();
     let revised = store
         .save_artifact(
@@ -7754,7 +7706,7 @@ fn revised_pilot_needs_a_new_decision_and_a_matching_record() {
             .unwrap()
             .starts_with("Next decision: pilot_review")
     );
-    request.evidence[1] = revised.artifact_id;
+    request.evidence[1] = revised.artifact_id.clone();
     let second = store
         .request_decision_with_identity(&run, epoch, &request, None, Some("pilot_review"))
         .unwrap();
@@ -7765,7 +7717,27 @@ fn revised_pilot_needs_a_new_decision_and_a_matching_record() {
     );
     approve.decision_id = Some(second.decision_id.clone());
     store.command(&run, &approve).unwrap();
-    assert_ready_for_build_request(&store, &run, &second.decision_id);
+    let hint = context::next_decision(&store, &store.view(&run).unwrap().unwrap()).unwrap();
+    assert!(hint.contains("Do not ask for build_write"), "{hint}");
+    // A record of the first review does not hold for the revised pilot.
+    let epoch = store.current_epoch(&run).unwrap();
+    let record = |review: &str, pilot: &str| {
+        let artifact = store
+            .save_artifact(&run, epoch, "pilot-approval", "decision", &json!({"pilotBuildArtifactId":pilot,"pilotReviewDecisionId":review,
+                "feedbackDecisionIds":[],"feedbackMessageSeqs":[message],
+                "decisions":[{"id":"roles","description":"Tydligare roller","appliesTo":"all","feedbackDecisionIds":[],"feedbackMessageSeqs":[message]}]}).to_string(), &json!([]))
+            .unwrap();
+        store
+            .record_plan_evidence(&run, epoch, "pilot_approval", &artifact.artifact_id)
+            .unwrap();
+    };
+    record(&first.decision_id, "stale-pilot");
+    assert!(store.mandate(&run).unwrap().is_none());
+    record(&second.decision_id, &revised.artifact_id);
+    let mandate = store.mandate(&run).unwrap().expect("the documented pilot lets the rest be built");
+    assert!(store.decision_history(&run).unwrap().iter().any(|d| {
+        d["decision"]["decisionId"] == mandate.decision_id.as_str() && d["decision"]["purpose"] == "build_write"
+    }));
 }
 
 #[test]
@@ -7811,18 +7783,14 @@ fn legacy_duplicate_is_retired_at_start_or_resume_but_the_first_request_survives
         store
             .finish_reconcile(&run, store.current_epoch(&run).unwrap())
             .unwrap();
-        assert_ready_for_build_request(&store, &run, &pending.decision_id);
+        assert_build_granted(&store, &run, &pending.decision_id);
     }
 }
 #[test]
 fn active_build_survives_repeated_requests_and_legacy_pilot_write() {
     let (store, run, _, first) = pilot_review_fixture("phase-order");
     approve_review(&store, &run, &first);
-    assert_ready_for_build_request(&store, &run, &first.decision_id);
-    let waiting = store.view(&run).unwrap().unwrap();
-    let mut approve = cmd("approve-build", waiting.revision, CommandKind::Approve);
-    approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
-    store.command(&run, &approve).unwrap();
+    assert_build_granted(&store, &run, &first.decision_id);
     let before = store.mandate(&run).unwrap().unwrap();
     for purpose in ["pilot_write", "build_write"] {
         let request = DecisionRequest {

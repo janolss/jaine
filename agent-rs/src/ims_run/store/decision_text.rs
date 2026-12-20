@@ -62,10 +62,15 @@ pub(super) fn standard(
             "Granskning av piloten",
             lead(
                 match pilot {
-                    Some(pilot) => format!("Godkänner du piloten \"{pilot}\"?"),
-                    None => "Godkänner du piloten?".into(),
+                    Some(pilot) => format!(
+                        "Godkänner du piloten \"{pilot}\" och att resten av ledningssystemet byggs likadant?"
+                    ),
+                    None => {
+                        "Godkänner du piloten och att resten av ledningssystemet byggs likadant?"
+                            .into()
+                    }
                 },
-                "piloten blir förebild för övriga processer.",
+                "övriga processer och översikter byggs en i taget enligt piloten.",
                 "piloten ändras efter din kommentar och du får granska den igen.",
             ),
         ),

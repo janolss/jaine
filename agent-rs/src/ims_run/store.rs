@@ -1716,6 +1716,7 @@ impl Store {
                 purpose: purpose.map(str::to_owned),
                 languages: if decided.is_empty() { request.languages.clone() } else { decided },
                 pilot_title: if purpose == Some("pilot_write") || (purpose == Some("preparation_review") && row.instruction_version == "ims-plan-v3" && grants_pilot(row, request)) { Some(pilot_title(tx, row)?) } else { None },
+                grants_build: (purpose == Some("pilot_review") && row.instruction_version == "ims-plan-v3" && row.repository_id.is_some()).then_some(true),
                 title: standard.as_ref().map_or_else(|| clip(request.title.trim(), 200), |standard| standard.title.to_owned()),
                 summary,
                 options: request.options.iter().take(4).map(|option| super::DecisionOption { label: clip(option.label.trim(), 120), consequence: clip(option.consequence.trim(), 300) }).collect(),
@@ -2245,7 +2246,12 @@ impl Store {
                 return Err(StoreError::Invalid(format!("each plan item needs its own evidence artifact: '{name}' is already the evidence for {other}. Save another artifact for {item_id}")));
             }
             tx.execute("INSERT INTO plan_evidence(run_id, item_id, artifact_id) VALUES (?1, ?2, ?3) ON CONFLICT(run_id, item_id) DO UPDATE SET artifact_id = excluded.artifact_id", params![row.run_id, item_id, artifact_id])?;
-            Ok(((), vec![ev("plan.evidence", Level::Info, format!("Underlag sparat: {}", plan_item_label(item_id)), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))]))
+            let mut events = vec![ev("plan.evidence", Level::Info, format!("Underlag sparat: {}", plan_item_label(item_id)), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))];
+            // The documented pilot decisions are what the approved pilot still waited for.
+            if item_id == "pilot_approval" {
+                grant_build(tx, row, &mut events)?;
+            }
+            Ok(((), events))
         }).map(|(_, view)| view)
     }
 
@@ -2640,6 +2646,7 @@ impl Store {
                         approval::retire_duplicate(tx,row,&mut events)?;
                         if !events.is_empty() {
                             approval::record(tx,row,&mut events)?;
+                            grant_build(tx,row,&mut events)?;
                             events.extend(confirm_stop(tx,row)?);
                         }
                         Ok(((),events))
@@ -3222,39 +3229,112 @@ fn grant_pilot(
     let Some(title) = preparation.pilot_title.clone() else {
         return Ok(());
     };
-    let classes = vec![ToolClass::Create, ToolClass::Modify];
-    let now = now_ms();
-    let grant = PendingDecision {
+    let evidence = vec![
+        current_evidence(tx, row, "design")?,
+        current_evidence(tx, row, "pilot_scope")?,
+    ];
+    let mut grant = granted("pilot_write", preparation, repository, evidence, row.revision);
+    grant.pilot_title = Some(title.clone());
+    grant.title = "Skrivmandat för piloten (ingår i förberedelserna)".into();
+    grant.summary = format!("Piloten \"{title}\" får byggas. Godkänt med förberedelserna.");
+    grant.repository_name = grant
+        .repository_name
+        .or_else(|| preparation.new_repository.as_ref().map(|new| new.name.clone()));
+    record_grant(tx, row, grant, &format!("Ingår i förberedelsebeslutet {}", preparation.decision_id), format!("Piloten {title} får byggas"), events)
+}
+
+/// Gives the build its write mandate when the user approved the pilot with a question that
+/// said so, once the pilot decisions are documented: right away when there was no feedback,
+/// otherwise when the agent has registered pilot_approval. Nothing happens when the
+/// documentation does not hold yet; build_write can then still be asked.
+fn grant_build(
+    tx: &Transaction,
+    row: &mut Row,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), StoreError> {
+    if row.instruction_version != "ims-plan-v3" || row.pending_decision.is_some() {
+        return Ok(());
+    }
+    let (Some(review), Some(repository)) = (approval::current(tx, row)?, row.repository_id.clone())
+    else {
+        return Ok(());
+    };
+    if review.grants_build != Some(true) {
+        return Ok(());
+    }
+    // Once per approval of the pilot: a review again during the build grants it anew.
+    let built: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved'
+         AND json_extract(request,'$.purpose')='build_write'
+         AND requested_at>=(SELECT resolved_at FROM decisions WHERE decision_id=?2))",
+        params![row.run_id, review.decision_id],
+        |r| r.get(0),
+    )?;
+    if built {
+        return Ok(());
+    }
+    let record = match current_evidence(tx, row, "pilot_approval") {
+        Ok(record) => record,
+        Err(StoreError::Invalid(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut grant = granted("build_write", &review, &repository, vec![record], row.revision);
+    grant.languages = decided_languages(tx, &row.run_id)?;
+    match validate_plan_decision(tx, row, &grant.as_request(), Some("build_write")) {
+        Ok(()) => {}
+        Err(StoreError::Invalid(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    grant.title = "Skrivmandat för bygget (ingår i pilotgodkännandet)".into();
+    grant.summary = "Resten av ledningssystemet får byggas. Godkänt med piloten.".into();
+    record_grant(tx, row, grant, &format!("Ingår i pilotgodkännandet {}", review.decision_id), "Resten får byggas".into(), events)
+}
+
+/// An approved write the user gave with another decision, before it is recorded.
+fn granted(
+    purpose: &str,
+    from: &PendingDecision,
+    repository: &str,
+    evidence: Vec<String>,
+    revision: i64,
+) -> PendingDecision {
+    PendingDecision {
         kind_change: None,
         decision_id: Uuid::new_v4().to_string(),
-        purpose: Some("pilot_write".into()),
-        languages: preparation.languages.clone(),
-        pilot_title: Some(title.clone()),
-        title: "Skrivmandat för piloten (ingår i förberedelserna)".into(),
-        summary: format!("Piloten \"{title}\" får byggas. Godkänt med förberedelserna."),
+        purpose: Some(purpose.into()),
+        languages: from.languages.clone(),
+        pilot_title: None,
+        grants_build: None,
+        title: String::new(),
+        summary: String::new(),
         options: Vec::new(),
-        evidence: vec![
-            current_evidence(tx, row, "design")?,
-            current_evidence(tx, row, "pilot_scope")?,
-        ],
-        evidence_revision: row.revision,
+        evidence,
+        evidence_revision: revision,
         repository_id: Some(repository.to_owned()),
-        repository_name: preparation
-            .repository_name
-            .clone()
-            .or_else(|| preparation.new_repository.as_ref().map(|new| new.name.clone())),
-        primary_locale: preparation.primary_locale.clone(),
-        secondary_locale: preparation.secondary_locale.clone(),
+        repository_name: from.repository_name.clone(),
+        primary_locale: from.primary_locale.clone(),
+        secondary_locale: from.secondary_locale.clone(),
         model_count: None,
         is_empty: None,
         models_empty: None,
         previous_repository_id: None,
         previous_repository_name: None,
-        classes: classes.clone(),
+        classes: vec![ToolClass::Create, ToolClass::Modify],
         area: None,
         new_repository: None,
-        requested_at: now,
-    };
+        requested_at: now_ms(),
+    }
+}
+
+/// Records the write as approved and makes it the run's mandate.
+fn record_grant(
+    tx: &Transaction,
+    row: &mut Row,
+    grant: PendingDecision,
+    note: &str,
+    message: String,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO decisions (decision_id, run_id, request, evidence_revision, status, note, requested_at, resolved_at)
          VALUES (?1,?2,?3,?4,'approved',?5,?6,?6)",
@@ -3263,22 +3343,23 @@ fn grant_pilot(
             row.run_id,
             json_text(&grant),
             grant.evidence_revision,
-            format!("Ingår i förberedelsebeslutet {}", preparation.decision_id),
-            now,
+            note,
+            grant.requested_at,
         ],
     )?;
+    let repository = grant.repository_id.clone().unwrap_or_default();
     row.mandate = Some(Mandate {
         decision_id: grant.decision_id.clone(),
-        repository_id: repository.to_owned(),
-        classes: with_lock(&classes),
+        repository_id: repository.clone(),
+        classes: with_lock(&grant.classes),
         area: None,
         revision_only: false,
     });
     events.push(ev(
         "mandate.granted",
         Level::Info,
-        format!("Piloten {title} får byggas"),
-        json!({"decisionId": grant.decision_id, "preparationDecisionId": preparation.decision_id, "repositoryId": repository}),
+        message,
+        json!({"decisionId": grant.decision_id, "purpose": grant.purpose, "repositoryId": repository}),
     ));
     Ok(())
 }
@@ -4195,7 +4276,7 @@ fn plan_items(tx: &Transaction, row: &Row) -> Result<Vec<PlanItem>, StoreError> 
     Ok(items)
 }
 
-/// Where the run is among its five phases, from the decisions the user has made.
+/// Where the run is among its four phases, from the decisions the user has made.
 fn phases(tx: &Transaction, row: &Row) -> Result<Vec<PhaseView>, StoreError> {
     if row.instruction_version != "ims-plan-v3" {
         return Ok(Vec::new());
@@ -4222,16 +4303,12 @@ fn phases(tx: &Transaction, row: &Row) -> Result<Vec<PhaseView>, StoreError> {
     };
     let completed = row.state == RunState::Completed;
     let delivery_asked = asked("delivery_review");
-    // (id, done, time to show)
-    let steps: [(&str, bool, Option<i64>); 5] = [
+    // (id, done, time to show). The preparation is done when the pilot may be built: its yes
+    // grants that, and in an older run the pilot was asked about on its own.
+    let steps: [(&str, bool, Option<i64>); 4] = [
         (
             "preparation",
-            approved("preparation_review").is_some(),
-            approved("preparation_review").flatten(),
-        ),
-        (
-            "pilot_scope",
-            approved("pilot_write").is_some(),
+            approved("preparation_review").is_some() && approved("pilot_write").is_some(),
             approved("pilot_write").flatten(),
         ),
         (
@@ -4460,6 +4537,7 @@ fn resume(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> 
     let mut events = Vec::new();
     approval::retire_duplicate(tx, row, &mut events)?;
     approval::record(tx, row, &mut events)?;
+    grant_build(tx, row, &mut events)?;
     let unresolved = unresolved_count(tx, &row.run_id)?;
     events.push(ev(
         "resume.requested",
@@ -4696,6 +4774,7 @@ fn approve(
             [&row.run_id],
         )?;
         approval::record(tx, row, &mut events)?;
+        grant_build(tx, row, &mut events)?;
     }
     Ok(events)
 }

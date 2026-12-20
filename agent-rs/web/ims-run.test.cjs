@@ -587,6 +587,19 @@ test("a decision that creates a repository says what will be created and can be 
   assert.equal(h.node("approve").disabled, false);
 });
 
+test("a preparation that names the pilot says the repository is created and the pilot built", async () => {
+  const waiting = { ...view(4, 1, "waitingForDecision"),
+    pendingDecision: { decisionId: "d", purpose: "preparation_review", title: "Förberedelser", classes: [], pilotTitle: "Sälja uppdrag",
+      newRepository: { name: "T7-6", primaryLocale: "sv_SE", secondaryLocale: "en_GB" } } };
+  const h = harness([
+    response(waiting),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("decision-policy").textContent, "Repot T7-6 (sv_SE, en_GB) skapas och piloten Sälja uppdrag byggs.");
+  assert.equal(h.node("approve").textContent, "Ja, skapa repot och bygg piloten");
+});
+
 test("the reasoning level of each phase is shown for a running run and can be saved", async () => {
   const running = { ...view(1, 1), agent: { provider: "ollama", model: "local-model", reasoningEffort: "medium", reasoningByPhase: { build: "low" } } };
   const h = harness([
@@ -642,9 +655,9 @@ test("a run of another provider than Ollama shows no model choice", async () => 
   assert.equal(h.node("run-reasoning").hidden, false);
 });
 
-test("the five phases and the work list show where the run is", async () => {
+test("the four phases and the work list show where the run is", async () => {
   const phases = [
-    { id: "preparation", status: "done", at: 1 }, { id: "pilot_scope", status: "done", at: 2 }, { id: "pilot_review", status: "done", at: 3 },
+    { id: "preparation", status: "done", at: 1 }, { id: "pilot_review", status: "done", at: 3 },
     { id: "build", status: "current", at: 4 }, { id: "delivery", status: "waiting" },
   ];
   const work = [
@@ -655,9 +668,10 @@ test("the five phases and the work list show where the run is", async () => {
   await flush();
   assert.equal(h.node("phases").hidden, false);
   const list = h.node("phase-list").children;
-  assert.deepEqual(list.map(item => item.className), ["done", "done", "done", "current", "waiting"]);
-  assert.equal(list[3].children[0].textContent, "Bygg resterande processer");
-  assert.match(list[3].children[1].textContent, /^pågår sedan /);
+  assert.deepEqual(list.map(item => item.className), ["done", "done", "current", "waiting"]);
+  assert.equal(list[0].children[0].textContent, "Förbered och välj pilot");
+  assert.equal(list[2].children[0].textContent, "Bygg resterande processer");
+  assert.match(list[2].children[1].textContent, /^pågår sedan /);
   assert.equal(h.node("work-count").textContent, "1 av 3 processer klara");
   assert.equal(h.node("work-bar").value, 1);
   assert.deepEqual(h.node("work-list").children.map(item => item.textContent), ["✓ Sales", "▶ Delivery", "○ Översikt: TechSeed IMS"]);
@@ -752,7 +766,7 @@ test("a blocked pilot can start fresh with the same sources and no old target or
   const previous = { ...view(7, 1, "blocked"), repositoryId: "old", approvedRepositoryName: "T8",
     lastCheckpoint: { checkpointId: "cp" }, sourceManifestId: "manifest-1",
     agent: { provider: "ollama", model: "model", reasoningEffort: "low" }, mandate: { repositoryId: "old" },
-    phases: [{ id: "preparation", status: "done" }, { id: "pilot_scope", status: "done" }, { id: "pilot_review", status: "current" }] };
+    phases: [{ id: "preparation", status: "done" }, { id: "pilot_review", status: "current" }] };
   const h = harness([
     response(previous),
     response({ models: [] }),
@@ -777,7 +791,7 @@ test("once the pilot is approved, and after the delivery, no other target is off
     const run = { ...view(7, 1, state), repositoryId: "repo", approvedRepositoryName: "T7-2",
       lastCheckpoint: { checkpointId: "cp" }, sourceManifestId: "manifest-1",
       agent: { provider: "ollama", model: "model", reasoningEffort: "low" },
-      phases: ["preparation", "pilot_scope", "pilot_review", "build", "delivery"].map(id => ({ id, status: id === current ? "current" : "done" })) };
+      phases: ["preparation", "pilot_review", "build", "delivery"].map(id => ({ id, status: id === current ? "current" : "done" })) };
     const h = harness([
       response(run),
       response({ models: [] }),
@@ -787,7 +801,7 @@ test("once the pilot is approved, and after the delivery, no other target is off
     await flush();
     assert.equal(h.node("fresh-target").hidden, true, `${state} in ${current}`);
     assert.equal(h.node("repository-target").hidden, true, `${state} in ${current}`);
-    assert.doesNotMatch(h.node("resume-guidance").textContent, /nytt tomt repo/);
+    assert.doesNotMatch(h.node("resume-guidance").textContent, /nytt repo/);
   }
 });
 

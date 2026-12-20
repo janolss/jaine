@@ -27,7 +27,7 @@ pub(super) fn last_answer(
     Ok(Some((decision, at)))
 }
 
-fn current(tx: &Transaction, row: &Row) -> Result<Option<PendingDecision>, StoreError> {
+pub(super) fn current(tx: &Transaction, row: &Row) -> Result<Option<PendingDecision>, StoreError> {
     let Some((answer, at)) = last_answer(tx, &row.run_id, "pilot_review")? else {
         return Ok(None);
     };
@@ -223,9 +223,19 @@ pub(super) fn retire_duplicate(
     let (approved_id, message) = if let Some(id) = covered_build(tx, row, p)? {
         (id, "Dubblett borttagen.")
     } else {
+        // The build the approved pilot let start is no permission the duplicate could add to.
+        let build_mandate = match &row.mandate {
+            Some(m) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM decisions WHERE decision_id=?1 AND status='approved'
+                 AND json_extract(request,'$.purpose')='build_write')",
+                [&m.decision_id],
+                |r| r.get(0),
+            )?,
+            None => false,
+        };
         if p.purpose.as_deref() != Some("pilot_review")
             || !p.classes.is_empty()
-            || row.mandate.is_some()
+            || (row.mandate.is_some() && !build_mandate)
         {
             return Ok(());
         }

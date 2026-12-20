@@ -191,6 +191,9 @@ pub(crate) struct PendingDecision {
     pub(crate) languages: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pilot_title: Option<String>,
+    /// Set on a pilot review whose yes also lets the rest be built, as its question says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) grants_build: Option<bool>,
     pub(crate) title: String,
     pub(crate) summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -298,7 +301,7 @@ pub(crate) const PLAN_ITEMS: &[(&str, &str)] = &[
     ("delivery", "Sammanställa och bekräfta leverans"),
 ];
 
-/// One phase: preparation, pilot_scope, pilot_review, build or delivery.
+/// One phase: preparation, pilot_review, build or delivery.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PhaseView {
@@ -391,7 +394,7 @@ pub(crate) struct RunView {
     pub(crate) artifacts: Vec<ArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) plan_items: Vec<PlanItem>,
-    /// The run's five phases in order, for showing where it is.
+    /// The run's four phases in order, for showing where it is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) phases: Vec<PhaseView>,
     /// The build's work list, one entry per process of the register.

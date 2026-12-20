@@ -264,10 +264,9 @@ function elapsed(at) {
   return `${seconds} s`;
 }
 
-// The run's five phases, in the order the server reports them.
+// The run's four phases, in the order the server reports them.
 const PHASES_INFO = {
-  preparation: ["Inventera och förbered", "Inventera och förbered: underlaget läses", "Läser underlaget, gör processregister, föreslår pilot."],
-  pilot_scope: ["Välj pilotprocess", "Välj pilotprocess: första processen", "Du väljer pilot och tillåter att den byggs."],
+  preparation: ["Förbered och välj pilot", "Förbered och välj pilot: underlaget läses", "Läser underlaget, gör processregister och föreslår pilot."],
   pilot_review: ["Bygg och granska pilot", "Bygg och granska pilot", "Piloten byggs och du granskar den. Resten byggs likadant."],
   build: ["Bygg resterande processer", "Bygg resterande processer: processerna byggs en i taget", "Varje process byggs och granskas enligt piloten."],
   delivery: ["Godkänn leverans", "Godkänn leverans: slutkontroll", "Språk, dokumentlänkar, navigation och täckning kontrolleras."],
@@ -276,7 +275,7 @@ const PHASES_INFO = {
 const APPROVE_TEXT = {
   preparation_review: ["Ja, förberedelsen stämmer", "Ja: underlaget och processregistret stämmer."],
   pilot_write: ["Ja, bygg pilotprocessen", "Ja: piloten byggs."],
-  pilot_review: ["Ja, piloten är bra", "Ja: resten byggs som piloten."],
+  pilot_review: ["Ja, bygg resten som piloten", "Ja: resten byggs som piloten."],
   build_write: ["Ja, tillåt ändringen i 2c8", "Ja: ändringen görs."],
   delivery_review: ["Ja, godkänn leveransen", "Ja: körningen avslutas."],
 };
@@ -480,7 +479,7 @@ function render(snapshot) {
   // settled, and a finished run has nothing left to move.
   const phase = Array.isArray(run.phases) ? run.phases.find(item => item.status === "current")?.id : undefined;
   $("fresh-target").hidden = !["stopped", "blocked"].includes(run.state)
-    || !["preparation", "pilot_scope", "pilot_review"].includes(phase)
+    || !["preparation", "pilot_review"].includes(phase)
     || unresolved.length > 0 || !run.sourceManifestId || !run.agent;
   $("block-detail").hidden = run.state !== "blocked" && !unresolved.length;
   const latestStateEvent = stateEvents.findLast(event => event.seq <= run.eventSeq);

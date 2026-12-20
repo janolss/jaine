@@ -811,6 +811,11 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
         out.push_str("\nThe user already approved the pilot. Do not request pilot_review again for the same version.");
         if requirements.iter().all(|r| r.status == "satisfied") {
             out.push_str(" The pilot_approval record is registered. Request build_write with repositoryId and classes for the remaining work. Wait for authorization before building.");
+        } else if history.iter().rev().find(|d| d["decision"]["purpose"] == "pilot_review" && d["status"] == "approved")
+            .is_some_and(|d| d["decision"]["grantsBuild"] == true)
+        {
+            // The user's yes to the pilot was also a yes to the build: the record is all it waits for.
+            out.push_str(" Read the decision history and messages. Save the pilot_approval JSON documenting feedback and outcomes and register it with ims_record_plan_item: the user's approval of the pilot then lets the rest be built. Do not ask for build_write.");
         } else {
             out.push_str(" Read the decision history and messages. Save the pilot_approval JSON documenting feedback and outcomes, register it with ims_record_plan_item, then ask for build_write.");
         }
