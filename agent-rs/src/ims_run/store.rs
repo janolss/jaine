@@ -2369,10 +2369,10 @@ impl Store {
             {
                 return Ok(Err(Refusal::Policy("only a model this run created can have things removed from it".into())));
             }
-            if row.instruction_version == "ims-plan-v3" {
-                if let Err(reason) = validate_write_scope(tx, &row, &mandate, intent) {
-                    return Ok(Err(Refusal::Policy(reason)));
-                }
+            if row.instruction_version == "ims-plan-v3"
+                && let Err(reason) = validate_write_scope(tx, &row, &mandate, intent)
+            {
+                return Ok(Err(Refusal::Policy(reason)));
             }
             let seq: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM operations WHERE run_id = ?1",

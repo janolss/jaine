@@ -1695,7 +1695,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         super::agent::agent_navigation_exceptions(&json!({"navigationExceptions":[orphan.clone()]}).to_string()).unwrap(),
         vec![orphan.clone()]
     );
-    super::agent::register_build_evidence_with(&store, &run.run_id, epoch, &[orphan.clone()]).unwrap();
+    super::agent::register_build_evidence_with(&store, &run.run_id, epoch, std::slice::from_ref(&orphan)).unwrap();
     super::agent::register_build_evidence(&store, &run.run_id, epoch).unwrap();
     let review_now = store.artifact_by_name(&run.run_id, "review-evidence").unwrap().unwrap().1;
     assert_eq!(

@@ -156,7 +156,7 @@ The scripts use `JAVA_HOME` or look for a local JDK.
 Maven shades and relocates Jackson 2.18.4 to `se.jaine.internal.jackson`; its
 licence and notices are included under `META-INF/`. The Extension Framework is
 `provided` and not included. The result is
-`plugin/target/jaine-0.7.0.jar`.
+`plugin/target/jaine-0.8.0.jar`.
 
 The tests run headless against a synthetic local agent:
 
@@ -177,7 +177,7 @@ So, for testing:
 1. Start MT and open the repository you want to work in.
 2. While the repository is open, copy the JAR, for example:
    ```bash
-   cp plugin/target/jaine-0.7.0.jar ~/.2conciliate/local/2026.1.12/ext/
+   cp plugin/target/jaine-0.8.0.jar ~/.2conciliate/local/2026.1.12/ext/
    ```
    On Windows copy the JAR to the matching `ext\` folder of your Modeling Tool
    version (the tray app assumes `%USERPROFILE%\.2conciliate\local\<version>\ext`;
