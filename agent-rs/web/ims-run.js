@@ -475,7 +475,7 @@ function render(snapshot) {
   $("repository-target").hidden = Boolean(run.repositoryId) || !target;
   $("repository-target").textContent = run.repositoryId
     ? `Repo: ${target || "befintligt repo"}`
-    : target ? `Skriver till ett nytt tomt repo med namnet ${target}.` : "";
+    : target ? `Skriver till ett nytt repo med namnet ${target}.` : "";
   // Another target is only an option while the pilot is not approved: after that the target is
   // settled, and a finished run has nothing left to move.
   const phase = Array.isArray(run.phases) ? run.phases.find(item => item.status === "current")?.id : undefined;
@@ -556,7 +556,11 @@ function render(snapshot) {
     $("decision-policy").className = targetRepositoryError ? "ims-error" : "";
     const created = decision.newRepository;
     if (created) {
-      $("decision-policy").textContent = `Repot ${created.name} (${[created.primaryLocale, created.secondaryLocale].filter(Boolean).join(", ")}) skapas. Skrivning godkänns separat.`;
+      const locales = [created.primaryLocale, created.secondaryLocale].filter(Boolean).join(", ");
+      // A preparation that names the pilot lets it be built as well.
+      $("decision-policy").textContent = decision.pilotTitle
+        ? `Repot ${created.name} (${locales}) skapas och piloten ${decision.pilotTitle} byggs.`
+        : `Repot ${created.name} (${locales}) skapas. Skrivning godkänns separat.`;
       $("decision-policy").className = "";
     }
     if (decision.kindChange) {
@@ -566,9 +570,13 @@ function render(snapshot) {
     if (decision.languages?.length && !decision.primaryLocale && (aboutRepository || decision.purpose === "preparation_review")) {
       $("decision-policy").textContent += ` Språk: ${decision.languages.join(", ")}.`;
     }
-    const [approveLabel, approveMeaning] = created
-      ? ["Ja, skapa repot", "Ja: repot skapas."]
-      : APPROVE_TEXT[decision.purpose] || ["Ja, godkänn", ""];
+    const [approveLabel, approveMeaning] = created && decision.pilotTitle
+      ? ["Ja, skapa repot och bygg piloten", "Ja: repot skapas och piloten byggs."]
+      : created
+        ? ["Ja, skapa repot", "Ja: repot skapas."]
+        : decision.purpose === "preparation_review" && decision.pilotTitle
+          ? ["Ja, bygg piloten", "Ja: piloten byggs."]
+          : APPROVE_TEXT[decision.purpose] || ["Ja, godkänn", ""];
     const options = Array.isArray(decision.options) && decision.options.length >= 2 ? decision.options : [];
     $("yes-no").hidden = options.length > 0;
     $("decision-note-label").textContent = options.length ? "Eller skriv ett eget svar:" : "Om svaret är nej: vad ska göras annorlunda?";

@@ -341,7 +341,7 @@ fn pilot_write_requires_current_preparation_approval() {
     let review = DecisionRequest {
         title: "Underlag".into(),
         summary: "Granska".into(),
-        evidence: ids[..3].to_vec(),
+        evidence: ids.clone(),
         repository_id: None,
         classes: vec![],
         area: None,
@@ -439,7 +439,7 @@ fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
     let both = DecisionRequest {
         title: "Förberedelse".into(),
         summary: "Granska och skapa".into(),
-        evidence: ids[..3].to_vec(),
+        evidence: ids.clone(),
         repository_id: None,
         classes: vec![],
         area: None,
@@ -483,6 +483,142 @@ fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
     approved_pilot_in(key, &[])
 }
 
+/// A run with the five items the preparation decision rests on, the pilot "Pilot" chosen.
+fn prepared(key: &str) -> (Arc<Store>, String, i64, Vec<String>) {
+    let store = store();
+    let (run, _) = store
+        .create_run(PROJECT, key, "m1", "ims-plan-v3", &agent())
+        .unwrap();
+    let epoch = store.claim(&run.run_id).unwrap();
+    let mut ids = Vec::new();
+    for item in ["sources", "register", "preparation", "design", "pilot_scope"] {
+        let content = if item == "pilot_scope" { r#"{"pilotTitle":"Pilot"}"# } else { "underlag" };
+        let artifact = store
+            .save_artifact(&run.run_id, epoch, item, "analysis", content, &json!([]))
+            .unwrap();
+        store
+            .record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id)
+            .unwrap();
+        ids.push(artifact.artifact_id);
+    }
+    (store, run.run_id, epoch, ids)
+}
+
+fn approve_pending(store: &Store, run: &str, key: &str) {
+    let view = store.view(run).unwrap().unwrap();
+    let mut approve = cmd(key, view.revision, CommandKind::Approve);
+    approve.decision_id = view.pending_decision.map(|d| d.decision_id);
+    store.command(run, &approve).unwrap();
+}
+
+fn pilot_mandate(store: &Store, run: &str) -> Option<Value> {
+    let view = store.view(run).unwrap().unwrap();
+    let mandate = view.mandate?;
+    store
+        .decision_history(run)
+        .unwrap()
+        .into_iter()
+        .find(|d| d["decision"]["decisionId"] == mandate.decision_id.as_str())
+}
+
+#[test]
+fn the_preparation_needs_the_design_and_the_pilot() {
+    let (store, run, epoch, ids) = prepared("prep-without-pilot");
+    let request = DecisionRequest {
+        title: "Förberedelse".into(),
+        summary: "Granska".into(),
+        evidence: ids[..3].to_vec(),
+        repository_id: Some(REPO.into()),
+        classes: vec![],
+        area: None,
+        new_repository: None,
+        languages: vec!["sv_SE".into()],
+        options: Vec::new(),
+    };
+    let refused = store
+        .request_decision_with_identity(&run, epoch, &request, None, Some("preparation_review"))
+        .unwrap_err();
+    assert!(refused.to_string().contains("current evidence for design"));
+}
+
+#[test]
+fn approving_the_preparation_lets_the_pilot_be_built_in_the_new_repository() {
+    let (store, run, epoch, ids) = prepared("prep-with-new-repository");
+    let request = DecisionRequest {
+        title: "Förberedelse".into(),
+        summary: "**Omfattning**\n- allt".into(),
+        evidence: ids.clone(),
+        repository_id: None,
+        classes: vec![],
+        area: None,
+        new_repository: Some(NewRepository { name: "T7-6".into(), primary_locale: "sv_SE".into(), secondary_locale: None }),
+        languages: vec!["sv_SE".into()],
+        options: Vec::new(),
+    };
+    let decision = store
+        .request_decision_with_identity(&run, epoch, &request, None, Some("preparation_review"))
+        .unwrap();
+    assert_eq!(decision.pilot_title.as_deref(), Some("Pilot"));
+    assert!(decision.summary.starts_with(
+        "Godkänner du förberedelserna, att repot T7-6 skapas och att piloten \"Pilot\" byggs?"
+    ));
+    approve_pending(&store, &run, "prep-new");
+    // Nothing may be written before the repository exists.
+    assert!(store.view(&run).unwrap().unwrap().mandate.is_none());
+    let epoch = store.current_epoch(&run).unwrap();
+    assert_eq!(store.finish_provision(&run, epoch, REPO).unwrap().as_deref(), Some("Pilot"));
+    let granted = pilot_mandate(&store, &run).expect("the pilot may be built");
+    assert_eq!(granted["status"], "approved");
+    assert_eq!(granted["decision"]["purpose"], "pilot_write");
+    assert_eq!(granted["decision"]["pilotTitle"], "Pilot");
+    assert_eq!(granted["decision"]["repositoryId"], REPO);
+    let view = store.view(&run).unwrap().unwrap();
+    assert!(view.phases.iter().any(|p| p.id == "pilot_scope" && p.status == "done"));
+    // The pilot is not asked about a second time.
+    let again = DecisionRequest {
+        title: "Pilot".into(),
+        summary: "Skapa".into(),
+        evidence: ids[3..].to_vec(),
+        repository_id: Some(REPO.into()),
+        classes: vec![ToolClass::Create, ToolClass::Modify],
+        area: None,
+        new_repository: None,
+        languages: vec![],
+        options: Vec::new(),
+    };
+    let refused = store
+        .request_decision_with_identity(&run, epoch, &again, None, Some("pilot_write"))
+        .unwrap_err();
+    assert!(refused.to_string().contains("already covers"), "{refused}");
+}
+
+#[test]
+fn approving_the_preparation_lets_the_pilot_be_built_in_an_existing_repository() {
+    let (store, run, epoch, ids) = prepared("prep-with-repository");
+    let request = DecisionRequest {
+        title: "Förberedelse".into(),
+        summary: "**Omfattning**\n- allt".into(),
+        evidence: ids,
+        repository_id: Some(REPO.into()),
+        classes: vec![],
+        area: None,
+        new_repository: None,
+        languages: vec!["sv_SE".into()],
+        options: Vec::new(),
+    };
+    let decision = store
+        .request_decision_with_identity(&run, epoch, &request, None, Some("preparation_review"))
+        .unwrap();
+    assert!(decision.summary.starts_with("Godkänner du förberedelserna och att piloten \"Pilot\" byggs?"));
+    approve_pending(&store, &run, "prep-existing");
+    let granted = pilot_mandate(&store, &run).expect("the pilot may be built");
+    assert_eq!(granted["decision"]["purpose"], "pilot_write");
+    assert_eq!(
+        store.pilot_to_set_up(&run, granted["decision"]["decisionId"].as_str().unwrap()).unwrap().as_deref(),
+        Some("Pilot")
+    );
+}
+
 fn approved_pilot_in(key: &str, languages: &[&str]) -> (Arc<Store>, String, i64) {
     let store = store();
     let (run, _) = store
@@ -513,7 +649,7 @@ fn approved_pilot_in(key: &str, languages: &[&str]) -> (Arc<Store>, String, i64)
     let prep = DecisionRequest {
         title: "Förberedelse".into(),
         summary: "Granska".into(),
-        evidence: ids[..3].to_vec(),
+        evidence: ids.clone(),
         repository_id: None,
         classes: vec![],
         area: None,
@@ -566,7 +702,7 @@ fn a_preparation_review_is_refused_once_the_build_is_approved() {
         .unwrap()
         .plan_items
         .into_iter()
-        .filter(|item| ["sources", "register", "preparation"].contains(&item.id.as_str()))
+        .filter(|item| ["sources", "register", "preparation", "design", "pilot_scope"].contains(&item.id.as_str()))
         .filter_map(|item| item.artifact_id)
         .collect();
     let review = DecisionRequest {
@@ -918,7 +1054,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let review = DecisionRequest {
         title: "Underlag".into(),
         summary: "Granska".into(),
-        evidence: ids[..3].to_vec(),
+        evidence: ids.clone(),
         repository_id: None,
         classes: vec![],
         area: None,
@@ -5324,7 +5460,7 @@ pub(crate) mod agent_loop {
         let review = DecisionRequest {
             title: "Underlag".into(),
             summary: "Granska".into(),
-            evidence: ids[..3].to_vec(),
+            evidence: ids.clone(),
             repository_id: None,
             classes: vec![],
             area: None,

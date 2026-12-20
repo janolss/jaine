@@ -259,7 +259,13 @@ pub(super) async fn carry_out<B: Backend>(
         ));
     }
     let bind = |id: &str, note: String| match store.finish_provision(run_id, epoch, id) {
-        Ok(()) => Provisioned::Continue(note),
+        Ok(None) => Provisioned::Continue(format!(
+            "{note} It grants no write permission: request a write decision for it before changing anything."
+        )),
+        // The preparation the user approved named the pilot: it may be built now.
+        Ok(Some(pilot)) => Provisioned::Continue(format!(
+            "{note} The user's approval of the preparation also lets the pilot \"{pilot}\" be built in it: build the pilot now. Do not ask for pilot_write."
+        )),
         Err(error) => Provisioned::Block(format!(
             "Repot {name} kunde inte kopplas till körningen: {error}"
         )),
@@ -268,7 +274,7 @@ pub(super) async fn carry_out<B: Backend>(
         bind(
             id,
             format!(
-                "JAIne created the approved repository {name} (id {id}) and bound it to this run. It grants no write permission: request a write decision for it before changing anything."
+                "JAIne created the approved repository {name} (id {id}) and bound it to this run."
             ),
         )
     };

@@ -2,7 +2,7 @@
 //! record must never cause the agent to ask for the same approval twice.
 use super::*;
 
-fn last_answer(
+pub(super) fn last_answer(
     tx: &Transaction,
     run: &str,
     purpose: &str,

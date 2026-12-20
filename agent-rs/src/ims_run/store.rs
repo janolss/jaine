@@ -992,8 +992,8 @@ impl Store {
         run_id: &str,
         epoch: i64,
         repository_id: &str,
-    ) -> Result<(), StoreError> {
-        self.owned(
+    ) -> Result<Option<String>, StoreError> {
+        let (pilot, _) = self.owned(
             run_id,
             epoch,
             &[RunState::Running, RunState::Reconciling],
@@ -1005,18 +1005,25 @@ impl Store {
                 )?;
                 row.repository_id = Some(repository_id.to_owned());
                 tx.execute("DELETE FROM provisions WHERE run_id=?1", [&row.run_id])?;
-                Ok((
-                    (),
-                    vec![ev(
-                        "repository.created",
-                        Level::Success,
-                        "Repot skapades",
-                        json!({"repositoryId": repository_id}),
-                    )],
-                ))
+                let mut events = vec![ev(
+                    "repository.created",
+                    Level::Success,
+                    "Repot skapades",
+                    json!({"repositoryId": repository_id}),
+                )];
+                let preparation = if row.instruction_version == "ims-plan-v3" && row.mandate.is_none() {
+                    pilot_from_preparation(tx, row)?
+                } else {
+                    None
+                };
+                let pilot = preparation.as_ref().and_then(|p| p.pilot_title.clone());
+                if let Some(preparation) = &preparation {
+                    grant_pilot(tx, row, preparation, repository_id, &mut events)?;
+                }
+                Ok((pilot, events))
             },
         )?;
-        Ok(())
+        Ok(pilot)
     }
 
     /// Tools loaded beyond a phase's own, in the order they were loaded.
@@ -1667,7 +1674,7 @@ impl Store {
             // the agent writes the sections under them.
             let standard = match purpose {
                 Some(p) if row.instruction_version == "ims-plan-v3" && request.options.is_empty() => {
-                    let pilot = if matches!(p, "pilot_write" | "pilot_review") { pilot_title(tx, row).ok() } else { None };
+                    let pilot = if matches!(p, "pilot_write" | "pilot_review") || (p == "preparation_review" && grants_pilot(row, request)) { pilot_title(tx, row).ok() } else { None };
                     decision_text::standard(p, pilot.as_deref(), request.new_repository.as_ref().map(|new| new.name.as_str()))
                 }
                 _ => None,
@@ -1708,7 +1715,7 @@ impl Store {
                 decision_id: Uuid::new_v4().to_string(),
                 purpose: purpose.map(str::to_owned),
                 languages: if decided.is_empty() { request.languages.clone() } else { decided },
-                pilot_title: if purpose == Some("pilot_write") { Some(pilot_title(tx, row)?) } else { None },
+                pilot_title: if purpose == Some("pilot_write") || (purpose == Some("preparation_review") && row.instruction_version == "ims-plan-v3" && grants_pilot(row, request)) { Some(pilot_title(tx, row)?) } else { None },
                 title: standard.as_ref().map_or_else(|| clip(request.title.trim(), 200), |standard| standard.title.to_owned()),
                 summary,
                 options: request.options.iter().take(4).map(|option| super::DecisionOption { label: clip(option.label.trim(), 120), consequence: clip(option.consequence.trim(), 300) }).collect(),
@@ -3174,6 +3181,108 @@ fn approved_evidence(
     Ok(false)
 }
 
+/// Whether a preparation review asked now also lets the pilot be built: only when the run
+/// has, or is to get, a repository the mandate can name.
+fn grants_pilot(row: &Row, request: &DecisionRequest) -> bool {
+    request.new_repository.is_some()
+        || request.repository_id.is_some()
+        || row.repository_id.is_some()
+}
+
+/// The approved preparation whose pilot is still to get its write mandate.
+fn pilot_from_preparation(
+    tx: &Transaction,
+    row: &Row,
+) -> Result<Option<PendingDecision>, StoreError> {
+    let Some((preparation, at)) = approval::last_answer(tx, &row.run_id, "preparation_review")?
+    else {
+        return Ok(None);
+    };
+    if preparation.pilot_title.is_none() {
+        return Ok(None);
+    }
+    let granted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved'
+         AND json_extract(request,'$.purpose')='pilot_write' AND requested_at>=?2)",
+        params![row.run_id, at],
+        |r| r.get(0),
+    )?;
+    Ok((!granted).then_some(preparation))
+}
+
+/// Records the pilot write the user granted by approving the preparation, as an approved
+/// pilot_write, so that everything that follows the pilot's mandate treats it as one.
+fn grant_pilot(
+    tx: &Transaction,
+    row: &mut Row,
+    preparation: &PendingDecision,
+    repository: &str,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), StoreError> {
+    let Some(title) = preparation.pilot_title.clone() else {
+        return Ok(());
+    };
+    let classes = vec![ToolClass::Create, ToolClass::Modify];
+    let now = now_ms();
+    let grant = PendingDecision {
+        kind_change: None,
+        decision_id: Uuid::new_v4().to_string(),
+        purpose: Some("pilot_write".into()),
+        languages: preparation.languages.clone(),
+        pilot_title: Some(title.clone()),
+        title: "Skrivmandat för piloten (ingår i förberedelserna)".into(),
+        summary: format!("Piloten \"{title}\" får byggas. Godkänt med förberedelserna."),
+        options: Vec::new(),
+        evidence: vec![
+            current_evidence(tx, row, "design")?,
+            current_evidence(tx, row, "pilot_scope")?,
+        ],
+        evidence_revision: row.revision,
+        repository_id: Some(repository.to_owned()),
+        repository_name: preparation
+            .repository_name
+            .clone()
+            .or_else(|| preparation.new_repository.as_ref().map(|new| new.name.clone())),
+        primary_locale: preparation.primary_locale.clone(),
+        secondary_locale: preparation.secondary_locale.clone(),
+        model_count: None,
+        is_empty: None,
+        models_empty: None,
+        previous_repository_id: None,
+        previous_repository_name: None,
+        classes: classes.clone(),
+        area: None,
+        new_repository: None,
+        requested_at: now,
+    };
+    tx.execute(
+        "INSERT INTO decisions (decision_id, run_id, request, evidence_revision, status, note, requested_at, resolved_at)
+         VALUES (?1,?2,?3,?4,'approved',?5,?6,?6)",
+        params![
+            grant.decision_id,
+            row.run_id,
+            json_text(&grant),
+            grant.evidence_revision,
+            format!("Ingår i förberedelsebeslutet {}", preparation.decision_id),
+            now,
+        ],
+    )?;
+    row.mandate = Some(Mandate {
+        decision_id: grant.decision_id.clone(),
+        repository_id: repository.to_owned(),
+        classes: with_lock(&classes),
+        area: None,
+        revision_only: false,
+    });
+    events.push(ev(
+        "mandate.granted",
+        Level::Info,
+        format!("Piloten {title} får byggas"),
+        json!({"decisionId": grant.decision_id, "preparationDecisionId": preparation.decision_id, "repositoryId": repository}),
+    ));
+    Ok(())
+}
+
 fn pilot_title(tx: &Transaction, row: &Row) -> Result<String, StoreError> {
     let id = current_evidence(tx, row, "pilot_scope")?;
     let content: String = tx.query_row(
@@ -3869,7 +3978,8 @@ pub(crate) struct PilotReview {
 fn required_items(purpose: &str) -> Option<&'static [&'static str]> {
     Some(match purpose {
         "" => &[],
-        "preparation_review" => &["sources", "register", "preparation"],
+        // The pilot is chosen in the preparation: its approval also lets the pilot be built.
+        "preparation_review" => &["sources", "register", "preparation", "design", "pilot_scope"],
         "pilot_write" => &["design", "pilot_scope"],
         "pilot_review" => &["repository_setup", "pilot_build"],
         "build_write" => &["pilot_approval"],
@@ -4463,7 +4573,11 @@ fn approve(
         validate_plan_decision(tx, row, &request, decision.purpose.as_deref())?;
         approval::check_transition(tx, row, &request, decision.purpose.as_deref())?;
         validate_forked_pilot(tx, row, decision.purpose.as_deref())?;
-        if decision.purpose.as_deref() == Some("pilot_write") {
+        // The preparation that names the pilot settles it as the pilot write would.
+        if decision.purpose.as_deref() == Some("pilot_write")
+            || (decision.purpose.as_deref() == Some("preparation_review")
+                && decision.pilot_title.is_some())
+        {
             let title = pilot_title(tx, row)?;
             if decision.pilot_title.as_deref() != Some(title.as_str()) {
                 return Err(StoreError::Stale);
@@ -4561,9 +4675,19 @@ fn approve(
     let mut events = vec![ev(
         "decision.approved",
         Level::Info,
-        decision.title,
+        decision.title.clone(),
         json!({"decisionId": decision.decision_id, "classes": decision.classes, "repositoryId": decision.repository_id}),
     )];
+    // The pilot may be built from the preparation's yes once the run has its repository; a
+    // repository still to be created gets the mandate when JAIne has made it.
+    if row.instruction_version == "ims-plan-v3"
+        && decision.purpose.as_deref() == Some("preparation_review")
+        && decision.pilot_title.is_some()
+        && decision.new_repository.is_none()
+        && let Some(repository) = row.repository_id.clone()
+    {
+        grant_pilot(tx, row, &decision, &repository, &mut events)?;
+    }
     if decision.purpose.as_deref() == Some("pilot_review") {
         // A previous record identifies a different decision. Preserve its artifact
         // in history, but never use it as evidence of the new approval.

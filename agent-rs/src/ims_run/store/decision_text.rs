@@ -21,13 +21,26 @@ pub(super) fn standard(
     let (title, lead) = match purpose {
         "preparation_review" => (
             "Förberedelser",
-            match new_repository {
-                Some(name) => lead(
+            // With the pilot named, the yes also lets it be built.
+            match (new_repository, pilot) {
+                (Some(name), Some(pilot)) => lead(
+                    format!(
+                        "Godkänner du förberedelserna, att repot {name} skapas och att piloten \"{pilot}\" byggs?"
+                    ),
+                    "repot skapas och piloten byggs. Inga andra modeller skapas.",
+                    "underlaget ändras efter din kommentar och du får frågan igen.",
+                ),
+                (None, Some(pilot)) => lead(
+                    format!("Godkänner du förberedelserna och att piloten \"{pilot}\" byggs?"),
+                    "piloten byggs. Inga andra modeller skapas.",
+                    "underlaget ändras efter din kommentar och du får frågan igen.",
+                ),
+                (Some(name), None) => lead(
                     format!("Godkänner du förberedelserna och att repot {name} skapas?"),
                     "repot skapas och piloten planeras.",
                     "underlaget ändras efter din kommentar och du får frågan igen.",
                 ),
-                None => lead(
+                (None, None) => lead(
                     "Godkänner du förberedelserna?".into(),
                     "piloten planeras.",
                     "underlaget ändras efter din kommentar och du får frågan igen.",
@@ -145,6 +158,10 @@ mod tests {
         );
         let preparation = standard("preparation_review", None, Some("T7-6")).unwrap();
         assert!(preparation.lead.contains("att repot T7-6 skapas"));
+        let both = standard("preparation_review", Some("Sälja uppdrag"), Some("T7-6")).unwrap();
+        assert!(both.lead.starts_with(
+            "Godkänner du förberedelserna, att repot T7-6 skapas och att piloten \"Sälja uppdrag\" byggs?\nJa: repot skapas och piloten byggs."
+        ));
         assert!(standard("unknown", None, None).is_none());
     }
 
