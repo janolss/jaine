@@ -16,7 +16,8 @@ const PAGE: usize = 200;
 pub(super) const MAX_NAME: usize = 160;
 
 pub(super) fn valid_locale(code: &str) -> bool {
-    written_like_a_locale(code) && regions(&code[..2]).is_none_or(|known| known.contains(&&code[3..]))
+    written_like_a_locale(code)
+        && regions(&code[..2]).is_none_or(|known| known.contains(&&code[3..]))
 }
 
 fn written_like_a_locale(code: &str) -> bool {
@@ -51,7 +52,11 @@ pub(super) fn locale_error(code: &str) -> String {
     if written_like_a_locale(code)
         && let Some(known) = regions(&code[..2])
     {
-        let codes: Vec<String> = known.iter().take(2).map(|region| format!("{}_{region}", &code[..2])).collect();
+        let codes: Vec<String> = known
+            .iter()
+            .take(2)
+            .map(|region| format!("{}_{region}", &code[..2]))
+            .collect();
         return format!(
             "\"{code}\" is not a language 2c8 has: {} is written {}. Use the language's own country, not the organisation's",
             language_name(code),

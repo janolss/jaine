@@ -852,9 +852,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 );
                 *in_use = current.agent.model.clone();
             } else {
-                return End::Failed(
-                    "Leverantören kan inte byta AI-modell under körningen.".into(),
-                );
+                return End::Failed("Leverantören kan inte byta AI-modell under körningen.".into());
             }
         }
         let configured = current.agent.effort_for(role);
@@ -1695,7 +1693,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 )
                                 .is_err()
                             {
-                                let _ = store.block(run_id, epoch, "Dokumentkontrollen kunde inte sparas. Görs om.", json!({}));
+                                let _ = store.block(
+                                    run_id,
+                                    epoch,
+                                    "Dokumentkontrollen kunde inte sparas. Görs om.",
+                                    json!({}),
+                                );
                                 return End::Settled;
                             }
                         }
@@ -2275,7 +2278,11 @@ fn navigation_exceptions(store: &Store, run_id: &str, added: &[Value]) -> Vec<Va
         .ok()
         .flatten()
         .and_then(|(_, content)| serde_json::from_str::<Value>(&content).ok())
-        .and_then(|v| v.get("navigationExceptions").and_then(Value::as_array).cloned())
+        .and_then(|v| {
+            v.get("navigationExceptions")
+                .and_then(Value::as_array)
+                .cloned()
+        })
         .unwrap_or_default();
     for exception in added {
         kept.retain(|e| e.get("modelId") != exception.get("modelId"));
@@ -2297,8 +2304,14 @@ pub(super) fn agent_navigation_exceptions(content: &str) -> Result<Vec<Value>, S
         .as_array()
         .ok_or("navigationExceptions must be a list of {modelId, reason}")?;
     for exception in list {
-        let named = exception.get("modelId").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
-        let reasoned = exception.get("reason").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        let named = exception
+            .get("modelId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let reasoned = exception
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
         if !named || !reasoned {
             return Err("each entry of navigationExceptions needs a modelId and a reason".into());
         }
@@ -2371,7 +2384,8 @@ pub(super) fn register_build_evidence_with(
         && counts.iter().all(|(_, errors, _)| *errors == 0)
     {
         let models: Vec<Value> = counts.iter().map(|(model, errors, warnings)| json!({"modelId": model, "errors": errors, "warnings": warnings})).collect();
-        let mut review = json!({"type": "review_evidence", "origin": "stored_reviews", "models": models});
+        let mut review =
+            json!({"type": "review_evidence", "origin": "stored_reviews", "models": models});
         let exceptions = navigation_exceptions(store, run_id, exceptions);
         if !exceptions.is_empty() {
             review["navigationExceptions"] = json!(exceptions);
@@ -2598,7 +2612,8 @@ fn record_review(
         return Ok(None);
     };
     if view.instruction_version == "ims-plan-v3" {
-        store.record_model_review(run_id, epoch, &model, errors, warnings)
+        store
+            .record_model_review(run_id, epoch, &model, errors, warnings)
             .map_err(|_| "Granskningen kunde inte sparas. Görs om vid Fortsätt.")?;
         let kind = result
             .get("overviewKind")
@@ -2608,7 +2623,15 @@ fn record_review(
             .map_err(|_| "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.")?;
         // A check that did not cover every decided language does not pass.
         if let Some((passed, symbols, unchanged)) = translations_of(result) {
-            store.record_translation_review(run_id, epoch, &model, passed && checked_languages(store, run_id, result), &symbols, &unchanged)
+            store
+                .record_translation_review(
+                    run_id,
+                    epoch,
+                    &model,
+                    passed && checked_languages(store, run_id, result),
+                    &symbols,
+                    &unchanged,
+                )
                 .map_err(|_| "Språkkontrollen kunde inte sparas. Görs om vid Fortsätt.")?;
         }
         // The review read the model back, so a model the run created needs no extra call.
@@ -2618,9 +2641,7 @@ fn record_review(
         {
             store
                 .record_model(run_id, epoch, &model, title, true)
-                .map_err(
-                    |_| "Modellen kunde inte noteras. Granskas om vid Fortsätt.",
-                )?;
+                .map_err(|_| "Modellen kunde inte noteras. Granskas om vid Fortsätt.")?;
             recorded = true;
         }
     }
@@ -2908,7 +2929,11 @@ async fn register_name_problems<B: Backend>(
         .iter()
         .filter_map(|p| {
             let name = p.get("name").and_then(Value::as_str)?.trim();
-            let kind = if p.get("level").and_then(Value::as_str) == Some("L0") { "processMap" } else { "process" };
+            let kind = if p.get("level").and_then(Value::as_str) == Some("L0") {
+                "processMap"
+            } else {
+                "process"
+            };
             Some(json!({"title": name, "objectType": kind}))
         })
         .collect();
@@ -2929,10 +2954,14 @@ async fn register_name_problems<B: Backend>(
 /// Why the pilot choice does not name a process of the register, with the id to use.
 fn pilot_process_problem(scope: &Value, register: &[Value]) -> Option<String> {
     let ids: Vec<&str> = register.iter().filter_map(|p| p["id"].as_str()).collect();
-    if scope["processId"].as_str().is_some_and(|id| ids.contains(&id)) {
+    if scope["processId"]
+        .as_str()
+        .is_some_and(|id| ids.contains(&id))
+    {
         return None;
     }
-    let by_name = context::process_named(register, scope["pilotTitle"].as_str().unwrap_or_default());
+    let by_name =
+        context::process_named(register, scope["pilotTitle"].as_str().unwrap_or_default());
     Some(match by_name {
         Some(id) => format!(
             "pilot_scope needs \"processId\": the register id of the pilot process. The pilot \"{}\" is the register's {id}; save the pilot_scope again with \"processId\": \"{id}\".",
@@ -3437,8 +3466,9 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     .artifact(run_id, artifact_id)
                     .map_err(err)?
                     .ok_or("no such artifact")?;
-                let scope: Value = serde_json::from_str(&content)
-                    .map_err(|_| "pilot_scope must be JSON like {\"pilotTitle\":\"…\",\"processId\":\"…\"}")?;
+                let scope: Value = serde_json::from_str(&content).map_err(
+                    |_| "pilot_scope must be JSON like {\"pilotTitle\":\"…\",\"processId\":\"…\"}",
+                )?;
                 let register = context::register_entries(store, &view)
                     .ok_or("record the register before the pilot_scope")?;
                 if let Some(problem) = pilot_process_problem(&scope, &register) {
@@ -3468,7 +3498,9 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                         Vec::new()
                     };
                     // Only when JAIne could write it itself; otherwise the agent is told what is missing.
-                    if let Err(reason) = register_build_evidence_with(store, run_id, epoch, &exceptions) {
+                    if let Err(reason) =
+                        register_build_evidence_with(store, run_id, epoch, &exceptions)
+                    {
                         return Err(format!(
                             "JAIne writes the {item} evidence itself from the work list and cannot yet: {reason}. Do not save {item} yourself."
                         ));
@@ -3483,7 +3515,10 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                         let kept = if exceptions.is_empty() {
                             String::new()
                         } else {
-                            format!(" It holds the {} navigation exception(s) you gave.", exceptions.len())
+                            format!(
+                                " It holds the {} navigation exception(s) you gave.",
+                                exceptions.len()
+                            )
                         };
                         return Ok(json!({"ok": true, "note": format!("JAIne records the {item} evidence itself from the work list and the stored reviews, and has made it current.{kept} The rest of what you saved for it is not used; do not record it again.")}).to_string());
                     }
@@ -3695,7 +3730,11 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 if !super::languages::same_language(first, stated) {
                     return Err(format!(
                         "the register's process names are checked in {}, but the default language is {first}. Write every process name in {first}, set \"language\": \"{first}\" in the register, save and record it again, then ask for the decision.",
-                        if stated.is_empty() { "no language" } else { stated }
+                        if stated.is_empty() {
+                            "no language"
+                        } else {
+                            stated
+                        }
                     ));
                 }
             }
@@ -3764,8 +3803,15 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     if purpose == "delivery_review" {
                         let checks = store.delivery_missing(run_id);
                         if !checks.is_empty() {
-                            let list: Vec<String> = checks.iter().enumerate().map(|(i, c)| format!("({}) {c}", i + 1)).collect();
-                            why.push_str(&format!(". Also missing before delivery, after the last write: {}", list.join("; ")));
+                            let list: Vec<String> = checks
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| format!("({}) {c}", i + 1))
+                                .collect();
+                            why.push_str(&format!(
+                                ". Also missing before delivery, after the last write: {}",
+                                list.join("; ")
+                            ));
                         }
                     }
                     why
@@ -4125,9 +4171,7 @@ impl super::engine::AgentFactory for ProviderAgent {
                 config.modelm8_process.clone(),
                 config.modelm8_command.clone(),
             ) else {
-                return block(
-                    "modelM8 är inte igång. Starta om JAIne.",
-                );
+                return block("modelM8 är inte igång. Starta om JAIne.");
             };
             let writer = if view.mandate.is_some()
                 || matches!(store.pending_provision(&run_id), Ok(Some(_)))
@@ -4140,9 +4184,7 @@ impl super::engine::AgentFactory for ProviderAgent {
                 match started {
                     Ok(manager) => Some(Arc::new(manager)),
                     Err(error) => {
-                        return block(&format!(
-                            "modelM8 kunde inte starta: {error}"
-                        ));
+                        return block(&format!("modelM8 kunde inte starta: {error}"));
                     }
                 }
             } else {
@@ -4198,7 +4240,9 @@ impl super::engine::AgentFactory for ProviderAgent {
                 // The register's names are checked by modelM8 while the register can change.
                 let names_checked = context::pilot_approved(&store, &view.run_id)
                     || catalogue.as_array().is_some_and(|tools| {
-                        tools.iter().any(|tool| tool["function"]["name"] == "check_titles")
+                        tools
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "check_titles")
                     });
                 // Without an index these are the topics an older modelM8 has.
                 let wanted = match &method.index {
@@ -4253,7 +4297,8 @@ impl super::engine::AgentFactory for ProviderAgent {
                     ));
                 }
                 if !missing.is_empty() || !scoped_documents || !smoke_tool {
-                    method.note = Some("modelM8 saknar delar av IMS-metoden. Uppdatera JAIne.".into());
+                    method.note =
+                        Some("modelM8 saknar delar av IMS-metoden. Uppdatera JAIne.".into());
                 }
             }
             if job.cancel.is_cancelled() {
@@ -4339,7 +4384,11 @@ mod register_name_tests {
             register_language(&json!({"language": "sv_SE"}), &[]).unwrap(),
             "sv_SE"
         );
-        assert!(register_language(&json!({}), &[]).unwrap_err().contains("\"language\""));
+        assert!(
+            register_language(&json!({}), &[])
+                .unwrap_err()
+                .contains("\"language\"")
+        );
     }
 
     #[tokio::test]
@@ -4352,25 +4401,38 @@ mod register_name_tests {
             ]})),
             Default::default(),
         );
-        let problem = register_name_problems(&backend, &register(), "sv_SE", Duration::from_secs(1))
-            .await
-            .unwrap()
-            .unwrap();
+        let problem =
+            register_name_problems(&backend, &register(), "sv_SE", Duration::from_secs(1))
+                .await
+                .unwrap()
+                .unwrap();
         assert!(problem.contains("2 process name(s)"), "{problem}");
         assert!(
             problem.contains("- \"Sales\": title-verb-form: Börja med ett verb i infinitiv. title-length: Verb i infinitiv och substantiv."),
             "{problem}"
         );
-        assert!(problem.contains("- \"Lead Generation\": title-language: Skriv på svenska."), "{problem}");
+        assert!(
+            problem.contains("- \"Lead Generation\": title-language: Skriv på svenska."),
+            "{problem}"
+        );
         let sent = backend.1.lock().unwrap()[0].clone();
         assert_eq!(sent["language"], "sv_SE");
-        assert_eq!(sent["titles"][0]["objectType"], "processMap", "the main map's name is no process name");
-        assert_eq!(sent["titles"][2], json!({"title": "Lead Generation", "objectType": "process"}));
+        assert_eq!(
+            sent["titles"][0]["objectType"], "processMap",
+            "the main map's name is no process name"
+        );
+        assert_eq!(
+            sent["titles"][2],
+            json!({"title": "Lead Generation", "objectType": "process"})
+        );
     }
 
     #[tokio::test]
     async fn good_names_pass_and_an_unclear_answer_does_not() {
-        let fine = Titles(Some(json!({"ok": true, "checked": 3, "issues": []})), Default::default());
+        let fine = Titles(
+            Some(json!({"ok": true, "checked": 3, "issues": []})),
+            Default::default(),
+        );
         assert_eq!(
             register_name_problems(&fine, &register(), "sv_SE", Duration::from_secs(1)).await,
             Ok(None)
@@ -4385,15 +4447,41 @@ mod register_name_tests {
     #[test]
     fn the_pilot_choice_names_a_process_of_the_register() {
         let register = register();
-        assert_eq!(pilot_process_problem(&json!({"pilotTitle": "Lead Generation", "processId": "LG"}), &register), None);
-        let named = pilot_process_problem(&json!({"pilotTitle": "lead generation "}), &register).unwrap();
+        assert_eq!(
+            pilot_process_problem(
+                &json!({"pilotTitle": "Lead Generation", "processId": "LG"}),
+                &register
+            ),
+            None
+        );
+        let named =
+            pilot_process_problem(&json!({"pilotTitle": "lead generation "}), &register).unwrap();
         assert!(named.contains("\"processId\": \"LG\""), "{named}");
-        let unknown = pilot_process_problem(&json!({"pilotTitle": "Annat", "processId": "X"}), &register).unwrap();
+        let unknown =
+            pilot_process_problem(&json!({"pilotTitle": "Annat", "processId": "X"}), &register)
+                .unwrap();
         assert!(unknown.contains("one of the register's ids"), "{unknown}");
         // A pilot choice recorded before the id was required still finds its process.
-        assert_eq!(context::pilot_process(&json!({"pilotTitle": "Lead Generation"}), &register).as_deref(), Some("LG"));
-        assert_eq!(context::pilot_process(&json!({"pilotTitle": "Lead Generation", "processId": "X"}), &register).as_deref(), Some("LG"));
-        let twice = [register.clone(), vec![json!({"id": "LG2", "level": "L2", "name": "Lead generation"})]].concat();
-        assert_eq!(context::pilot_process(&json!({"pilotTitle": "Lead Generation"}), &twice), None);
+        assert_eq!(
+            context::pilot_process(&json!({"pilotTitle": "Lead Generation"}), &register).as_deref(),
+            Some("LG")
+        );
+        assert_eq!(
+            context::pilot_process(
+                &json!({"pilotTitle": "Lead Generation", "processId": "X"}),
+                &register
+            )
+            .as_deref(),
+            Some("LG")
+        );
+        let twice = [
+            register.clone(),
+            vec![json!({"id": "LG2", "level": "L2", "name": "Lead generation"})],
+        ]
+        .concat();
+        assert_eq!(
+            context::pilot_process(&json!({"pilotTitle": "Lead Generation"}), &twice),
+            None
+        );
     }
 }

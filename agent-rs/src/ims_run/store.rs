@@ -1011,11 +1011,12 @@ impl Store {
                     "Repot skapades",
                     json!({"repositoryId": repository_id}),
                 )];
-                let preparation = if row.instruction_version == "ims-plan-v3" && row.mandate.is_none() {
-                    pilot_from_preparation(tx, row)?
-                } else {
-                    None
-                };
+                let preparation =
+                    if row.instruction_version == "ims-plan-v3" && row.mandate.is_none() {
+                        pilot_from_preparation(tx, row)?
+                    } else {
+                        None
+                    };
                 let pilot = preparation.as_ref().and_then(|p| p.pilot_title.clone());
                 if let Some(preparation) = &preparation {
                     grant_pilot(tx, row, preparation, repository_id, &mut events)?;
@@ -1928,15 +1929,17 @@ impl Store {
         }
         // The build and review evidence of a work list are JAIne's: asking the agent to save them
         // sent it the wrong way.
-        let worklist = self
-            .work_items(run_id)
-            .is_ok_and(|items| !items.is_empty());
+        let worklist = self.work_items(run_id).is_ok_and(|items| !items.is_empty());
         let (own, agent): (Vec<&Requirement>, Vec<&Requirement>) = requirements
             .iter()
             .filter(|r| r.status != "satisfied")
             .partition(|r| worklist && matches!(r.id.as_str(), "build" | "review"));
         let describe = |r: &Requirement| {
-            if r.status == "stale" { format!("{} (its artifact has a newer version)", r.id) } else { format!("{} (not recorded)", r.id) }
+            if r.status == "stale" {
+                format!("{} (its artifact has a newer version)", r.id)
+            } else {
+                format!("{} (not recorded)", r.id)
+            }
         };
         let mut parts = Vec::new();
         if !agent.is_empty() {
@@ -2269,12 +2272,8 @@ impl Store {
             epoch,
             &[RunState::Running, RunState::Reconciling],
             |tx, row| {
-                let mut events = close_inference(
-                    tx,
-                    row,
-                    "unknown",
-                    "Oklart hur AI-anropet slutade.",
-                )?;
+                let mut events =
+                    close_inference(tx, row, "unknown", "Oklart hur AI-anropet slutade.")?;
                 row.state = RunState::Blocked;
                 events.push(ev(
                     "run.failed",
@@ -3045,7 +3044,8 @@ fn validate_write_scope(
         languages: decision.languages,
         options: Vec::new(),
     };
-    validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| e.to_string())?;
+    validate_plan_decision(tx, row, &request, decision.purpose.as_deref())
+        .map_err(|e| e.to_string())?;
     if decision.purpose.as_deref() == Some("build_write") {
         // A work item has one model. One created for it is built on, also after a change of
         // its kind; a second one would be left behind empty.
@@ -3233,14 +3233,30 @@ fn grant_pilot(
         current_evidence(tx, row, "design")?,
         current_evidence(tx, row, "pilot_scope")?,
     ];
-    let mut grant = granted("pilot_write", preparation, repository, evidence, row.revision);
+    let mut grant = granted(
+        "pilot_write",
+        preparation,
+        repository,
+        evidence,
+        row.revision,
+    );
     grant.pilot_title = Some(title.clone());
     grant.title = "Skrivmandat för piloten (ingår i förberedelserna)".into();
     grant.summary = format!("Piloten \"{title}\" får byggas. Godkänt med förberedelserna.");
-    grant.repository_name = grant
-        .repository_name
-        .or_else(|| preparation.new_repository.as_ref().map(|new| new.name.clone()));
-    record_grant(tx, row, grant, &format!("Ingår i förberedelsebeslutet {}", preparation.decision_id), format!("Piloten {title} får byggas"), events)
+    grant.repository_name = grant.repository_name.or_else(|| {
+        preparation
+            .new_repository
+            .as_ref()
+            .map(|new| new.name.clone())
+    });
+    record_grant(
+        tx,
+        row,
+        grant,
+        &format!("Ingår i förberedelsebeslutet {}", preparation.decision_id),
+        format!("Piloten {title} får byggas"),
+        events,
+    )
 }
 
 /// Gives the build its write mandate when the user approved the pilot with a question that
@@ -3278,7 +3294,13 @@ fn grant_build(
         Err(StoreError::Invalid(_)) => return Ok(()),
         Err(error) => return Err(error),
     };
-    let mut grant = granted("build_write", &review, &repository, vec![record], row.revision);
+    let mut grant = granted(
+        "build_write",
+        &review,
+        &repository,
+        vec![record],
+        row.revision,
+    );
     grant.languages = decided_languages(tx, &row.run_id)?;
     match validate_plan_decision(tx, row, &grant.as_request(), Some("build_write")) {
         Ok(()) => {}
@@ -3287,7 +3309,14 @@ fn grant_build(
     }
     grant.title = "Skrivmandat för bygget (ingår i pilotgodkännandet)".into();
     grant.summary = "Resten av ledningssystemet får byggas. Godkänt med piloten.".into();
-    record_grant(tx, row, grant, &format!("Ingår i pilotgodkännandet {}", review.decision_id), "Resten får byggas".into(), events)
+    record_grant(
+        tx,
+        row,
+        grant,
+        &format!("Ingår i pilotgodkännandet {}", review.decision_id),
+        "Resten får byggas".into(),
+        events,
+    )
 }
 
 /// An approved write the user gave with another decision, before it is recorded.
@@ -3738,7 +3767,9 @@ fn missing_delivery_checks(tx: &Transaction, row: &Row) -> Result<Vec<String>, S
         missing.push("read the current navigation tree from the root model".into());
     }
     let entries = register_entry_count(tx, row);
-    let every_entry = entries.map_or("every register entry".to_owned(), |n| format!("all {n} register entries"));
+    let every_entry = entries.map_or("every register entry".to_owned(), |n| {
+        format!("all {n} register entries")
+    });
     if !current("coverage_reviews", "")? {
         missing.push(format!(
             "run verify_process_coverage from the navigation root with {every_entry} as expected (every level: L0, L1 and L2)"
@@ -4060,7 +4091,13 @@ fn required_items(purpose: &str) -> Option<&'static [&'static str]> {
     Some(match purpose {
         "" => &[],
         // The pilot is chosen in the preparation: its approval also lets the pilot be built.
-        "preparation_review" => &["sources", "register", "preparation", "design", "pilot_scope"],
+        "preparation_review" => &[
+            "sources",
+            "register",
+            "preparation",
+            "design",
+            "pilot_scope",
+        ],
         "pilot_write" => &["design", "pilot_scope"],
         "pilot_review" => &["repository_setup", "pilot_build"],
         "build_write" => &["pilot_approval"],
@@ -4459,9 +4496,7 @@ fn confirm_stop(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreE
         if unknown == 0 {
             "Körningen stoppades".to_owned()
         } else {
-            format!(
-                "Stoppad. {unknown} oklara ändringar kontrolleras vid Fortsätt."
-            )
+            format!("Stoppad. {unknown} oklara ändringar kontrolleras vid Fortsätt.")
         },
         json!({"unknownWrites": unknown}),
     )])

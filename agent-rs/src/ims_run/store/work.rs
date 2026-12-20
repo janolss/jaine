@@ -120,7 +120,11 @@ pub(super) fn unsent_kind_change(
     if !active.is_overview() {
         return Ok(None);
     }
-    let other = if active.form == "flow" { "grouping" } else { "flow" };
+    let other = if active.form == "flow" {
+        "grouping"
+    } else {
+        "flow"
+    };
     let text = format!("{} {}", request.title, request.summary).to_lowercase();
     let other_names: &[&str] = if other == "grouping" {
         &["grupperad översikt", "grouped overview", "grouping"]
@@ -128,9 +132,17 @@ pub(super) fn unsent_kind_change(
         &["flödeskarta", "flow map"]
     };
     let asks = other_names.iter().any(|name| text.contains(name))
-        || ["typbyte", "byta typ", "byter typ", "ändra typen", "ändrar typen", "kind change", "change the kind"]
-            .iter()
-            .any(|words| text.contains(words));
+        || [
+            "typbyte",
+            "byta typ",
+            "byter typ",
+            "ändra typen",
+            "ändrar typen",
+            "kind change",
+            "change the kind",
+        ]
+        .iter()
+        .any(|words| text.contains(words));
     if !asks {
         return Ok(None);
     }

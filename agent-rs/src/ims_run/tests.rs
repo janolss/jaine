@@ -491,8 +491,18 @@ fn prepared(key: &str) -> (Arc<Store>, String, i64, Vec<String>) {
         .unwrap();
     let epoch = store.claim(&run.run_id).unwrap();
     let mut ids = Vec::new();
-    for item in ["sources", "register", "preparation", "design", "pilot_scope"] {
-        let content = if item == "pilot_scope" { r#"{"pilotTitle":"Pilot"}"# } else { "underlag" };
+    for item in [
+        "sources",
+        "register",
+        "preparation",
+        "design",
+        "pilot_scope",
+    ] {
+        let content = if item == "pilot_scope" {
+            r#"{"pilotTitle":"Pilot"}"#
+        } else {
+            "underlag"
+        };
         let artifact = store
             .save_artifact(&run.run_id, epoch, item, "analysis", content, &json!([]))
             .unwrap();
@@ -551,7 +561,11 @@ fn approving_the_preparation_lets_the_pilot_be_built_in_the_new_repository() {
         repository_id: None,
         classes: vec![],
         area: None,
-        new_repository: Some(NewRepository { name: "T7-6".into(), primary_locale: "sv_SE".into(), secondary_locale: None }),
+        new_repository: Some(NewRepository {
+            name: "T7-6".into(),
+            primary_locale: "sv_SE".into(),
+            secondary_locale: None,
+        }),
         languages: vec!["sv_SE".into()],
         options: Vec::new(),
     };
@@ -566,15 +580,29 @@ fn approving_the_preparation_lets_the_pilot_be_built_in_the_new_repository() {
     // Nothing may be written before the repository exists.
     assert!(store.view(&run).unwrap().unwrap().mandate.is_none());
     let epoch = store.current_epoch(&run).unwrap();
-    assert_eq!(store.finish_provision(&run, epoch, REPO).unwrap().as_deref(), Some("Pilot"));
+    assert_eq!(
+        store
+            .finish_provision(&run, epoch, REPO)
+            .unwrap()
+            .as_deref(),
+        Some("Pilot")
+    );
     let granted = pilot_mandate(&store, &run).expect("the pilot may be built");
     assert_eq!(granted["status"], "approved");
     assert_eq!(granted["decision"]["purpose"], "pilot_write");
     assert_eq!(granted["decision"]["pilotTitle"], "Pilot");
     assert_eq!(granted["decision"]["repositoryId"], REPO);
     let view = store.view(&run).unwrap().unwrap();
-    assert!(view.phases.iter().any(|p| p.id == "preparation" && p.status == "done"));
-    assert!(view.phases.iter().any(|p| p.id == "pilot_review" && p.status == "current"));
+    assert!(
+        view.phases
+            .iter()
+            .any(|p| p.id == "preparation" && p.status == "done")
+    );
+    assert!(
+        view.phases
+            .iter()
+            .any(|p| p.id == "pilot_review" && p.status == "current")
+    );
     // The pilot is not asked about a second time.
     let again = DecisionRequest {
         title: "Pilot".into(),
@@ -610,12 +638,19 @@ fn approving_the_preparation_lets_the_pilot_be_built_in_an_existing_repository()
     let decision = store
         .request_decision_with_identity(&run, epoch, &request, None, Some("preparation_review"))
         .unwrap();
-    assert!(decision.summary.starts_with("Godkänner du förberedelserna och att piloten \"Pilot\" byggs?"));
+    assert!(
+        decision
+            .summary
+            .starts_with("Godkänner du förberedelserna och att piloten \"Pilot\" byggs?")
+    );
     approve_pending(&store, &run, "prep-existing");
     let granted = pilot_mandate(&store, &run).expect("the pilot may be built");
     assert_eq!(granted["decision"]["purpose"], "pilot_write");
     assert_eq!(
-        store.pilot_to_set_up(&run, granted["decision"]["decisionId"].as_str().unwrap()).unwrap().as_deref(),
+        store
+            .pilot_to_set_up(&run, granted["decision"]["decisionId"].as_str().unwrap())
+            .unwrap()
+            .as_deref(),
         Some("Pilot")
     );
 }
@@ -703,7 +738,16 @@ fn a_preparation_review_is_refused_once_the_build_is_approved() {
         .unwrap()
         .plan_items
         .into_iter()
-        .filter(|item| ["sources", "register", "preparation", "design", "pilot_scope"].contains(&item.id.as_str()))
+        .filter(|item| {
+            [
+                "sources",
+                "register",
+                "preparation",
+                "design",
+                "pilot_scope",
+            ]
+            .contains(&item.id.as_str())
+        })
         .filter_map(|item| item.artifact_id)
         .collect();
     let review = DecisionRequest {
@@ -835,10 +879,14 @@ fn a_kind_change_asked_without_kind_change_is_refused_with_the_one_to_send() {
         json!({"id":"audit","name":"Revision","level":"L1","kind":"flow"}),
         json!({"id":"plan","name":"Planera revision","level":"L2","kind":"detail","parent":"audit"}),
     ], None).unwrap();
-    store.change_work_item(&run, epoch, WorkAction::Next(Some("audit"))).unwrap();
+    store
+        .change_work_item(&run, epoch, WorkAction::Next(Some("audit")))
+        .unwrap();
     let question = DecisionRequest {
         title: "Typbyte: Revision → grupperad översikt".into(),
-        summary: "Får jag ändra typen för posten Revision från flödeskarta till grupperad översikt?".into(),
+        summary:
+            "Får jag ändra typen för posten Revision från flödeskarta till grupperad översikt?"
+                .into(),
         evidence: vec![],
         repository_id: None,
         classes: vec![],
@@ -852,15 +900,34 @@ fn a_kind_change_asked_without_kind_change_is_refused_with_the_one_to_send() {
         .request_decision_traced(&run, epoch, &question, None, None, None, None)
         .unwrap_err()
         .to_string();
-    assert!(refused.contains(r#"kindChange {"itemId":"audit","kind":"grouping"}"#), "{refused}");
-    assert!(store.view(&run).unwrap().unwrap().pending_decision.is_none(), "nothing waits for the user");
+    assert!(
+        refused.contains(r#"kindChange {"itemId":"audit","kind":"grouping"}"#),
+        "{refused}"
+    );
+    assert!(
+        store
+            .view(&run)
+            .unwrap()
+            .unwrap()
+            .pending_decision
+            .is_none(),
+        "nothing waits for the user"
+    );
     // Sent as a kind change, the same question is asked, and it names no repository change.
     let decision = store
-        .request_decision_traced(&run, epoch, &question, None, None, None, Some(&super::KindChange {
-            item_id: "audit".into(),
-            kind: "grouping".into(),
-            processes: vec![],
-        }))
+        .request_decision_traced(
+            &run,
+            epoch,
+            &question,
+            None,
+            None,
+            None,
+            Some(&super::KindChange {
+                item_id: "audit".into(),
+                kind: "grouping".into(),
+                processes: vec![],
+            }),
+        )
         .unwrap();
     assert!(decision.kind_change.is_some());
     assert_eq!(decision.previous_repository_id, None);
@@ -1562,10 +1629,16 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         .mandate(&run.run_id)
         .unwrap()
         .expect("the approved pilot lets the rest be built once its decisions are documented");
-    assert!(store.decision_history(&run.run_id).unwrap().iter().any(|d| {
-        d["decision"]["decisionId"] == granted.decision_id.as_str()
-            && d["decision"]["purpose"] == "build_write"
-    }));
+    assert!(
+        store
+            .decision_history(&run.run_id)
+            .unwrap()
+            .iter()
+            .any(|d| {
+                d["decision"]["decisionId"] == granted.decision_id.as_str()
+                    && d["decision"]["purpose"] == "build_write"
+            })
+    );
     epoch = store.current_epoch(&run.run_id).unwrap();
     let updated = store
         .save_artifact(
@@ -1624,10 +1697,16 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         .mandate(&run.run_id)
         .unwrap()
         .expect("the approved pilot lets the rest be built once its decisions are documented");
-    assert!(store.decision_history(&run.run_id).unwrap().iter().any(|d| {
-        d["decision"]["decisionId"] == granted.decision_id.as_str()
-            && d["decision"]["purpose"] == "build_write"
-    }));
+    assert!(
+        store
+            .decision_history(&run.run_id)
+            .unwrap()
+            .iter()
+            .any(|d| {
+                d["decision"]["decisionId"] == granted.decision_id.as_str()
+                    && d["decision"]["purpose"] == "build_write"
+            })
+    );
     epoch = store.current_epoch(&run.run_id).unwrap();
     assert!(
         store
@@ -1650,7 +1729,11 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         json!({"items":[{"symbolId":"pilot-symbol","languageId":"sv_SE","title":"Nytt namn"}]}),
         json!({"modelId":model,"proposal":{}}),
     ] {
-        let tool = if args.get("proposal").is_some() { "apply_model_proposal" } else { "update_titles" };
+        let tool = if args.get("proposal").is_some() {
+            "apply_model_proposal"
+        } else {
+            "update_titles"
+        };
         let op = store
             .begin_operation(&run.run_id, epoch, &make(tool, ToolClass::Create, args))
             .unwrap();
@@ -1661,7 +1744,9 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let kept = store.view(&run.run_id).unwrap().unwrap();
     for item in ["pilot_build", "pilot_approval"] {
         assert!(
-            kept.plan_items.iter().any(|i| i.id == item && i.status == "done"),
+            kept.plan_items
+                .iter()
+                .any(|i| i.id == item && i.status == "done"),
             "{item} stays as approved"
         );
     }
@@ -1669,7 +1754,11 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         .begin_operation(
             &run.run_id,
             epoch,
-            &make("create_process_model", ToolClass::Create, json!({"title":"Nästa"})),
+            &make(
+                "create_process_model",
+                ToolClass::Create,
+                json!({"title":"Nästa"}),
+            ),
         )
         .expect("a change to the approved pilot does not stop the build");
     store
@@ -1690,14 +1779,32 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     // A navigation exception the agent gives goes into JAIne's own review evidence and stays
     // there when JAIne writes it again.
     let orphan = json!({"modelId":"orphan-model","reason":"tom modell från före typbytet"});
-    assert!(super::agent::agent_navigation_exceptions(&json!({"navigationExceptions":[{"modelId":"x"}]}).to_string()).is_err());
+    assert!(
+        super::agent::agent_navigation_exceptions(
+            &json!({"navigationExceptions":[{"modelId":"x"}]}).to_string()
+        )
+        .is_err()
+    );
     assert_eq!(
-        super::agent::agent_navigation_exceptions(&json!({"navigationExceptions":[orphan.clone()]}).to_string()).unwrap(),
+        super::agent::agent_navigation_exceptions(
+            &json!({"navigationExceptions":[orphan.clone()]}).to_string()
+        )
+        .unwrap(),
         vec![orphan.clone()]
     );
-    super::agent::register_build_evidence_with(&store, &run.run_id, epoch, std::slice::from_ref(&orphan)).unwrap();
+    super::agent::register_build_evidence_with(
+        &store,
+        &run.run_id,
+        epoch,
+        std::slice::from_ref(&orphan),
+    )
+    .unwrap();
     super::agent::register_build_evidence(&store, &run.run_id, epoch).unwrap();
-    let review_now = store.artifact_by_name(&run.run_id, "review-evidence").unwrap().unwrap().1;
+    let review_now = store
+        .artifact_by_name(&run.run_id, "review-evidence")
+        .unwrap()
+        .unwrap()
+        .1;
     assert_eq!(
         serde_json::from_str::<Value>(&review_now).unwrap()["navigationExceptions"],
         json!([orphan])
@@ -4704,7 +4811,14 @@ pub(crate) mod agent_loop {
     async fn the_pilot_evidence_stays_as_approved() {
         let (store, run, epoch) = super::approved_pilot("pilot-lock");
         let pilot = store
-            .save_artifact(&run, epoch, "pilot-build", "evidence", "som godkänd", &json!([]))
+            .save_artifact(
+                &run,
+                epoch,
+                "pilot-build",
+                "evidence",
+                "som godkänd",
+                &json!([]),
+            )
             .unwrap();
         store
             .record_plan_evidence(&run, epoch, "pilot_build", &pilot.artifact_id)
@@ -4758,7 +4872,11 @@ pub(crate) mod agent_loop {
         )
         .await;
         assert_eq!(
-            store.artifact_by_name(&run, "pilot-build").unwrap().unwrap().1,
+            store
+                .artifact_by_name(&run, "pilot-build")
+                .unwrap()
+                .unwrap()
+                .1,
             "som godkänd"
         );
         let item = store
@@ -4770,7 +4888,10 @@ pub(crate) mod agent_loop {
             .find(|i| i.id == "pilot_build")
             .unwrap();
         assert_eq!(item.status, "done");
-        assert_eq!(item.artifact_id.as_deref(), Some(pilot.artifact_id.as_str()));
+        assert_eq!(
+            item.artifact_id.as_deref(),
+            Some(pilot.artifact_id.as_str())
+        );
     }
 
     #[tokio::test]
@@ -7318,7 +7439,10 @@ fn approve_review(store: &Store, run: &str, pending: &PendingDecision) {
 fn assert_build_granted(store: &Store, run: &str, approved: &str) {
     let view = store.view(run).unwrap().unwrap();
     assert!(view.pending_decision.is_none());
-    let mandate = view.mandate.clone().expect("the approved pilot lets the rest be built");
+    let mandate = view
+        .mandate
+        .clone()
+        .expect("the approved pilot lets the rest be built");
     let granted = store
         .decision_history(run)
         .unwrap()
@@ -7378,11 +7502,19 @@ fn the_delivery_refusal_does_not_ask_the_agent_for_evidence_jaine_writes() {
         refused.contains("JAIne writes the build and review evidence itself"),
         "{refused}"
     );
-    assert!(refused.contains("delivery (not recorded): save an artifact"), "{refused}");
+    assert!(
+        refused.contains("delivery (not recorded): save an artifact"),
+        "{refused}"
+    );
     assert!(!refused.contains("build (not recorded)"), "{refused}");
     // The final checks still missing are named too, in the same answer.
     let missing = store.delivery_missing(&run);
-    assert!(missing.iter().any(|m| m.contains("verify_process_coverage")), "{missing:?}");
+    assert!(
+        missing
+            .iter()
+            .any(|m| m.contains("verify_process_coverage")),
+        "{missing:?}"
+    );
 }
 
 #[test]
@@ -7400,24 +7532,56 @@ fn a_work_item_keeps_the_model_created_for_it() {
     };
     let created = "0b27715e-7e88-4dd0-befd-14afbcb8c20c";
     let op = store
-        .begin_operation(&run, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Alpha"})))
+        .begin_operation(
+            &run,
+            epoch,
+            &make(
+                "create_process_model",
+                ToolClass::Create,
+                json!({"title":"Alpha"}),
+            ),
+        )
         .unwrap();
     store
-        .finish_operation(&run, &op, store::OpResult::Succeeded, json!({"createdModelId": created}))
+        .finish_operation(
+            &run,
+            &op,
+            store::OpResult::Succeeded,
+            json!({"createdModelId": created}),
+        )
         .unwrap();
     assert_eq!(
-        store.active_work_item(&run).unwrap().unwrap().model_id.as_deref(),
+        store
+            .active_work_item(&run)
+            .unwrap()
+            .unwrap()
+            .model_id
+            .as_deref(),
         Some(created)
     );
     // A second model for the same item is refused, with the one to build in.
     let refused = store
-        .begin_operation(&run, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Alpha igen"})))
+        .begin_operation(
+            &run,
+            epoch,
+            &make(
+                "create_process_model",
+                ToolClass::Create,
+                json!({"title":"Alpha igen"}),
+            ),
+        )
         .unwrap_err();
     assert!(format!("{refused:?}").contains(created), "{refused:?}");
     // And the item cannot be finished with another model, leaving its own behind.
-    let Err(finish) = store
-        .change_work_item(&run, epoch, WorkAction::Finish { model: MODEL_A, explanation: None, advance: false })
-    else {
+    let Err(finish) = store.change_work_item(
+        &run,
+        epoch,
+        WorkAction::Finish {
+            model: MODEL_A,
+            explanation: None,
+            advance: false,
+        },
+    ) else {
         panic!("finished with another model");
     };
     let finish = finish.to_string();
@@ -7683,7 +7847,9 @@ fn unchanged_pilot_is_approved_once_and_lets_the_rest_be_built() {
 fn revised_pilot_needs_a_new_decision_and_a_matching_record() {
     // A comment leaves the approved pilot waiting for its documentation, and so without a build.
     let (store, run, mut request, first) = pilot_review_fixture("revision");
-    store.post_message(&run, "comment", "Tydligare roller").unwrap();
+    store
+        .post_message(&run, "comment", "Tydligare roller")
+        .unwrap();
     let message = store.take_messages(&run).unwrap()[0].0;
     approve_review(&store, &run, &first);
     assert!(store.mandate(&run).unwrap().is_none());
@@ -7734,9 +7900,13 @@ fn revised_pilot_needs_a_new_decision_and_a_matching_record() {
     record(&first.decision_id, "stale-pilot");
     assert!(store.mandate(&run).unwrap().is_none());
     record(&second.decision_id, &revised.artifact_id);
-    let mandate = store.mandate(&run).unwrap().expect("the documented pilot lets the rest be built");
+    let mandate = store
+        .mandate(&run)
+        .unwrap()
+        .expect("the documented pilot lets the rest be built");
     assert!(store.decision_history(&run).unwrap().iter().any(|d| {
-        d["decision"]["decisionId"] == mandate.decision_id.as_str() && d["decision"]["purpose"] == "build_write"
+        d["decision"]["decisionId"] == mandate.decision_id.as_str()
+            && d["decision"]["purpose"] == "build_write"
     }));
 }
 

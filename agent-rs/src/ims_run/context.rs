@@ -384,7 +384,9 @@ fn pilot_scope_text(store: &Store, view: &RunView) -> Option<String> {
     let register = register_entries(store, view);
     if let (Ok(value), Some(register)) = (serde_json::from_str::<Value>(&scope), register)
         && let Some(process) = pilot_process(&value, &register)
-        && let Some(entry) = register.iter().find(|entry| entry["id"] == process.as_str())
+        && let Some(entry) = register
+            .iter()
+            .find(|entry| entry["id"] == process.as_str())
     {
         scope.push_str(&with_flow(store, view, entry));
     }
@@ -412,7 +414,10 @@ pub(super) fn process_named(register: &[Value], name: &str) -> Option<String> {
 /// The register id of the pilot process: its processId, or else the one process named as
 /// the pilot, for a pilot choice recorded before JAIne required the id.
 pub(super) fn pilot_process(scope: &Value, register: &[Value]) -> Option<String> {
-    let id = scope["processId"].as_str().map(str::trim).unwrap_or_default();
+    let id = scope["processId"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default();
     if !id.is_empty() && register.iter().any(|p| p["id"] == id) {
         return Some(id.to_owned());
     }
@@ -432,7 +437,9 @@ pub(super) fn register_value(store: &Store, view: &RunView) -> Option<Value> {
 }
 
 pub(super) fn register_entries(store: &Store, view: &RunView) -> Option<Vec<Value>> {
-    register_value(store, view)?["processes"].as_array().cloned()
+    register_value(store, view)?["processes"]
+        .as_array()
+        .cloned()
 }
 
 /// Puts the register's processes on the work list once the pilot is approved. Safe to repeat.
@@ -781,7 +788,10 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
         if r.id == "pilot_approval" {
             "pilot_approval (documentation of the existing decision)".to_owned()
         } else if matches!(r.id.as_str(), "build" | "review") && *purpose == "delivery_review" {
-            format!("{} (JAIne writes it from the work list and the stored reviews; do not save it)", r.id)
+            format!(
+                "{} (JAIne writes it from the work list and the stored reviews; do not save it)",
+                r.id
+            )
         } else {
             r.id.replace('_', " ")
         }
@@ -811,7 +821,10 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
         out.push_str("\nThe user already approved the pilot. Do not request pilot_review again for the same version.");
         if requirements.iter().all(|r| r.status == "satisfied") {
             out.push_str(" The pilot_approval record is registered. Request build_write with repositoryId and classes for the remaining work. Wait for authorization before building.");
-        } else if history.iter().rev().find(|d| d["decision"]["purpose"] == "pilot_review" && d["status"] == "approved")
+        } else if history
+            .iter()
+            .rev()
+            .find(|d| d["decision"]["purpose"] == "pilot_review" && d["status"] == "approved")
             .is_some_and(|d| d["decision"]["grantsBuild"] == true)
         {
             // The user's yes to the pilot was also a yes to the build: the record is all it waits for.
