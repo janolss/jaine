@@ -14,6 +14,7 @@ use super::*;
 
 mod approval;
 mod coverage;
+mod decision_text;
 mod reads;
 mod reviews;
 mod schema;
@@ -1662,8 +1663,23 @@ impl Store {
             } else { None };
             // Some models write the two characters \n instead of a line break.
             let mut summary = clip(request.summary.replace("\\n", "\n").trim(), 3000);
+            // The question and what yes and no do are JAIne's for the plan's own decisions:
+            // the agent writes the sections under them.
+            let standard = match purpose {
+                Some(p) if row.instruction_version == "ims-plan-v3" && request.options.is_empty() => {
+                    let pilot = if matches!(p, "pilot_write" | "pilot_review") { pilot_title(tx, row).ok() } else { None };
+                    decision_text::standard(p, pilot.as_deref(), request.new_repository.as_ref().map(|new| new.name.as_str()))
+                }
+                _ => None,
+            };
+            if standard.is_some() {
+                summary = decision_text::sections(&summary);
+            }
             if purpose==Some("preparation_review") && let Some(c)=coverage::report(tx,run_id)? {
                 summary=format!("{}\n\n{}",c.details(),summary);
+            }
+            if let Some(standard) = &standard {
+                summary = if summary.trim().is_empty() { standard.lead.clone() } else { format!("{}\n\n{}", standard.lead, summary.trim()) };
             }
             if matches!(purpose, Some("pilot_review" | "delivery_review")) {
                 let unchanged = unchanged_titles(tx, row)?;
@@ -1693,7 +1709,7 @@ impl Store {
                 purpose: purpose.map(str::to_owned),
                 languages: if decided.is_empty() { request.languages.clone() } else { decided },
                 pilot_title: if purpose == Some("pilot_write") { Some(pilot_title(tx, row)?) } else { None },
-                title: clip(request.title.trim(), 200),
+                title: standard.as_ref().map_or_else(|| clip(request.title.trim(), 200), |standard| standard.title.to_owned()),
                 summary,
                 options: request.options.iter().take(4).map(|option| super::DecisionOption { label: clip(option.label.trim(), 120), consequence: clip(option.consequence.trim(), 300) }).collect(),
                 evidence: request.evidence.iter().take(50).map(|e| clip(e, 200)).collect(),
@@ -3033,6 +3049,22 @@ fn validate_write_scope(
                 "the active item {name} has its model already: {model}. Build it in that model (modelId {model}), also after a change of its kind; do not create another"
             ));
         }
+        // A merge changes every model that shows a duplicate: only where all of them are the run's.
+        if matches!(
+            intent.tool.as_str(),
+            "merge_duplicate_objects" | "merge_duplicate_documents"
+        ) {
+            let new_repository: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM new_repository_targets WHERE run_id=?1)",
+                    [&row.run_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !new_repository {
+                return Err("duplicates are merged only in a new repository the run built; describe them in the delivery instead".into());
+            }
+        }
         if matches!(
             intent.tool.as_str(),
             "create_process_map" | "apply_model_proposal"
@@ -3200,10 +3232,19 @@ fn touched_models(
                 if !models.iter().any(|m| m == id) {
                     models.push(id.to_owned());
                 }
-            } else if matches!(key.as_str(), "symbolid" | "edgeid")
+            } else if matches!(key.as_str(), "symbolid" | "edgeid" | "keepsymbolid")
                 && let Some(id) = value.as_str()
             {
                 symbols.push(id);
+            } else if key == "duplicatesymbolids" {
+                // A merge changes the models that show a duplicate.
+                symbols.extend(
+                    value
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                );
             }
         }
     }
