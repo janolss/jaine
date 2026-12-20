@@ -438,6 +438,19 @@ impl Store {
         })
     }
 
+    /// Why the run may not be blocked: the delivery checks list something the model can still do itself.
+    pub(crate) fn block_refusal(&self, run_id: &str) -> Option<String> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.instruction_version != "ims-plan-v3" {
+                return Ok(None);
+            }
+            let missing = missing_delivery_checks(tx, &row)?;
+            Ok((!missing.is_empty()).then(|| format!("Do not block the run: this is still yours to do. {}. Do it, then ask for the delivery decision with ims_request_decision. Block only for an obstacle you cannot remove, such as a backend that does not answer.", missing.join("; "))))
+        })
+        .unwrap_or(None)
+    }
+
     pub(crate) fn delivery_missing(&self, run_id: &str) -> Vec<String> {
         self.tx(|tx| {
             let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
@@ -2173,7 +2186,14 @@ impl Store {
                     .filter(|item| item.status != "done")
                     .map(|item| item.id).collect();
                 if !outstanding.is_empty() {
-                    return Err(StoreError::Invalid(format!("IMS plan items need current evidence: {}", outstanding.join(", "))));
+                    let mut reason = format!("IMS plan items need current evidence: {}", outstanding.join(", "));
+                    if row.instruction_version == "ims-plan-v3" {
+                        let missing = missing_delivery_checks(tx, row)?;
+                        if !missing.is_empty() {
+                            reason.push_str(&format!(". Still missing: {}", missing.join("; ")));
+                        }
+                    }
+                    return Err(StoreError::Invalid(reason));
                 }
                 if row.instruction_version == "ims-plan-v3" {
                     let stale: Vec<&str> = [("delivery_review", "delivery", "delivery")].into_iter()
@@ -2385,7 +2405,12 @@ impl Store {
                     tx.execute("UPDATE pilot_scope SET create_op=?2 WHERE run_id=?1", params![run_id, op_id])?;
                 }
             }
-            let touched = touched_models(tx, run_id, &intent.args)?.map(|models| json!(models).to_string());
+            // A new model has no earlier review, and creating it changes no other model.
+            let touched = if intent.tool == "create_process_model" {
+                Some(json!(Vec::<String>::new()).to_string())
+            } else {
+                touched_models(tx, run_id, &intent.args)?.map(|models| json!(models).to_string())
+            };
             tx.execute(
                 "INSERT INTO operations (op_id, run_id, seq, epoch, tool, class, repository_id, target,
                    args_digest, summary, state, intent_at, touches) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'intent',?11,?12)",

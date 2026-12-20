@@ -3716,7 +3716,8 @@ pub(crate) mod agent_loop {
         )
         .await;
         let requests = provider.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        // The block is refused while a review is missing, which costs one more round.
+        assert_eq!(requests.len(), 3);
         assert!(requests[0][1].contains("Active: Alpha"));
         assert_eq!(requests[1].len(), 2);
         assert!(requests[1][1].contains("Active: Beta"));
@@ -4005,7 +4006,8 @@ pub(crate) mod agent_loop {
             calls.iter().any(|c| c == "review_process_model"),
             "{calls:?}"
         );
-        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        // The block is refused while a review is missing, which costs one more round.
+        assert_eq!(provider.requests.lock().unwrap().len(), 4);
         for name in [
             "propose_model_from_text",
             "apply_model_proposal",
@@ -6742,6 +6744,64 @@ fn a_write_only_makes_the_review_of_the_models_it_touches_out_of_date() {
         "{}",
         stale(&store)
     );
+}
+
+#[test]
+fn creating_a_model_does_not_make_the_review_of_other_models_out_of_date() {
+    let store = store();
+    let (run, epoch) = running(&store, REPO);
+    store.record_model(&run, epoch, OTHER, "M", true).unwrap();
+    store
+        .record_translation_review(&run, epoch, OTHER, true, &[], &[])
+        .unwrap();
+    store.record_model_review(&run, epoch, OTHER, 0, 0).unwrap();
+    let intent = store::OpIntent {
+        tool: "create_process_model".into(),
+        class: ToolClass::Create,
+        repository_id: REPO.into(),
+        target: None,
+        args_digest: "d".into(),
+        summary: "create_process_model".into(),
+        args: json!({"title":"New"}),
+    };
+    let op = store.begin_operation(&run, epoch, &intent).unwrap();
+    store
+        .finish_operation(&run, &op, store::OpResult::Succeeded, json!({}))
+        .unwrap();
+    let missing = store.delivery_missing(&run).join(" | ");
+    assert!(
+        !missing.contains("no review after the last write"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn the_refusals_to_complete_and_to_block_name_the_reviews_that_are_missing() {
+    let store = store();
+    let (view, _) = store
+        .create_run(PROJECT, "refusals", "m1", "ims-plan-v3", &agent())
+        .unwrap();
+    let run = view.run_id;
+    let epoch = store.claim(&run).unwrap();
+    store.record_model(&run, epoch, OTHER, "M", true).unwrap();
+    let block = store
+        .block_refusal(&run)
+        .expect("the model can still do this");
+    assert!(
+        block.contains(OTHER) && block.contains("review_process_model"),
+        "{block}"
+    );
+    let complete = store.complete(&run, epoch, "done").unwrap_err().to_string();
+    assert!(
+        complete.contains(OTHER) && complete.contains("review_process_model"),
+        "{complete}"
+    );
+    store
+        .record_translation_review(&run, epoch, OTHER, true, &[], &[])
+        .unwrap();
+    store.record_model_review(&run, epoch, OTHER, 0, 0).unwrap();
+    let after = store.block_refusal(&run).unwrap_or_default();
+    assert!(!after.contains("no review after the last write"), "{after}");
 }
 
 #[test]

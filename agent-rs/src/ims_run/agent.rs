@@ -3949,6 +3949,9 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             Ok(json!({"ok": true}).to_string())
         }
         "ims_block" => {
+            if let Some(refusal) = store.block_refusal(run_id) {
+                return Err(refusal);
+            }
             store
                 .block(run_id, epoch, need("reason")?, json!({}))
                 .map_err(err)?;
