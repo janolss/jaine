@@ -357,9 +357,8 @@ impl Listings {
 
     /// What can still be given when the model never settled on an answer.
     pub fn unanswered(&self) -> Option<String> {
-        (!self.lists.is_empty()).then(|| {
-            self.finish("Modellen kom inte fram till ett svar. Det här hämtades från 2c8.")
-        })
+        (!self.lists.is_empty())
+            .then(|| self.finish("AI-modellen gav inget svar. Hämtat från 2c8:"))
     }
 
     pub fn lacks_call(&self, reply: &str) -> bool {
@@ -806,7 +805,7 @@ fn table(result: &Map<String, Value>, selection: &Map<String, Value>) -> String 
         .and_then(Value::as_array)
         .is_some_and(|steps| !steps.is_empty())
     {
-        out.push_str(" · långa detaljer är kortade");
+        out.push_str(" · långa texter är kortade");
     }
     if selection.get("noMatch") == Some(&Value::Bool(true)) {
         let fields = fields_there_are(result, total);

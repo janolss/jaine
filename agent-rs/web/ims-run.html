@@ -22,7 +22,7 @@
         <p id="project-instruction" class="hint project-instruction" hidden></p>
       </section>
       <section id="run-reasoning" class="side-section phase-reasoning" hidden>
-        <h2 class="side-title">Modell och resonemang</h2>
+        <h2 class="side-title">AI-modell och resonemang</h2>
         <p id="run-reasoning-now" class="hint"></p>
         <div id="run-model-row" class="phase-grid" hidden>
           <label for="run-model">Modell</label><select id="run-model"></select>
@@ -43,14 +43,14 @@
       <h1>Skapa ledningssystem</h1>
       <span id="state" class="status-chip">Ansluter …</span>
     </header>
-    <p id="connection" role="status">Hämtar bekräftat tillstånd från servern …</p>
+    <p id="connection" role="status">Hämtar …</p>
     <section id="start" class="step-card" hidden>
-      <h2>Starta IMS-arbetet</h2>
+      <h2>Starta</h2>
       <div id="previous-runs"></div>
       <p>Välj mappen med organisationens underlag.</p>
-      <label for="new-repository-name">Nytt tomt målrepo (valfritt)</label>
-      <input id="new-repository-name" type="text" maxlength="160" placeholder="Ange namn för att kräva ett nytt repo">
-      <p>Med ett namn här får JAIne bara skapa ett nytt repo med exakt det namnet efter ditt godkännande. Lämna tomt för att få ett förslag.</p>
+      <label for="new-repository-name">Namn på nytt repo (valfritt)</label>
+      <input id="new-repository-name" type="text" maxlength="160" placeholder="Namn på det nya repot">
+      <p>Med namn: JAIne skriver till ett nytt tomt repo med det namnet. Utan: JAIne föreslår ett repo.</p>
       <label for="provider">Provider</label>
       <select id="provider"></select>
       <label for="model">Modell</label>
@@ -61,7 +61,7 @@
       </div>
       <fieldset id="phase-reasoning" class="phase-reasoning" hidden>
         <legend>Nivå per fas</legend>
-        <p>Hög nivå där felen blir dyra (analys, design och pilot) och låg nivå där arbetet är mekaniskt (bygget av processerna) kortar körningen. Du kan ändra nivåerna medan körningen pågår.</p>
+        <p>Hög nivå för analys, design och pilot, låg för bygget. Kan ändras under körningen.</p>
         <div class="phase-grid">
           <label for="reasoning-design">Analys och design</label><select id="reasoning-design"></select>
           <label for="reasoning-pilot">Pilot</label><select id="reasoning-pilot"></select>
@@ -72,7 +72,7 @@
       <p id="model-status" role="status"></p>
       <label for="folder">Källmapp</label>
       <div class="ims-actions"><input id="folder" type="text" readonly><button id="pick" type="button" class="quiet">Välj mapp</button></div>
-      <p id="start-explanation" hidden>JAIne läser underlaget, utformar ledningssystemet och tar fram en pilotprocess för din granskning. Därefter bygger och granskar JAIne ledningssystemet i 2c8 med dina godkända beslut som grund.</p>
+      <p id="start-explanation" hidden>JAIne läser underlaget, utformar ledningssystemet och bygger en pilot som du granskar. Sedan byggs resten.</p>
       <button id="create" type="button" class="primary">Starta IMS-arbetet</button>
     </section>
     <section id="run" hidden>
@@ -101,15 +101,15 @@
           <div class="ims-actions">
             <button id="stop" type="button" class="quiet danger">Avbryt</button>
             <button id="resume" type="button" class="primary">Fortsätt</button>
-            <button id="fork" type="button" class="quiet">Gör om från kontrollpunkt</button>
+            <button id="fork" type="button" class="quiet">Gör om från punkt</button>
           </div>
           <section id="fresh-target" hidden>
-            <h3>Byt målrepo</h3>
-            <p>Fortsätt och kontrollpunkter hör till den gamla körningen. Starta en ny körning med samma källunderlag och modell för ett nytt mål. Tidigare beslut, chatt och modeller följer inte med. Det gamla repot lämnas orört.</p>
-            <p>Du godkänner skapandet av repot separat under körningen.</p>
+            <h3>Nytt repo</h3>
+            <p>En ny körning använder samma underlag och AI-modell men inga beslut, chattar eller modeller. Det gamla repot rörs inte.</p>
+            <p>Repot godkänns under körningen.</p>
             <label for="fresh-name">Namn på nytt tomt repo</label>
             <input id="fresh-name" type="text" maxlength="160">
-            <button type="button" id="fresh-start">Starta i nytt tomt repo</button>
+            <button type="button" id="fresh-start">Starta i nytt repo</button>
           </section>
           <section id="statistics" class="decision-section" hidden>
             <h2>Statistik för hela körningen</h2>
@@ -127,8 +127,8 @@
             </div>
             <p id="approve-meaning" class="ims-muted"></p>
             </div>
-            <label id="decision-note-label" for="decision-note">Om svaret är nej: vad ska göras annorlunda?</label>
-            <textarea id="decision-note" rows="3" placeholder="Skriv vad du vill ha i stället. Körningen läser det och frågar igen."></textarea>
+            <label id="decision-note-label" for="decision-note">Vad ska göras i stället?</label>
+            <textarea id="decision-note" rows="3" placeholder="Skriv vad du vill ha i stället."></textarea>
             <div class="ims-actions">
               <button id="request-changes" type="button" class="quiet">Nej, gör så här i stället</button>
             </div>
@@ -149,7 +149,7 @@
       <section id="completion" class="step-card" hidden><h2>Avslut</h2><p id="completion-summary"></p><div id="completion-findings"></div></section>
       <ol id="events" hidden></ol>
       <details id="debug-card" class="step-card"><summary>Felsökning: arbetsfiler</summary>
-        <p class="hint">Arbetsfilerna kan inte ändras här och påverkar inte körningen.</p>
+        <p class="hint">Påverkar inte körningen.</p>
         <div id="artifacts"></div><div id="artifact-detail" aria-live="polite"></div>
       </details>
     </section>

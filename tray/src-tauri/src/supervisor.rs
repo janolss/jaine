@@ -61,7 +61,7 @@ impl Supervisor {
         }
         let mut started = command
             .spawn()
-            .map_err(|error| format!("Agenten kunde inte startas: {error}"))?;
+            .map_err(|error| format!("JAIne kunde inte starta: {error}"))?;
         let stdout = started.stdout.take().expect("piped");
         let stderr = started.stderr.take().expect("piped");
         let shared = self.shared.clone();
@@ -102,7 +102,7 @@ impl Supervisor {
 
     fn exit_reason_locked(&self, child: &mut Option<Child>) -> Option<String> {
         let Some(process) = child else {
-            return Some("Agenten är inte startad".into());
+            return Some("JAIne är inte startad".into());
         };
         let status = process.try_wait().ok().flatten()?;
         // Its last words may still be on their way through the pipe.
@@ -137,7 +137,7 @@ impl Supervisor {
             if let Err(error) = process.kill() {
                 // Put it back, so that it is still watched and can be stopped again.
                 *self.child.lock().unwrap() = Some(process);
-                return Err(format!("Agenten gick inte att stoppa: {error}"));
+                return Err(format!("JAIne kunde inte stoppas: {error}"));
             }
             process
                 .wait()

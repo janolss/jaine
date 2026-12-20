@@ -276,7 +276,7 @@ fn web_copilot_state(data: &Path) -> Result<PathBuf, String> {
         .and_then(|()| crate::platform::private_fs::private_dir(&state))
         .map_err(|error| {
             format!(
-                "Kunde inte förbereda Copilot-katalogen {}: {error}",
+                "Copilots mapp {} kunde inte förberedas: {error}",
                 state.display()
             )
         })?;
@@ -307,7 +307,7 @@ fn ollama_base_url(default: &str) -> String {
 /// The hint shown when the bundled Copilot CLI cannot be verified.
 fn copilot_location_hint() -> &'static str {
     if cfg!(windows) {
-        "Lägg JAIne-mappen där bara du kan skriva, till exempel i %LOCALAPPDATA%\\Programs."
+        "Lägg JAIne-mappen där bara du kan skriva, t.ex. %LOCALAPPDATA%\\Programs."
     } else {
         "Lägg JAIne-mappen där bara du kan skriva, till exempel i ~/Applications \
          (inte /Applications eller /tmp)."

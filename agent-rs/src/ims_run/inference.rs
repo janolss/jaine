@@ -169,12 +169,10 @@ impl<E: ProviderError> Failure<E> {
 
     pub(super) fn description(&self) -> String {
         match self {
-            Self::Cancelled => "Modellanropet avbröts.".into(),
-            Self::Deadline("firstResponse") => {
-                "Modellen lämnade inget svar inom tidsgränsen.".into()
-            }
-            Self::Deadline("idle") => "Det kom inga nya svarsdata inom tidsgränsen.".into(),
-            Self::Deadline(_) => "Tidsgränsen för modellanropet överskreds.".into(),
+            Self::Cancelled => "AI-anropet avbröts.".into(),
+            Self::Deadline("firstResponse") => "AI-modellen svarade inte i tid.".into(),
+            Self::Deadline("idle") => "AI-modellens svar stannade av.".into(),
+            Self::Deadline(_) => "AI-anropet tog för lång tid.".into(),
             Self::Provider(error) => {
                 format!("Modellanropet misslyckades ({:?}): {error}", error.kind())
             }
@@ -328,7 +326,7 @@ impl Attempt<'_> {
             "systemDigest": self.context["systemDigest"],
             "toolDigest": self.context["toolDigest"],
         });
-        if activity("provider.waiting", "Inväntar svar från modellen", start).is_err() {
+        if activity("provider.waiting", "Väntar på AI-modellen", start).is_err() {
             return Err(Failure::Cancelled);
         }
 
@@ -376,7 +374,7 @@ impl Attempt<'_> {
                     }
                     InferenceEvent::ResponseHeaders => {
                         facts.headers_at = Some(at);
-                        Some(("headersReceived", "Modelltjänsten har svarat"))
+                        Some(("headersReceived", "AI-modellen svarar"))
                     }
                     InferenceEvent::ResponseData => {
                         facts.last_data_at = Some(at);
@@ -386,7 +384,7 @@ impl Attempt<'_> {
                             .is_none_or(|last| at - last >= Duration::from_secs(5))
                         {
                             facts.last_activity_event_at = Some(at);
-                            Some(("receiving", "Tar emot svar från modellen"))
+                            Some(("receiving", "Tar emot svar"))
                         } else {
                             None
                         }
@@ -536,7 +534,7 @@ impl Attempt<'_> {
         crate::debuglog::log("ims.inference", log);
         let message = result
             .as_ref()
-            .map_or_else(Failure::description, |_| "Modellanropet slutfördes.".into());
+            .map_or_else(Failure::description, |_| "AI-modellen har svarat.".into());
         let saved = activity("provider.finished", &message, terminal);
         if saved.is_err() && result.is_ok() {
             return Err(Failure::Cancelled);

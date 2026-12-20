@@ -26,7 +26,7 @@ pub(crate) fn take_selected_folder(token: &str) -> Result<String, String> {
     SELECTED_FOLDERS
         .get_or_init(Default::default)
         .lock()
-        .map_err(|_| "Mappvalet är inte tillgängligt".to_owned())?
+        .map_err(|_| "Mappval är inte tillgängligt".to_owned())?
         .remove(token)
         .ok_or_else(|| "Välj källmappen igen".to_owned())
 }
@@ -45,7 +45,7 @@ fn picker_commands() -> Vec<(&'static str, Vec<&'static str>)> {
             "-e",
             "tell application \"System Events\" to activate",
             "-e",
-            "POSIX path of (choose folder with prompt \"Välj mappen med ert ledningssystem\")",
+            "POSIX path of (choose folder with prompt \"Välj mappen med underlaget\")",
         ],
     )]
 }
@@ -61,7 +61,7 @@ fn picker_commands() -> Vec<(&'static str, Vec<&'static str>)> {
             "Add-Type -AssemblyName System.Windows.Forms; \
              [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
              $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = 'Välj mappen med ert ledningssystem'; \
+             $d.Description = 'Välj mappen med underlaget'; \
              if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }",
         ],
     )]
@@ -75,7 +75,7 @@ fn picker_commands() -> Vec<(&'static str, Vec<&'static str>)> {
             vec![
                 "--file-selection",
                 "--directory",
-                "--title=Välj mappen med ert ledningssystem",
+                "--title=Välj mappen med underlaget",
             ],
         ),
         ("kdialog", vec!["--getexistingdirectory", "."]),

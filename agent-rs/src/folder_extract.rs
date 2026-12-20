@@ -64,8 +64,8 @@ fn scan_with_limit(
     if root_handle.is_none() {
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
-            let read =
-                fs::read_dir(&dir).map_err(|error| format!("Kan inte läsa källmappen: {error}"))?;
+            let read = fs::read_dir(&dir)
+                .map_err(|error| format!("Källmappen kunde inte läsas: {error}"))?;
             for item in read {
                 let entry = item.map_err(|error| format!("Kan inte läsa källmappen: {error}"))?;
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -98,7 +98,7 @@ fn scan_with_limit(
             .checked_add(file.text.len())
             .ok_or("Källmaterialet är för stort")?;
         if max_total.is_some_and(|max| total > max) {
-            return Err("Källmaterialet överskrider tillåten totalstorlek".into());
+            return Err("Källorna är för stora.".into());
         }
         files.push(file);
     }
@@ -184,7 +184,7 @@ fn read_entry(
         }
         Ok(Ok(None)) => entry.status = FileStatus::Skipped("filtypen stöds inte".into()),
         Ok(Err(error)) => entry.status = FileStatus::Failed(error),
-        Err(_) => entry.status = FileStatus::Failed("tolkaren avbröts".into()),
+        Err(_) => entry.status = FileStatus::Failed("läsningen avbröts".into()),
     }
     drop(snapshot);
     entry
@@ -195,7 +195,7 @@ pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
     let mut file = source_fs::open_unlinked(path)?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
-        return Err("Källan är inte en vanlig fil under 64 MB".into());
+        return Err("Ingen vanlig fil, eller över 64 MB".into());
     }
     let mut hash = Sha256::new();
     let mut total = 0u64;
@@ -207,7 +207,7 @@ pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
         }
         total += count as u64;
         if total > MAX_FILE_BYTES {
-            return Err("Källan växte över 64 MB".into());
+            return Err("Filen växte över 64 MB".into());
         }
         hash.update(&buffer[..count]);
     }
@@ -254,7 +254,7 @@ fn snapshot_original(
     let copied = std::io::copy(&mut original.take(MAX_FILE_BYTES + 1), &mut output)
         .map_err(|error| error.to_string())?;
     if copied > MAX_FILE_BYTES {
-        return Err("Källan växte över 64 MB under kopiering".into());
+        return Err("Filen växte över 64 MB vid kopiering".into());
     }
     output.sync_all().map_err(|error| error.to_string())?;
     Ok(OriginalSnapshot {
@@ -344,7 +344,7 @@ fn ooxml_text(
             .read_to_string(&mut xml)
             .map_err(|error| error.to_string())?;
         if xml.len() > 32 * 1024 * 1024 {
-            return Err("Dokumentdelen överskrider extraktionsgränsen".into());
+            return Err("Dokumentdelen är för stor".into());
         }
         if names.len() > 1 {
             out.push_str(&format!("\n[Bild {}]\n", index + 1));
@@ -458,7 +458,7 @@ fn zip_listing(path: &Path) -> Result<String, String> {
                 .map(|name| name.into_owned())
         })
         .collect();
-    Ok(format!("Zip-arkiv, innehåll:\n{}", names.join("\n")))
+    Ok(format!("Zip-fil som innehåller:\n{}", names.join("\n")))
 }
 
 pub(crate) fn resolve_folder(path: &str) -> Result<PathBuf, String> {
@@ -558,7 +558,7 @@ mod tests {
         fs::write(root.join("a.txt"), "tio tecken").unwrap();
         fs::write(root.join("b.txt"), "ytterligare text").unwrap();
         let result = scan_with_limit(&root, 4_000_000, Some(&copies), Some(15));
-        assert!(result.unwrap_err().contains("totalstorlek"));
+        assert!(result.unwrap_err().contains("för stora"));
         assert_eq!(
             fs::read_dir(&copies).unwrap().count(),
             0,

@@ -25,7 +25,7 @@ impl LoginGuard {
         let _guard = RUNTIME_GATE.lock().map_err(|_| "Codex kunde inte starta")?;
         if ACTIVE_RUNTIMES.load(Ordering::SeqCst) != 0 || LOGIN_ACTIVE.swap(true, Ordering::SeqCst)
         {
-            return Err("Codex används just nu; försök igen när körningen har avslutats");
+            return Err("Codex är upptaget.");
         }
         Ok(Self)
     }
@@ -122,8 +122,8 @@ impl Config {
             }
         }
         let parent = self.state.parent().ok_or("Codex saknar datakatalog")?;
-        private_dir(parent).map_err(|_| "Codex datakatalog kunde inte skapas")?;
-        private_dir(&self.state).map_err(|_| "Codex privata katalog kunde inte skapas")?;
+        private_dir(parent).map_err(|_| "Codex datamapp kunde inte skapas")?;
+        private_dir(&self.state).map_err(|_| "Codex privata mapp kunde inte skapas")?;
         #[cfg(test)]
         let hash = match self.test_hash.as_deref() {
             Some(hash) => Some(hash),
@@ -133,7 +133,7 @@ impl Config {
         let hash = pinned_hash();
         Runtime::start(
             &self.cli,
-            hash.ok_or("Codex stöds inte på denna plattform")?,
+            hash.ok_or("Codex stöds inte på den här datorn")?,
             &self.state,
             login,
         )
@@ -236,7 +236,7 @@ impl Config {
     /// Called only after the user explicitly requests Windows sandbox setup.
     pub(crate) async fn setup_windows_sandbox(&self) -> Result<(), &'static str> {
         if crate::platform::layout::host_target() != Some("windows-x64") {
-            return Err("Windows-sandlådan finns inte på denna plattform");
+            return Err("Windows-sandlådan finns bara i Windows");
         }
         let _setup_guard = LoginGuard::begin()?;
         let mut runtime = self.runtime(true).await?;
@@ -266,7 +266,7 @@ impl crate::provider::ProviderError for Error {
         use crate::provider::ProviderErrorKind;
         if self.0.contains("lång tid") {
             ProviderErrorKind::Timeout
-        } else if self.0.contains("eget verktyg") || self.0.contains("skyddad uppgift") {
+        } else if self.0.contains("eget verktyg") || self.0.contains("nyckel") {
             ProviderErrorKind::SafetyBlocked
         } else if self.0.contains("användningsgräns") {
             ProviderErrorKind::RateLimited
@@ -274,7 +274,7 @@ impl crate::provider::ProviderError for Error {
             ProviderErrorKind::ServiceUnavailable
         } else if self.0.contains("inloggningen") {
             ProviderErrorKind::Authentication
-        } else if self.0.contains("kontextfönster") {
+        } else if self.0.contains("kontext") {
             ProviderErrorKind::Other
         } else if self.0.contains("avsluta") {
             ProviderErrorKind::CleanupFailed
@@ -338,7 +338,7 @@ impl Planner {
     }
     pub(crate) fn check_message(&self, text: &str) -> Result<(), Error> {
         if self.contains_secret(text) {
-            Err(Error("Meddelandet innehåller en skyddad uppgift"))
+            Err(Error("Meddelandet innehåller en nyckel"))
         } else {
             Ok(())
         }
@@ -367,7 +367,7 @@ impl crate::provider::LlmProvider for Planner {
         tools: &Value,
     ) -> Result<crate::provider::Message, Error> {
         let payload = crate::copilot::flattened(messages, tools)
-            .map_err(|_| Error("Codex kunde inte läsa förfrågan"))?;
+            .map_err(|_| Error("Codex kunde inte läsa frågan"))?;
         // Keep the host's complete OpenAI-format function schemas, including
         // constraints that the compact catalogue does not express.
         let data = serde_json::to_string(
@@ -378,9 +378,7 @@ impl crate::provider::LlmProvider for Planner {
             || self.contains_secret(&data)
             || crate::copilot::unescaped(&data).is_none_or(|text| self.contains_secret(&text))
         {
-            return Err(Error(
-                "Förfrågan är för stor eller innehåller en skyddad uppgift",
-            ));
+            return Err(Error("Frågan är för stor eller innehåller en nyckel"));
         }
         let instructions = crate::copilot::tool_loop_instructions(&payload["tools"]);
         let prompt = format!("Conversation and tool catalogue as JSON data: {data}");
@@ -401,7 +399,7 @@ impl crate::provider::LlmProvider for Planner {
         if self.contains_secret(&answer)
             || crate::copilot::unescaped(&answer).is_none_or(|text| self.contains_secret(&text))
         {
-            return Err(Error("Codex svar innehöll en skyddad uppgift"));
+            return Err(Error("Codex svar innehöll en nyckel"));
         }
         let reply = (if self.grounded {
             crate::copilot::parse_grounded_reply(&answer, tools)
@@ -415,7 +413,7 @@ impl crate::provider::LlmProvider for Planner {
                 .rev()
                 .find(|message| message.role == "user")
                 .map(|message| message.content.as_str())
-                .ok_or(Error("Codex fråga är ogiltig"))?;
+                .ok_or(Error("Frågan till Codex är ogiltig"))?;
             if reply.tool_calls.len() > 1 {
                 return Err(Error("Codex svar kunde inte tolkas"));
             }
@@ -459,13 +457,13 @@ impl Runtime {
         }
         let data = state.parent().ok_or("Codex saknar datakatalog")?;
         if !crate::settings_store::codex_effective_enabled(data) {
-            return Err("Codex är inte aktiverad");
+            return Err("Codex är inte aktivt");
         }
         if !cli.is_absolute() || !verified_binary(cli, expected_hash) {
-            return Err("Codex-programmet kunde inte verifieras");
+            return Err("Codex-programmet kunde inte kontrolleras");
         }
         if !crate::platform::trust::private_directory(state) {
-            return Err("Codex privata katalog är inte säker");
+            return Err("Codex privata mapp är inte skyddad");
         }
         for name in ["codex", "config", "cache", "tmp", "work"] {
             private_dir(&state.join(name))
@@ -556,9 +554,9 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
     }
 
     async fn write(&mut self, value: &Value) -> Result<(), &'static str> {
-        let mut bytes = serde_json::to_vec(value).map_err(|_| "Ogiltig Codex-förfrågan")?;
+        let mut bytes = serde_json::to_vec(value).map_err(|_| "Felaktig fråga till Codex")?;
         if bytes.len() > MAX_PROTOCOL_LINE {
-            return Err("Codex-förfrågan är för stor");
+            return Err("Frågan till Codex är för stor");
         }
         bytes.push(b'\n');
         self.writer
@@ -587,7 +585,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
                 .position(|byte| *byte == b'\n')
                 .map_or(available.len(), |pos| pos + 1);
             if line.len() + len > MAX_PROTOCOL_LINE {
-                return Err("Codex svarade med för stora data");
+                return Err("Codex svarade med för mycket data");
             }
             line.extend_from_slice(&available[..len]);
             let complete = line.last() == Some(&b'\n');
@@ -724,20 +722,20 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
                 .request("windowsSandbox/readiness", serde_json::json!({}))
                 .await?;
             if readiness["status"] != "ready" {
-                return Err("Codex Windows-sandlåda är inte konfigurerad eller behöver uppdateras");
+                return Err("Codex Windows-sandlåda behöver förberedas");
             }
         }
         let thread = self.request("thread/start", serde_json::json!({"model":model,"approvalPolicy":"never","sandbox":"read-only","ephemeral":true,"developerInstructions":instructions})).await?;
         let thread_id = thread
             .pointer("/thread/id")
             .and_then(Value::as_str)
-            .ok_or("Codex kunde inte skapa en konversation")?;
+            .ok_or("Codex kunde inte starta en chatt")?;
         let started = std::time::Instant::now();
         let turn = self.request("turn/start", serde_json::json!({"threadId":thread_id,"input":[{"type":"text","text":prompt}],"effort":effort,"sandboxPolicy":{"type":"readOnly","networkAccess":false}})).await?;
         let turn_id = turn
             .pointer("/turn/id")
             .and_then(Value::as_str)
-            .ok_or("Codex kunde inte starta en fråga")?;
+            .ok_or("Codex kunde inte ta emot frågan")?;
         self.finish_turn(turn_id, started).await
     }
 
@@ -755,7 +753,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
             let event = self.event().await?;
             if !safe_turn_event(&event) {
                 tracing::warn!("Codex own-tool event detected; aborting turn");
-                return Err("Codex försökte använda ett eget verktyg; körningen avbröts");
+                return Err("Codex försökte använda ett eget verktyg; körningen stoppades");
             }
             if event
                 .pointer("/params/turnId")
@@ -825,10 +823,10 @@ fn failure_reason(error: Option<&Value>) -> &'static str {
         _ => None,
     };
     match kind {
-        Some("usageLimitExceeded") => "Codex-kontots användningsgräns är nådd. Försök igen senare",
-        Some("contextWindowExceeded") => "Förfrågan ryms inte i Codex-modellens kontextfönster",
+        Some("usageLimitExceeded") => "Codex användningsgräns nådd.",
+        Some("contextWindowExceeded") => "Frågan ryms inte i Codex kontext",
         Some("serverOverloaded") => "Codex är överbelastat just nu",
-        Some("unauthorized") => "Codex-inloggningen gäller inte längre. Logga in igen",
+        Some("unauthorized") => "Codex-inloggningen har gått ut. Logga in igen.",
         _ => "Codex kunde inte slutföra förfrågan",
     }
 }
@@ -1094,11 +1092,7 @@ mod tests {
                 .await
                 .contains("överbelastat")
         );
-        assert!(
-            run("\"contextWindowExceeded\"")
-                .await
-                .contains("kontextfönster")
-        );
+        assert!(run("\"contextWindowExceeded\"").await.contains("kontext"));
         assert_eq!(run("null").await, "Codex kunde inte slutföra förfrågan");
         assert_eq!(
             run("\"somethingNew\"").await,
@@ -1123,7 +1117,7 @@ mod tests {
                 .finish_turn("t", std::time::Instant::now())
                 .await
                 .unwrap_err(),
-            "Codex försökte använda ett eget verktyg; körningen avbröts"
+            "Codex försökte använda ett eget verktyg; körningen stoppades"
         );
     }
 
@@ -1285,7 +1279,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error,
-            "Codex försökte använda ett eget verktyg; körningen avbröts"
+            "Codex försökte använda ett eget verktyg; körningen stoppades"
         );
         runtime.stop().await.unwrap();
         set_enabled(&parent, false).unwrap();

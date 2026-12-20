@@ -16,11 +16,30 @@ const PAGE: usize = 200;
 pub(super) const MAX_NAME: usize = 160;
 
 pub(super) fn valid_locale(code: &str) -> bool {
+    written_like_a_locale(code)
+        && regions(&code[..2]).is_none_or(|known| known.contains(&&code[3..]))
+}
+
+fn written_like_a_locale(code: &str) -> bool {
     let bytes = code.as_bytes();
     bytes.len() == 5
         && bytes[2] == b'_'
         && bytes[..2].iter().all(u8::is_ascii_lowercase)
         && bytes[3..].iter().all(u8::is_ascii_uppercase)
+}
+
+/// The countries 2c8 has a language in, for the languages JAIne names. A language and a
+/// country that do not go together, such as en_SE, make 2c8 refuse the new repository.
+fn regions(language: &str) -> Option<&'static [&'static str]> {
+    Some(match language {
+        "sv" => &["SE", "FI"],
+        "en" => &["GB", "US", "AU", "CA", "IE", "NZ", "ZA", "IN", "SG"],
+        "nb" => &["NO"],
+        "da" => &["DK"],
+        "fi" => &["FI"],
+        "de" => &["DE", "AT", "CH", "LU"],
+        _ => return None,
+    })
 }
 
 /// A language the agent wrote with `-` instead of `_` is the same language.
@@ -30,6 +49,20 @@ pub(super) fn normalized_locale(code: &str) -> String {
 
 /// Names the value that is wrong, so the agent does not have to guess which one.
 pub(super) fn locale_error(code: &str) -> String {
+    if written_like_a_locale(code)
+        && let Some(known) = regions(&code[..2])
+    {
+        let codes: Vec<String> = known
+            .iter()
+            .take(2)
+            .map(|region| format!("{}_{region}", &code[..2]))
+            .collect();
+        return format!(
+            "\"{code}\" is not a language 2c8 has: {} is written {}. Use the language's own country, not the organisation's",
+            language_name(code),
+            codes.join(" or ")
+        );
+    }
     let hint = if code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase()) {
         " (the language alone is not enough: add a region, for example en_GB or en_US)"
     } else {
@@ -120,17 +153,15 @@ pub(super) async fn verify_target<B: Backend>(
 ) -> Result<(), String> {
     let rows = repositories(backend, timeout)
         .await
-        .map_err(|_| "Kunde inte läsa repolistan från 2c8.".to_owned())?;
+        .map_err(|_| "Repolistan kunde inte hämtas.".to_owned())?;
     let actual = rows
         .iter()
         .find(|row| row_id(row).as_deref() == Some(id))
         .and_then(|row| row["name"].as_str())
-        .ok_or_else(|| {
-            format!("Det godkända målrepot ”{expected}” kunde inte verifieras i 2c8.")
-        })?;
+        .ok_or_else(|| format!("Repot ”{expected}” hittas inte."))?;
     if actual.trim() != expected.trim() {
         return Err(format!(
-            "Målrepot ”{expected}” heter nu ”{actual}”. Skrivning är spärrad. Välj ”Starta i nytt tomt repo” för ett nytt mål eller återställ namnet i 2c8 för att fortsätta i det ursprungliga repot."
+            "Repot ”{expected}” heter nu ”{actual}”. Byt tillbaka och välj Fortsätt, eller starta i nytt repo."
         ));
     }
     Ok(())
@@ -209,13 +240,13 @@ pub(super) async fn carry_out<B: Backend>(
         Ok(Some(pending)) => pending,
         Ok(None) => return Provisioned::Nothing,
         Err(error) => {
-            return Provisioned::Block(format!("Det godkända repot kunde inte läsas: {error}"));
+            return Provisioned::Block(format!("Repot kunde inte läsas: {error}"));
         }
     };
     let name = request.name.clone();
     let retry = |why: &str| {
         Provisioned::Block(format!(
-            "Repot {name} skapades inte än: {why}. Välj Fortsätt för att försöka igen."
+            "Repot {name} kunde inte skapas: {why}. Välj Fortsätt."
         ))
     };
     let existing = match named(backend, &name, timeout).await {
@@ -225,24 +256,30 @@ pub(super) async fn carry_out<B: Backend>(
     // A name match alone cannot prove ownership after an interrupted creation.
     let strict = match store.view(run_id) {
         Ok(Some(view)) => view.new_repository_name.is_some(),
-        _ => return retry("Körningens mål kunde inte verifieras"),
+        _ => return retry("Repot kunde inte kontrolleras"),
     };
     if strict && !existing.is_empty() {
         return Provisioned::Block(format!(
-            "Namnet ”{name}” är upptaget. JAIne kan inte bekräfta att repot skapades av den här körningen och använder det därför inte. Kontrollera repot i 2c8 eller starta i ett nytt tomt repo med annat namn."
+            "Namnet ”{name}” är upptaget av ett annat repo. Starta i nytt repo med annat namn."
         ));
     }
     let bind = |id: &str, note: String| match store.finish_provision(run_id, epoch, id) {
-        Ok(()) => Provisioned::Continue(note),
+        Ok(None) => Provisioned::Continue(format!(
+            "{note} It grants no write permission: request a write decision for it before changing anything."
+        )),
+        // The preparation the user approved named the pilot: it may be built now.
+        Ok(Some(pilot)) => Provisioned::Continue(format!(
+            "{note} The user's approval of the preparation also lets the pilot \"{pilot}\" be built in it: build the pilot now. Do not ask for pilot_write."
+        )),
         Err(error) => Provisioned::Block(format!(
-            "Repot {name} finns men kunde inte bindas till körningen: {error}"
+            "Repot {name} kunde inte kopplas till körningen: {error}"
         )),
     };
     let created = |id: &str| {
         bind(
             id,
             format!(
-                "JAIne created the approved repository {name} (id {id}) and bound it to this run. It grants no write permission: request a write decision for it before changing anything."
+                "JAIne created the approved repository {name} (id {id}) and bound it to this run."
             ),
         )
     };
@@ -251,7 +288,7 @@ pub(super) async fn carry_out<B: Backend>(
         ([id], true) if described(backend, id, timeout).await => return created(id),
         ([_], true) => {
             return Provisioned::Block(format!(
-                "Repot {name} finns men beskrivningstypen Beskrivning/Description kunde inte läsas i det. Lägg till den i 2c8 och välj Fortsätt."
+                "Repot {name} saknar beskrivningstypen Beskrivning/Description. Lägg till den och välj Fortsätt."
             ));
         }
         ([id], false) => {
@@ -263,9 +300,7 @@ pub(super) async fn carry_out<B: Backend>(
             ));
         }
         _ => {
-            return Provisioned::Block(format!(
-                "Det finns flera repon med namnet {name}. Välj vilket som gäller."
-            ));
+            return Provisioned::Block(format!("Flera repon heter {name}. Välj ett."));
         }
     }
     if let Err(error) = store.mark_provision_sent(run_id, epoch, true) {
@@ -303,9 +338,7 @@ pub(super) async fn carry_out<B: Backend>(
             let id = match created_id(&result) {
                 Some(id) => Some(id),
                 None if strict => {
-                    return Provisioned::Block(format!(
-                        "2c8 returnerade inget id för ”{name}”. Kontrollera skapandet i 2c8. JAIne kopplar inte ett repo enbart utifrån namnet."
-                    ));
+                    return Provisioned::Block(format!("2c8 gav inget id för ”{name}”."));
                 }
                 None => named(backend, &name, timeout)
                     .await
@@ -315,7 +348,7 @@ pub(super) async fn carry_out<B: Backend>(
             match id {
                 Some(id) => created(&id),
                 None => Provisioned::Block(format!(
-                    "Repot {name} verkar ha skapats men dess ID kunde inte läsas. Välj Fortsätt för att kontrollera."
+                    "Repot {name} skapades troligen men saknar id. Välj Fortsätt."
                 )),
             }
         }
@@ -327,12 +360,32 @@ pub(super) async fn carry_out<B: Backend>(
                     retry(&why)
                 }
                 _ => Provisioned::Block(format!(
-                    "Repot {name} blev inte komplett: {why}. Åtgärda det i 2c8 och välj Fortsätt."
+                    "Repot {name} blev inte komplett: {why}. Åtgärda och välj Fortsätt."
                 )),
             }
         }
         Ok(Err(BackendError::Unknown(_))) | Err(_) => Provisioned::Block(format!(
-            "Det är oklart om repot {name} skapades. Välj Fortsätt så kontrollerar JAIne det innan något görs om."
+            "Oklart om repot {name} skapades. Välj Fortsätt för att kontrollera."
         )),
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+
+    #[test]
+    fn a_language_is_written_with_its_own_country() {
+        for code in ["sv_SE", "en_GB", "en_US", "de_CH", "fr_FR"] {
+            assert!(valid_locale(code), "{code}");
+        }
+        for code in ["en_SE", "sv_GB", "en", "en-GB", "en_gb"] {
+            assert!(!valid_locale(code), "{code}");
+        }
+        assert_eq!(
+            locale_error("en_SE"),
+            "\"en_SE\" is not a language 2c8 has: English is written en_GB or en_US. Use the language's own country, not the organisation's"
+        );
+        assert!(locale_error("en").contains("add a region"));
     }
 }

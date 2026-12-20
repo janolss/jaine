@@ -35,7 +35,7 @@ fn hold_folder(path: &Path) -> Result<fs::File, String> {
     let metadata = folder.metadata().map_err(|error| error.to_string())?;
     // False for a link, also one to a folder.
     if !metadata.file_type().is_dir() {
-        return Err("Sökvägen är inte en mapp utan länk".into());
+        return Err("Sökvägen är ingen vanlig mapp".into());
     }
     Ok(folder)
 }
@@ -118,7 +118,7 @@ pub(crate) fn open_unlinked(path: &Path) -> Result<fs::File, String> {
     let file = hold(path, 0)?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() {
-        return Err("Källan kunde inte öppnas utan länkar".into());
+        return Err("Källan är en länk".into());
     }
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         // Not a link: let its provider serve the content. `file` keeps it in place meanwhile.

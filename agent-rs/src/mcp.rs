@@ -2735,6 +2735,7 @@ mod tests {
             for expected in [
                 "run_ims_document_smoke",
                 "link_documents_to_exclusive_model_symbol",
+                "check_titles",
             ] {
                 assert!(
                     all_tools

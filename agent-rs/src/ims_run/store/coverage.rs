@@ -77,7 +77,7 @@ pub(super) fn report(tx: &Transaction, run: &str) -> Result<Option<Coverage>, St
     c.inventoried = c.with_flows + c.without_flows;
     c.accounted = c.inventoried + c.excluded + c.unreadable;
     c.summary = format!(
-        "Källor enligt JAIne — {} av {} inventerade ({} med flöden, {} utan). {} undantagna, {} oläsbara, {} påbörjade, {} obehandlade. Totalt {} av {} redovisade.",
+        "Källor: {} av {} inventerade ({} med flöden, {} utan). {} undantagna, {} oläsbara, {} påbörjade, {} kvar. {} av {} redovisade.",
         c.inventoried,
         c.total,
         c.with_flows,

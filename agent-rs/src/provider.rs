@@ -1026,7 +1026,10 @@ impl ToolCall {
     pub fn arguments(&self) -> Result<Map<String, Value>, ToolArgumentsError> {
         let value = match &self.function.arguments {
             Value::String(s) => serde_json::from_str(s).map_err(|e| {
-                ToolArgumentsError(format!("Ogiltiga argument för {}: {e}", self.function.name))
+                ToolArgumentsError(format!(
+                    "Ogiltiga uppgifter till {}: {e}",
+                    self.function.name
+                ))
             })?,
             value => value.clone(),
         };

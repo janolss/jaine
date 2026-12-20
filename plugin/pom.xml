@@ -6,7 +6,7 @@
 
   <groupId>se.jaine</groupId>
   <artifactId>jaine</artifactId>
-  <version>0.7.0</version>
+  <version>0.8.0</version>
   <packaging>jar</packaging>
   <name>JAIne</name>
   <description>JAIne chat sidebar for 2c8 Modeling Tool (PoC)</description>

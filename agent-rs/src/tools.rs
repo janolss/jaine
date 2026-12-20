@@ -30,6 +30,7 @@ pub fn is_consume_tool(name: &str) -> bool {
 /// user's confirmation, including tools this list does not know about yet.
 /// `execute_relation` is deliberately absent: it runs a script supplied by the model.
 pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
+    "check_titles",
     "describe_model",
     "describe_process",
     "describe_process_map",

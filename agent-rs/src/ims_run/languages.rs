@@ -55,6 +55,11 @@ pub(super) fn same(a: &[String], b: &[String]) -> bool {
     all(a) == all(b) && a.first().map(|l| key(l)) == b.first().map(|l| key(l))
 }
 
+/// Whether two labels, such as `sv_SE` and `Svenska`, name the same language.
+pub(super) fn same_language(a: &str, b: &str) -> bool {
+    key(a) == key(b)
+}
+
 /// What the repository's language rows lack of the decided languages.
 pub(super) fn check(decided: &[String], rows: &[Value]) -> Result<(), String> {
     let missing: Vec<&str> = decided
@@ -64,7 +69,7 @@ pub(super) fn check(decided: &[String], rows: &[Value]) -> Result<(), String> {
         .collect();
     if !missing.is_empty() {
         return Err(format!(
-            "Repot saknar beslutade språk: {}. Beslutade språk: {}.",
+            "Repot saknar språken {}. Beslutade: {}.",
             missing.join(", "),
             decided.join(", ")
         ));
@@ -74,28 +79,20 @@ pub(super) fn check(decided: &[String], rows: &[Value]) -> Result<(), String> {
         .find(|row| row["defaultLanguage"] == true || row["default"] == true);
     match (decided.first(), default) {
         (Some(first), Some(row)) if !keys(row).contains(&key(first)) => {
-            Err(format!("Repots huvudspråk är inte det beslutade: {first}."))
+            Err(format!("Repots huvudspråk är inte {first}."))
         }
-        (Some(first), None) => Err(format!(
-            "Repots huvudspråk kan inte kontrolleras mot det beslutade: {first}."
-        )),
+        (Some(_), None) => Err("Repots huvudspråk kan inte kontrolleras.".to_string()),
         _ => Ok(()),
     }
 }
 
-/// Reads all of the repository's languages and checks them. A repository that cannot be
-/// read does not pass.
-pub(super) async fn verify<B: Backend>(
+/// Reads all of the repository's languages. A repository that cannot be read gives an error.
+pub(super) async fn rows<B: Backend>(
     backend: &B,
     repository: &str,
-    decided: &[String],
     timeout: Duration,
-) -> Result<(), String> {
-    const UNREAD: &str =
-        "Repots språk kunde inte läsas, så de beslutade språken är inte kontrollerade.";
-    if decided.is_empty() {
-        return Ok(());
-    }
+) -> Result<Vec<Value>, String> {
+    const UNREAD: &str = "Repots språk kunde inte läsas.";
     let mut rows: Vec<Value> = Vec::new();
     loop {
         let args = json!({"repositoryId": repository, "startAt": rows.len(), "maxResults": PAGE});
@@ -112,9 +109,23 @@ pub(super) async fn verify<B: Backend>(
             && total.is_some_and(|total| ((rows.len() + page.len()) as u64) < total);
         rows.extend(page.iter().cloned());
         if !more {
-            return check(decided, &rows);
+            return Ok(rows);
         }
     }
+}
+
+/// Reads all of the repository's languages and checks them. A repository that cannot be
+/// read does not pass.
+pub(super) async fn verify<B: Backend>(
+    backend: &B,
+    repository: &str,
+    decided: &[String],
+    timeout: Duration,
+) -> Result<(), String> {
+    if decided.is_empty() {
+        return Ok(());
+    }
+    check(decided, &rows(backend, repository, timeout).await?)
 }
 
 #[cfg(test)]

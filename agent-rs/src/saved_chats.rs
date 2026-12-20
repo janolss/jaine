@@ -18,7 +18,7 @@ const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 80;
 /// Exists while the user wants new chats to be kept.
 const ENABLED_FILE: &str = "enabled";
-const WITHHELD: &str = "[utelämnat: innehöll en nyckel]";
+const WITHHELD: &str = "[borttaget: innehöll en nyckel]";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -59,7 +59,21 @@ const MODIFY: &[&str] = &[
     // Correcting a drawing: the symbol stays in the repository. Only in a model the run made.
     "delete_canvas_edge",
     "delete_canvas_vertex",
+    // The final review's merge of objects and document links that share a name: the kept one
+    // replaces the others on every model of the run's repository. Never with deleteDuplicates.
+    "merge_duplicate_objects",
+    "merge_duplicate_documents",
 ];
+
+/// Merges recreate vertices model by model and can take longer than one call usually may.
+const MERGE_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn is_merge(tool: &str) -> bool {
+    matches!(
+        tool,
+        "merge_duplicate_objects" | "merge_duplicate_documents"
+    )
+}
 
 /// What class a tool belongs to, or `None` when IMS must not call it at all:
 /// other deletes, repository/configuration changes, unlocking, scripts and anything new.
@@ -161,6 +175,9 @@ pub(crate) fn freeze(
     if tool == "lock_write_repository" && args.keys().any(|key| key != "repositoryId") {
         return Err("lock_write_repository takes only the target repositoryId. You do not need it: JAIne locks the approved repository itself".into());
     }
+    if is_merge(tool) && args.get("deleteDuplicates").and_then(Value::as_bool) == Some(true) {
+        return Err("deleteDuplicates is not allowed in IMS runs: merge without it, and the duplicates stay unused in the repository".into());
+    }
     let target = [
         "modelId",
         "targetModelId",
@@ -205,6 +222,8 @@ fn may_be_partial(tool: &str, why: &str) -> bool {
             | "update_titles"
             | "delete_canvas_edge"
             | "delete_canvas_vertex"
+            | "merge_duplicate_objects"
+            | "merge_duplicate_documents"
     );
     // modelM8 says when it failed before its first write; invalid arguments never ran.
     several_steps
@@ -387,11 +406,43 @@ impl<B: Backend> RunHandle<'_, B> {
                     };
                 }
             };
-            if let Err(reason) =
-                super::languages::verify(self.backend, &repository, &decided, self.call_timeout)
-                    .await
+            let rows = if decided.is_empty() {
+                Vec::new()
+            } else {
+                match super::languages::rows(self.backend, &repository, self.call_timeout).await {
+                    Ok(rows) => rows,
+                    Err(reason) => return Outcome::Refused { reason },
+                }
+            };
+            if !decided.is_empty()
+                && let Err(reason) = super::languages::check(&decided, &rows)
             {
                 return Outcome::Refused { reason };
+            }
+            // Every name is checked before it is written, in the language it is written in.
+            if view.instruction_version == "ims-plan-v3"
+                && let Some(default) = decided.first()
+            {
+                let names = super::names::written(tool, &args);
+                if !names.is_empty() {
+                    match super::names::problems(
+                        self.backend,
+                        &names,
+                        &rows,
+                        default,
+                        self.call_timeout,
+                    )
+                    .await
+                    {
+                        Ok(lines) if lines.is_empty() => {}
+                        Ok(lines) => {
+                            return Outcome::Refused {
+                                reason: super::names::refusal(&lines),
+                            };
+                        }
+                        Err(reason) => return Outcome::Refused { reason },
+                    }
+                }
             }
         }
         let frozen = match freeze(&repository, tool, args, schema_has_repository) {
@@ -441,8 +492,13 @@ impl<B: Backend> RunHandle<'_, B> {
             }
         };
         // From here the call may leave the server; every exit records an outcome.
+        let timeout = if is_merge(&frozen.tool) {
+            self.call_timeout.max(MERGE_TIMEOUT)
+        } else {
+            self.call_timeout
+        };
         let sent = tokio::time::timeout(
-            self.call_timeout,
+            timeout,
             self.backend
                 .call(&frozen.tool, Value::Object(frozen.args.clone())),
         )
@@ -593,5 +649,42 @@ impl<B: Backend> RunHandle<'_, B> {
                 reason: "the outcome could not be recorded".into(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    const REPO: &str = "8f3c2a4e-1b2d-4c5e-9f70-112233445566";
+
+    fn args(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn duplicates_are_merged_in_the_runs_repository_without_deleting() {
+        for tool in ["merge_duplicate_objects", "merge_duplicate_documents"] {
+            assert_eq!(classify(tool), Some(ToolClass::Modify));
+            assert!(may_be_partial(tool, "failed with 500"));
+        }
+        let merge = |extra: Value| {
+            let mut call = args(
+                json!({"repositoryId": REPO, "keepSymbolId": "a", "duplicateSymbolIds": ["b"]}),
+            );
+            call.extend(args(extra));
+            freeze(REPO, "merge_duplicate_objects", call, true)
+        };
+        assert!(merge(json!({})).is_ok());
+        assert!(merge(json!({"deleteDuplicates": false})).is_ok());
+        let refused = merge(json!({"deleteDuplicates": true})).err().unwrap();
+        assert!(refused.contains("deleteDuplicates"), "{refused}");
+        let elsewhere = freeze(
+            REPO,
+            "merge_duplicate_objects",
+            args(json!({"repositoryId": "0f3c2a4e-1b2d-4c5e-9f70-112233445566"})),
+            true,
+        );
+        assert!(elsewhere.is_err());
     }
 }

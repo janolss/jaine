@@ -172,7 +172,7 @@ async fn provider_login(
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
     let Some(provider) = provider::registered_provider(&id) else {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd leverantör"}));
     };
     if !provider.visible(&state.config) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
@@ -180,7 +180,7 @@ async fn provider_login(
     if !provider.enabled(&state.config) || !provider.requires_login(&state.config) {
         return reply(
             StatusCode::BAD_REQUEST,
-            json!({"error":"Inloggning är inte tillgänglig för denna provider"}),
+            json!({"error":"Leverantören har ingen inloggning"}),
         );
     }
     if !state.config.logins.begin(&id) {
@@ -193,7 +193,7 @@ async fn provider_login(
     tokio::spawn(async move {
         let status = match provider.login(&background.config).await {
             Ok(()) => Login::Ready,
-            Err(_) => Login::Failed("Inloggningen misslyckades eller är inte tillgänglig".into()),
+            Err(_) => Login::Failed("Inloggningen misslyckades.".into()),
         };
         background.config.logins.set(&id, status);
     });
@@ -247,7 +247,7 @@ async fn provider_models(
         Ok(models) => reply(StatusCode::OK, json!({"models":models})),
         Err(_) => reply(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error":"Kunde inte hämta providerns modeller; kontrollera anslutning och inloggning"}),
+            json!({"error":"AI-modellerna kunde inte hämtas."}),
         ),
     }
 }
@@ -725,7 +725,7 @@ async fn save_model_choice(
     } else {
         reply(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error":"Modellvalet kunde inte sparas"}),
+            json!({"error":"AI-modellvalet kunde inte sparas"}),
         )
     }
 }
@@ -848,7 +848,7 @@ async fn list_chats(
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
     let Some(store) = &state.chats else {
-        return unavailable("Chattar kan inte sparas på den här datorn");
+        return unavailable("Chattar kan inte sparas");
     };
     let chats: Vec<_> = match (chats_for(&state), &query.repository_id) {
         (Some((store, backend)), Some(repository)) => {
@@ -922,17 +922,14 @@ async fn track_chat(
     };
     let Ok(Some((repository, selection))) = sessions::read_session_binding(&request.session_id)
     else {
-        return reply(
-            StatusCode::NOT_FOUND,
-            json!({"error":"Sessionen finns inte"}),
-        );
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Chatten finns inte"}));
     };
     let Some((project_id, model_writes_blocked)) =
         sessions::freeze_project_binding(&request.session_id)
             .ok()
             .flatten()
     else {
-        return unavailable("Chattens projektkoppling kunde inte verifieras");
+        return unavailable("Chattens projekt kunde inte kontrolleras");
     };
     let mut chat =
         saved_chats::SavedChat::new(repository, backend, selection.provider, selection.model);
@@ -1012,10 +1009,10 @@ async fn open_chat(
         Err(provider::AccessError::ModelUnavailable) => {
             return reply(
                 StatusCode::BAD_REQUEST,
-                json!({"error":"Modellen finns inte; välj en annan"}),
+                json!({"error":"AI-modellen finns inte."}),
             );
         }
-        Err(_) => return unavailable("Chatten kunde inte öppnas; kontrollera inloggningen"),
+        Err(_) => return unavailable("Chatten kunde inte öppnas. Kontrollera inloggningen."),
     };
     // Read again, since an answer may have been saved, or the chat removed,
     // while the session was opened.
@@ -1043,7 +1040,7 @@ async fn open_chat(
             }
         } else if scope.workflow_binding.is_some() {
             let _ = sessions::clear_session(&session);
-            return unavailable("Chattens projektkoppling är ogiltig");
+            return unavailable("Chattens projektkoppling stämmer inte");
         }
     }
     let writes_blocked = saved
@@ -1052,7 +1049,7 @@ async fn open_chat(
         .is_none_or(|scope| scope.model_writes_blocked || scope.workflow_binding.is_some());
     if writes_blocked && sessions::block_model_writes(&session).is_err() {
         let _ = sessions::clear_session(&session);
-        return unavailable("Chattens skrivskydd kunde inte återställas");
+        return unavailable("Chattens skrivspärr kunde inte återställas");
     }
     if !matches!(sessions::freeze_project_binding(&session), Ok(Some(_))) {
         let _ = sessions::clear_session(&session);
@@ -1168,13 +1165,13 @@ async fn start_codex_sandbox_setup(
     if crate::platform::layout::host_target() != Some("windows-x64") {
         return reply(
             StatusCode::NOT_FOUND,
-            json!({"error":"Inställningen finns inte på denna plattform"}),
+            json!({"error":"Finns inte på den här datorn"}),
         );
     }
     let Some(codex) = crate::codex::Config::from_environment() else {
         return reply(
             StatusCode::BAD_REQUEST,
-            json!({"error":"Aktivera Codex först"}),
+            json!({"error":"Slå på Codex först"}),
         );
     };
     {
@@ -1266,7 +1263,7 @@ async fn apply_settings(
             None => {
                 return reply(
                     StatusCode::BAD_REQUEST,
-                    json!({"error":"Ange API-nyckeln när adressen ändras"}),
+                    json!({"error":"Ange API-nyckeln för den nya adressen"}),
                 );
             }
         },
@@ -1321,7 +1318,7 @@ async fn apply_settings(
         ),
         Err(()) => reply(
             StatusCode::CONFLICT,
-            json!({"error":"modelM8 är redan startad eller kunde inte startas; starta om JAIne"}),
+            json!({"error":"modelM8 kunde inte starta. Starta om."}),
         ),
     }
 }
@@ -1440,7 +1437,7 @@ async fn repositories(State(state): State<Arc<SimpleState>>, headers: HeaderMap)
         }
         Err(error) => reply(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error":format!("Kunde inte hämta repon från 2c8: {error}")}),
+            json!({"error":format!("Repona kunde inte hämtas: {error}")}),
         ),
     }
 }
@@ -1551,7 +1548,7 @@ async fn repository_setup(
         Err(error) => {
             return reply(
                 StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": format!("Kunde inte läsa språk från 2c8: {error}")}),
+                json!({"error": format!("Språken kunde inte hämtas: {error}")}),
             );
         }
     };

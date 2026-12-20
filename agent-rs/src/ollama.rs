@@ -26,7 +26,7 @@ pub enum OllamaError {
     InvalidResponse(String),
     /// The conversation is longer than the context the model runs with.
     #[error(
-        "Konversationen ryms inte i modellens kontext{}. Börja en ny chatt, eller höj Ollamas kontextlängd (OLLAMA_CONTEXT_LENGTH, gärna minst {MIN_AGENT_CONTEXT}) och starta om Ollama.",
+        "Chatten ryms inte i kontexten{}. Starta ny chatt eller höj OLLAMA_CONTEXT_LENGTH (minst {MIN_AGENT_CONTEXT}).",
         limit.map(|tokens| format!(" ({tokens} tokens)")).unwrap_or_default()
     )]
     ContextFull { limit: Option<u64> },
@@ -131,7 +131,7 @@ async fn bounded_json<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> Result<T, OllamaError> {
     serde_json::from_slice(&bounded_body(response, MAX_RESPONSE).await?)
-        .map_err(|_| OllamaError::InvalidResponse("Ogiltigt JSON-svar från Ollama".into()))
+        .map_err(|_| OllamaError::InvalidResponse("Ollamas svar kunde inte läsas".into()))
 }
 
 fn check_lines(pending: usize, chunk: &[u8]) -> Result<(), OllamaError> {
@@ -526,7 +526,7 @@ impl LlmProvider for OllamaClient {
         }
         let tokens = description.runtime?.tokens;
         (tokens < MIN_AGENT_CONTEXT).then(|| {
-            format!("Obs: Ollama kör modellen med {tokens} tokens i kontext. JAIne behöver gärna minst {MIN_AGENT_CONTEXT} (OLLAMA_CONTEXT_LENGTH).")
+            format!("Obs: Ollama har {tokens} tokens kontext. JAIne behöver minst {MIN_AGENT_CONTEXT} (OLLAMA_CONTEXT_LENGTH).")
         })
     }
 
@@ -574,12 +574,11 @@ impl LlmProvider for OllamaClient {
                 json!({"url": "/api/chat", "bytes": body.len(), "raw": String::from_utf8_lossy(&body)}),
             );
         }
-        let reply: ChatResponse = serde_json::from_slice(&body).map_err(|_| {
-            OllamaError::InvalidResponse("Ollama /api/chat returnerade ett ogiltigt svar".into())
-        })?;
+        let reply: ChatResponse = serde_json::from_slice(&body)
+            .map_err(|_| OllamaError::InvalidResponse("Ollamas svar kunde inte läsas".into()))?;
         if reply.done == Some(false) {
             return Err(OllamaError::InvalidResponse(
-                "Ollama /api/chat returnerade ett ofullständigt svar".into(),
+                "Ollamas svar var ofullständigt".into(),
             ));
         }
         observe(InferenceEvent::Usage(reply.usage.stats()));
@@ -708,7 +707,7 @@ impl Streamed {
             .map_err(|_| invalid("Ollama /api/chat returnerade en ogiltig rad"))?;
         // The provider's text is not passed on.
         if part.error.is_some() {
-            return Err(invalid("Ollama /api/chat avbröt svaret med ett fel"));
+            return Err(invalid("Ollama avbröt svaret med ett fel"));
         }
         if let Some(message) = part.message {
             if !message.tool_calls.is_empty()
@@ -902,7 +901,7 @@ impl OllamaClient {
         match reply.add(&pending, &mut watch)? {
             Some(finished) => Ok(finished),
             None => Err(OllamaError::InvalidResponse(
-                "Ollama /api/chat avslutade svaret i förtid".into(),
+                "Ollama avslutade svaret för tidigt".into(),
             )),
         }
     }

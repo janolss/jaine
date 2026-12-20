@@ -156,7 +156,7 @@ pub(crate) trait Sources: Send + Sync {
         _source_id: &str,
         _relative_path: &str,
     ) -> Result<(String, String), String> {
-        Err("Källfilens plats kan inte verifieras".into())
+        Err("Källfilens plats kan inte kontrolleras".into())
     }
     /// A readable original (id, path in the folder) the document smoke test can link.
     fn smoke_candidate(
@@ -174,7 +174,7 @@ pub(crate) struct NoSources;
 
 impl Sources for NoSources {
     fn context(&self, _: &Path, _: &str, _: &str) -> Result<AgentContext, String> {
-        Err("Källtillgången är inte ansluten i den här JAIne-installationen.".into())
+        Err("Källorna kan inte läsas.".into())
     }
     fn call(
         &self,
@@ -184,7 +184,7 @@ impl Sources for NoSources {
         _: &str,
         _: Map<String, Value>,
     ) -> Result<String, String> {
-        Err("Källtillgången är inte ansluten.".into())
+        Err("Källorna kan inte läsas.".into())
     }
     fn verify(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
         Err("Källtillgången är inte ansluten.".into())
@@ -217,7 +217,7 @@ fn run_tool_definitions() -> Vec<Value> {
     vec![
         f(
             "ims_report_step",
-            "Report what you are working on now (short label, shown to the user).",
+            "Report progress that the run state does not show already (short label, shown to the user). JAIne reports work item changes itself.",
             json!({"step": {"type": "string"}}),
             &["step"],
         ),
@@ -275,7 +275,7 @@ fn run_tool_definitions() -> Vec<Value> {
         ),
         f(
             "ims_work_item",
-            "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and its latest review has no errors. list shows every item. Work on the active item only.",
+            "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and has a review_process_model with no errors after the item's last write; titles and document links count as writes. Write them first, then review, then finish. list shows every item. Work on the active item only.",
             json!({"action": {"type": "string", "enum": ["next", "finish", "list"]},
                    "itemId": {"type": "string", "description": "next only: start this item instead of the next in order."},
                    "modelId": {"type": "string", "description": "finish only: the model built for the active item."},
@@ -302,12 +302,12 @@ fn run_tool_definitions() -> Vec<Value> {
         ),
         f(
             "ims_request_decision",
-            "Ask the user for a decision and stop until it is answered. pilot_write and build_write ask to write: name repositoryId and classes (create, modify). preparation_review, pilot_review and delivery_review only ask for a review and take no classes.",
-            json!({"title": {"type": "string"}, "summary": {"type": "string", "description": "Shown to the user as the text of the decision. Write it for a reader who skims. The first sentence is the question itself, in plain words, such as \"Får jag lägga till tre rutor på Sales-kartan så att de tre flödena går att nå?\". If the user is to choose between ways of going on, put each way in options (a button each) and do not describe them as yes or no. Otherwise say in one line what happens on yes and in one line what happens on no, and why you ask now. Use the words of the business, not tool or modelling terms (no create, modify, chevron, FLOW, link_breakdown, revision only, mandate, gate). Never write alternatives as a loose \"Eller:\" line in the summary. Then short sections, each a line in bold such as **Omfattning** followed by '- ' bullet points of one line each. No long paragraphs, no tables, no headings with #. Use real line breaks, never the two characters backslash and n. Write in the language of the assignment."},
+            "Ask the user for a decision and stop until it is answered. pilot_write and build_write ask to write: name repositoryId and classes (create, modify). preparation_review, pilot_review and delivery_review only ask for a review and take no classes; an approved preparation_review also lets its pilot (the registered pilot_scope) be built, and an approved pilot_review lets the rest be built once pilot_approval is registered, so ask pilot_write or build_write only when JAIne says the mandate is missing.",
+            json!({"title": {"type": "string"}, "summary": {"type": "string", "description": "Shown to the user as the text of the decision. Write it for a reader who skims. With a purpose and no options, JAIne writes the title, the question and what yes and no do: write only the sections, and leave the repository out (the user sees it). Otherwise the first sentence is the question itself, in plain words, such as \"Får jag lägga till tre rutor på Sales-kartan så att de tre flödena går att nå?\". If the user is to choose between ways of going on, put each way in options (a button each) and do not describe them as yes or no. Otherwise say in one line what happens on yes and in one line what happens on no, and why you ask now. Use the words of the business, not tool or modelling terms (no create, modify, chevron, FLOW, link_breakdown, revision only, mandate, gate). Never write alternatives as a loose \"Eller:\" line in the summary. Then short sections, each a line in bold such as **Omfattning** followed by '- ' bullet points of one line each. No long paragraphs, no tables, no headings with #. Use real line breaks, never the two characters backslash and n. Write in the language of the assignment."},
                    "evidence": {"type": "array", "items": {"type": "string"}},
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
                    "repositoryId": {"type": "string"}, "area": {"type": "string"},
-                   "languages": {"type": "array", "items": {"type": "string"}, "description": "All repository languages as codes like sv_SE, the default first. Required for preparation_review and whenever a target repository is named; binding once approved."},
+                   "languages": {"type": "array", "items": {"type": "string"}, "description": "All repository languages as codes like sv_SE and en_GB, the default first; each language with its own country (English is en_GB or en_US, never en_SE). Required for preparation_review and whenever a target repository is named; binding once approved."},
                    "kindChange": {"type": "object", "description": "Ask to change an overview on the work list between flow and grouping when the sources do not support its kind. Also how a level 1 detail flow that turns out to be several is split: kind is what it becomes and processes are the detail flows under it; ask before you create its model. JAIne changes the list when the user approves. A decision of its own: send no purpose, repositoryId or classes. The write mandate stays.",
                        "properties": {"itemId": {"type": "string"}, "kind": {"type": "string", "enum": ["flow", "grouping"]},
                            "processes": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}, "required": ["id", "name"]}}}, "required": ["itemId", "kind"]},
@@ -352,6 +352,7 @@ fn run_tool_definitions() -> Vec<Value> {
     ]
 }
 
+const PILOT_LOCKED: &str = "the pilot was approved as it was then, and that approval stands: its evidence stays as approved. Do not save or record pilot_build again; later changes to the pilot model are part of the build and are reviewed like every other model.";
 const REGISTER_LOCKED: &str = "the register is locked after the pilot approval: it is what the user approved. Do not change it to satisfy a check. If an overview's kind does not fit the sources, ask with ims_request_decision and kindChange; for anything else, describe what is wrong in your reply to the user.";
 
 #[derive(Debug, PartialEq)]
@@ -515,9 +516,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let _ = store.block(run_id, epoch, &why, json!({}));
             return End::Settled;
         }
-        Ok(Err(_)) => return End::Failed("Källunderlaget kunde inte förberedas.".into()),
+        Ok(Err(_)) => return End::Failed("Källorna kunde inte läsas in.".into()),
         Err(_) => {
-            return End::Failed("Tidsgränsen för att förbereda källunderlaget överskreds.".into());
+            return End::Failed("Inläsningen tog för lång tid.".into());
         }
     };
     if let Err(e) = store.remember_manifest(run_id, epoch, &ctx.sources) {
@@ -562,10 +563,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         let reason = match provision::named(d.backend, name, d.call_timeout).await {
             Ok(ids) if ids.is_empty() => None,
             Ok(_) => Some(format!(
-                "Namnet ”{name}” är upptaget. JAIne använder inte det befintliga repot. Frigör namnet i 2c8 och välj Fortsätt eller starta i ett nytt tomt repo med annat namn."
+                "Namnet ”{name}” är upptaget. Byt namn på det i 2c8 och välj Fortsätt, eller starta i nytt repo."
             )),
             Err(_) => Some(format!(
-                "Kunde inte kontrollera om namnet ”{name}” är ledigt i 2c8. Kontrollera anslutningen och välj Fortsätt."
+                "Kunde inte kontrollera om ”{name}” är ledigt. Välj Fortsätt."
             )),
         };
         if let Some(reason) = reason {
@@ -594,7 +595,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let _ = store.block(
                 run_id,
                 epoch,
-                &format!("{why} Lägg till språken i repot i 2c8 och välj Fortsätt."),
+                &format!("{why} Lägg till språken och välj Fortsätt."),
                 json!({}),
             );
             return End::Settled;
@@ -650,7 +651,6 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     };
     context::seed_work(store, &view);
     let brief = context::brief(store, &view, &ctx, mode, &repository);
-    let brief_parts = context::measures(&brief);
     let mut state = context::State::of(&view).with_next(context::next_decision(store, &view));
     // The same start as the last worker's: its conversation goes on instead of a new brief.
     let prefix = super::store::digest(&format!("{system}{}", tools.schemas()));
@@ -660,6 +660,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         .and_then(|saved| serde_json::from_str::<Vec<Message>>(&saved).ok())
         .filter(|saved| saved.len() > 1);
     let continued = history.is_some();
+    let mut pending_brief = Some(if continued {
+        Value::Null
+    } else {
+        context::measures(&brief)
+    });
     let mut messages = match history {
         Some(mut messages) => {
             drop_unanswered(&mut messages);
@@ -669,6 +674,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     matches!(
                         *part,
                         "runState"
+                            | "decidedLanguages"
                             | "repositoryContext"
                             | "userDecisions"
                             | "phaseInstructions"
@@ -709,6 +715,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut wrote_since_read = false;
     let mut review_errors: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
+    // Proposals whose names broke the naming rules: they are not applied.
+    let mut unchecked_proposals: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut nudges = 0;
     let mut round = 0;
     let mut reconcile_reads = 0;
@@ -766,12 +775,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let details = json!({"rounds":idle_streak,"tools":direct_tools});
             if recovery == ToolRecovery::Restarted {
                 let why = if direct_call_failed {
-                    "Modellen fick inget verktygsanrop att lyckas inom sex rundor efter att kontexten startades om. Se verktygsloggen för det senaste felet.".to_owned()
+                    "AI-modellen misslyckades med verktygen sex gånger. Se loggen.".to_owned()
                 } else if direct_tools.is_empty() {
-                    "Modellen fortsätter att enbart rapportera steg eller ladda verktyg även efter omstart av kontexten.".to_owned()
+                    "AI-modellen rapporterar bara och arbetar inte.".to_owned()
                 } else {
                     format!(
-                        "Modellen försöker fortfarande aktivera redan tillgängliga verktyg efter omstart av kontexten ({}). Aktivering utför inget arbete.",
+                        "AI-modellen försöker slå på verktyg som redan är på ({}).",
                         direct_tools.join(", ")
                     )
                 };
@@ -795,7 +804,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     run_id,
                     epoch,
                     "tools.redirect",
-                    "Modellen uppmanades att anropa verktygen direkt med bibehållen historik.",
+                    "AI-modellen ombads använda verktygen direkt.",
                     details,
                 );
             } else {
@@ -804,6 +813,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     mode = Mode::Continue;
                 }
                 let brief = context::brief(store, &current, &ctx, mode, &repository);
+                pending_brief = Some(context::measures(&brief));
                 let text = format!(
                     "{}\n\n{instruction} Resume from this saved state. Do not repeat writes. Check recent results first if needed.",
                     context::joined(&brief)
@@ -819,7 +829,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     run_id,
                     epoch,
                     "tools.recovery",
-                    "Verktygsloopen avbröts. Fortsätter från sparat läge.",
+                    "Avbrutet. Fortsätter från sparat läge.",
                     details,
                 );
             }
@@ -842,9 +852,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 );
                 *in_use = current.agent.model.clone();
             } else {
-                return End::Failed(
-                    "Den här modellleverantören kan inte byta modell under en körning.".into(),
-                );
+                return End::Failed("Leverantören kan inte byta AI-modell under körningen.".into());
             }
         }
         let configured = current.agent.effort_for(role);
@@ -885,7 +893,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         state = now;
         let pending = match store.undelivered_messages(run_id) {
             Ok(pending) => pending,
-            Err(_) => return End::Failed("Nya kommentarer kunde inte läsas.".into()),
+            Err(_) => return End::Failed("Nya meddelanden kunde inte läsas.".into()),
         };
         for (seq, text) in &pending {
             messages.push(Message::new(
@@ -953,7 +961,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 .keep_result(run_id, &result.id, &result.tool, &result.content)
                 .is_err()
             {
-                return End::Failed("Ett tidigare verktygsresultat kunde inte sparas.".into());
+                return End::Failed("Ett resultat kunde inte sparas.".into());
             }
         }
         let compacted = !reduction.moved.is_empty();
@@ -1006,11 +1014,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         }
         if round == 1 {
             context["systemParts"] = system_parts.clone();
-            context["briefParts"] = if continued {
-                Value::Null
-            } else {
-                brief_parts.clone()
-            };
+        }
+        if let Some(parts) = pending_brief.take() {
+            context["briefParts"] = parts;
         }
         context["workerContextReason"] = json!((round == 1).then_some(match d.job.mode {
             Mode::Fresh => "newRun",
@@ -1024,11 +1030,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             warned = true;
             let message = match limit {
                 Some(limit) => format!(
-                    "Anropet kan bli omkring {} tokens och ryms inte i modellens kontextgräns {limit} med {} tokens för svaret. Körningen fortsätter.",
+                    "Anropet blir ca {} tokens och ryms inte i gränsen {limit} med {} för svaret.",
                     estimate.cautious,
                     budget::REPLY_TOKENS
                 ),
-                None => "Modelltjänsten anger ingen kontextgräns; JAIne mäter anropen men kan inte kontrollera att de ryms.".to_owned(),
+                None => "Leverantören anger ingen kontextgräns.".to_owned(),
             };
             let _ = store.activity(
                 run_id,
@@ -1073,7 +1079,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         let _ = store.report_progress(
                             run_id,
                             epoch,
-                            "Modellens verktygsanrop kunde inte läsas. Ber den skriva det igen.",
+                            "AI-modellens verktygsanrop kunde inte läsas. Ber om nytt.",
                         );
                         messages.push(Message::new("user", format!(
                             "Your last tool call could not be read by the model server, so nothing was done ({}). Write the call again as valid JSON arguments: quote every string the same way, close every array and object, and save a long text in parts with append.",
@@ -1108,7 +1114,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if let Some((seq, _)) = pending.last()
             && store.acknowledge_messages(run_id, epoch, *seq).is_err()
         {
-            return End::Failed("Leveransen av nya kommentarer kunde inte sparas.".into());
+            return End::Failed("Kunde inte notera att meddelandena lästs.".into());
         }
         if crate::debuglog::enabled() {
             crate::debuglog::log(
@@ -1126,7 +1132,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let _ = store.block(
                     run_id,
                     epoch,
-                    "Agenten slutade arbeta utan att slutföra, begära ett beslut eller blockera.",
+                    "AI-modellen slutade utan resultat, fråga eller hinder.",
                     json!({"lastReply": clip(&reply, 500)}),
                 );
                 return End::Settled;
@@ -1152,6 +1158,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         // The call that asks for a fresh context, and what every other call of the answer got.
         let mut restart: Option<(String, String)> = None;
         let mut others: Vec<String> = Vec::new();
+        let single_call = calls.len() == 1;
         for call in calls {
             // A call that was sent is always awaited; only between calls may the run end.
             if d.job.cancel.is_cancelled() {
@@ -1332,7 +1339,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     _ => false,
                 };
                 if !valid {
-                    let why = "Den verifierade källfilen för dokumentröktestet är ändrad eller saknas; verifiera källorna och kör ett nytt röktest innan en modell skapas.";
+                    let why = "Dokumenttestets källfil har ändrats eller saknas. Testet görs om.";
                     tool_error("smokeSourceCheckFailed", why);
                     let mut message = Message::new("tool", json!({"error": why}).to_string());
                     message.tool_name = Some(name);
@@ -1377,7 +1384,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let query = search_query.as_str();
                 store.earlier_search(run_id, query, &view.source_manifest_id).ok().flatten().filter(|found| *found == 0).and_then(|_| {
                     store.note_search(run_id, query, &view.source_manifest_id, 0).ok()?;
-                    let _ = store.activity(run_id, epoch, "search.reused", "Upprepad sökning besvarad utan sökning", json!({"previousMatches": 0, "sourceRegistryChanged": false, "queryChars": query.chars().count()}));
+                    let _ = store.activity(run_id, epoch, "search.reused", "Upprepad sökning; förra svaret används", json!({"previousMatches": 0, "sourceRegistryChanged": false, "queryChars": query.chars().count()}));
                     Some(json!({"status": "already_investigated", "query": query, "previousMatches": 0, "sourceRegistryChanged": false,
                         "note": "The same search of the same sources found nothing before. Record it with ims_information_need (not_found, run_sources) and go on, or search for something different."}).to_string())
                 })
@@ -1468,6 +1475,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     review_errors.values().filter(|n| **n > 0).count(),
                     &mut settled,
                     &mut reconcile_reads,
+                    single_call,
                 )
                 .await;
                 match result {
@@ -1532,8 +1540,35 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 if name == "review_process_model" {
                     with_proper_names(store, run_id, &mut args);
                 }
+                // Names are checked in the run's default language, from the first proposal on.
+                let default_language =
+                    if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
+                        store
+                            .decided_languages(run_id)
+                            .ok()
+                            .and_then(|languages| languages.into_iter().next())
+                    } else {
+                        None
+                    };
+                if name == "propose_model_from_text"
+                    && let Some(language) = &default_language
+                    && args.get("language").is_none_or(Value::is_null)
+                {
+                    args.insert("language".into(), json!(language));
+                }
+                let unchecked_proposal = (name == "apply_model_proposal")
+                    .then(|| args.get("proposalId").and_then(Value::as_str))
+                    .flatten()
+                    .filter(|id| unchecked_proposals.contains(*id))
+                    .map(str::to_owned);
                 let execute = handle.execute_traced(&name, args, has_repo, Some(tool_trace));
-                let outcome = if class == Some(ToolClass::Read) {
+                let outcome = if let Some(id) = unchecked_proposal {
+                    Outcome::Refused {
+                        reason: format!(
+                            "the proposal {id} has names that break modelM8's naming rules. Change them in the text, propose again and apply the new proposalId."
+                        ),
+                    }
+                } else if class == Some(ToolClass::Read) {
                     tokio::select! {
                         biased;
                         () = d.job.cancel.cancelled() => return End::Cancelled,
@@ -1542,6 +1577,35 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 } else {
                     execute.await
                 };
+                let mut proposal_note = None;
+                if name == "propose_model_from_text"
+                    && let Some(language) = &default_language
+                    && let Outcome::Done { result, .. } = &outcome
+                {
+                    let proposal = result
+                        .get("data")
+                        .filter(|data| data.get("proposalId").is_some())
+                        .unwrap_or(result);
+                    let names = super::names::proposed(proposal, None);
+                    let checked =
+                        super::names::problems(d.backend, &names, &[], language, d.call_timeout)
+                            .await;
+                    let problem = match checked {
+                        Ok(lines) if lines.is_empty() => None,
+                        Ok(lines) => Some(format!(
+                            "this proposal is NOT applied as it stands: {} apply_model_proposal with this proposalId is refused. Write the names this way in the text and propose again.",
+                            super::names::refusal(&lines)
+                        )),
+                        Err(why) => Some(why),
+                    };
+                    if let Some(problem) = problem {
+                        if let Some(id) = proposal["proposalId"].as_str() {
+                            unchecked_proposals.insert(id.to_owned());
+                        }
+                        proposal_note = Some(problem);
+                    }
+                }
+                let mut model_recorded = false;
                 match (&outcome, class) {
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
                         wrote_since_read = false;
@@ -1559,8 +1623,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 result,
                                 review_target.as_deref(),
                             ) {
-                                Ok(Some((model, errors))) => {
-                                    review_errors.insert(model, errors);
+                                Ok(Some(saved)) => {
+                                    model_recorded = saved.recorded;
+                                    review_errors.insert(saved.model, saved.errors);
                                 }
                                 Ok(None) => {}
                                 Err(why) => {
@@ -1583,7 +1648,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 let _ = store.block(
                                     run_id,
                                     epoch,
-                                    "Navigationskontrollen kunde inte sparas; läs trädet igen.",
+                                    "Navigationskontrollen kunde inte sparas. Görs om.",
                                     json!({}),
                                 );
                                 return End::Settled;
@@ -1603,7 +1668,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 let _ = store.block(
                                     run_id,
                                     epoch,
-                                    "Processtäckningen kunde inte sparas; kontrollera igen.",
+                                    "Täckningskontrollen kunde inte sparas. Görs om.",
                                     json!({}),
                                 );
                                 return End::Settled;
@@ -1628,7 +1693,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 )
                                 .is_err()
                             {
-                                let _ = store.block(run_id, epoch, "Dokumentkontrollen kunde inte sparas; kontrollera länkarna igen.", json!({}));
+                                let _ = store.block(
+                                    run_id,
+                                    epoch,
+                                    "Dokumentkontrollen kunde inte sparas. Görs om.",
+                                    json!({}),
+                                );
                                 return End::Settled;
                             }
                         }
@@ -1651,7 +1721,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         json!({"ok": false, "outcome": "unknown", "opId": op_id}),
                     );
                     // Further writes are refused; the run waits for Fortsätt and a read-back.
-                    let _ = store.block(run_id, epoch, &format!("En skrivning har okänt utfall ({reason}). Inga fler skrivningar skickas före avstämning."), json!({}));
+                    let _ = store.block(run_id, epoch, &format!("Oklart om en ändring blev gjord ({reason}). Inga fler ändringar före kontroll."), json!({}));
                     return End::Settled;
                 }
                 // A built model is always reviewed next, so JAIne does that itself.
@@ -1687,8 +1757,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             return End::Failed("De valda verktygen kunde inte sparas.".into());
                         }
                         match record_review(store, &view, mode, epoch, &review, Some(&model)) {
-                            Ok(Some((model, errors))) => {
-                                review_errors.insert(model, errors);
+                            Ok(Some(saved)) => {
+                                model_recorded = saved.recorded;
+                                review_errors.insert(saved.model, saved.errors);
                             }
                             Ok(None) => {}
                             Err(why) => {
@@ -1698,11 +1769,39 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         }
                         wrote_since_read = false;
                         reads_since_write.push_str(&review.to_string());
-                        clip(&written_and_reviewed(written, &review), MAX_TOOL_TEXT)
+                        let mut text = written_and_reviewed(written, &review);
+                        if model_recorded && text.len() + 1 + RECORDED.len() <= MAX_TOOL_TEXT {
+                            text.push(' ');
+                            text.push_str(RECORDED);
+                        }
+                        clip(&text, MAX_TOOL_TEXT)
                     }
                     None => match &outcome {
                         Outcome::Done { result, .. } if name == "review_process_model" => {
-                            clip(&review_for_model(result).to_string(), MAX_TOOL_TEXT)
+                            let mut presented = review_for_model(result);
+                            if presented.to_string().len() <= MAX_TOOL_TEXT
+                                && view.instruction_version == "ims-plan-v3"
+                                && mode != Mode::Reconcile
+                                && let Some(target) = review_target.as_deref()
+                                && checked_languages(store, run_id, result)
+                            {
+                                super::compact::review(&mut presented, target);
+                            }
+                            review_message(presented, model_recorded)
+                        }
+                        Outcome::Done { result, .. }
+                            if name == "propose_model_from_text"
+                                && view.instruction_version == "ims-plan-v3"
+                                && mode != Mode::Reconcile =>
+                        {
+                            let text = super::compact::proposal(result)
+                                .filter(|text| text.len() <= MAX_TOOL_TEXT)
+                                .unwrap_or_else(|| clip(&outcome.for_model(&name), MAX_TOOL_TEXT));
+                            // What stops the proposal is said whole, after the proposal.
+                            match &proposal_note {
+                                Some(note) => format!("{text}\n\nJAIne: {note}"),
+                                None => text,
+                            }
                         }
                         _ => clip(&outcome.for_model(&name), MAX_TOOL_TEXT),
                     },
@@ -1801,9 +1900,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             && let Ok(Some(fresh)) = store.view(run_id)
         {
             let brief = context::brief(store, &fresh, &ctx, mode, &repository);
+            pending_brief = Some(context::measures(&brief));
             let system = messages[0].clone();
             let done = if tool == "ims_work_item" {
-                "JAIne started this item"
+                "JAIne started this item and reported it as the current step"
             } else {
                 "JAIne saved the inventory of one source"
             };
@@ -1824,7 +1924,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let _ = store.block(
         run_id,
         epoch,
-        "Agenten nådde rundgränsen; Fortsätt för att gå vidare från sparat läge.",
+        "Stegsgränsen nådd. Välj Fortsätt.",
         json!({}),
     );
     End::Settled
@@ -2154,7 +2254,7 @@ fn register_repository_setup<P: LlmProvider, B: Backend>(
             Err(_) => "failed",
         }
     };
-    let _ = store.activity(run_id, d.job.epoch, "evidence.auto", "Underlag registrerat av JAIne", json!({
+    let _ = store.activity(run_id, d.job.epoch, "evidence.auto", "Underlag sparat", json!({
         "itemId": "repository_setup", "origin": "verified_tool_results", "outcome": outcome,
         "checks": checks.iter().map(|c| json!({"type": c["type"], "passed": c["passed"]})).collect::<Vec<_>>()}));
 }
@@ -2166,6 +2266,64 @@ pub(super) fn register_build_evidence(
     store: &Store,
     run_id: &str,
     epoch: i64,
+) -> Result<(), String> {
+    register_build_evidence_with(store, run_id, epoch, &[])
+}
+
+/// The navigation exceptions of the review evidence JAIne writes: those it holds already, and
+/// those the agent recorded with its own review artifact, the newer reason for a model winning.
+fn navigation_exceptions(store: &Store, run_id: &str, added: &[Value]) -> Vec<Value> {
+    let mut kept: Vec<Value> = store
+        .artifact_by_name(run_id, "review-evidence")
+        .ok()
+        .flatten()
+        .and_then(|(_, content)| serde_json::from_str::<Value>(&content).ok())
+        .and_then(|v| {
+            v.get("navigationExceptions")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default();
+    for exception in added {
+        kept.retain(|e| e.get("modelId") != exception.get("modelId"));
+        kept.push(json!({"modelId": exception["modelId"], "reason": exception["reason"]}));
+    }
+    kept
+}
+
+/// The navigation exceptions of an artifact the agent saved for review: each needs a modelId
+/// and a reason.
+pub(super) fn agent_navigation_exceptions(content: &str) -> Result<Vec<Value>, String> {
+    let Some(found) = serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|v| v.get("navigationExceptions").cloned())
+    else {
+        return Ok(Vec::new());
+    };
+    let list = found
+        .as_array()
+        .ok_or("navigationExceptions must be a list of {modelId, reason}")?;
+    for exception in list {
+        let named = exception
+            .get("modelId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let reasoned = exception
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !named || !reasoned {
+            return Err("each entry of navigationExceptions needs a modelId and a reason".into());
+        }
+    }
+    Ok(list.clone())
+}
+
+pub(super) fn register_build_evidence_with(
+    store: &Store,
+    run_id: &str,
+    epoch: i64,
+    exceptions: &[Value],
 ) -> Result<(), String> {
     let Ok(Some(view)) = store.view(run_id) else {
         return Err("the run could not be read".into());
@@ -2190,7 +2348,7 @@ pub(super) fn register_build_evidence(
             .map(|(_, content, _)| (id.to_owned(), content))
     };
     let skipped = |reason: &str| {
-        let _ = store.activity(run_id, epoch, "evidence.auto", "Underlag registrerades inte av JAIne", json!({"itemId": "build", "origin": "work_list", "outcome": "skipped", "reason": reason}));
+        let _ = store.activity(run_id, epoch, "evidence.auto", "Underlaget kunde inte sparas", json!({"itemId": "build", "origin": "work_list", "outcome": "skipped", "reason": reason}));
         Err(reason.to_owned())
     };
     let (Some((pilot_build, _)), Some((_, approval))) =
@@ -2226,9 +2384,13 @@ pub(super) fn register_build_evidence(
         && counts.iter().all(|(_, errors, _)| *errors == 0)
     {
         let models: Vec<Value> = counts.iter().map(|(model, errors, warnings)| json!({"modelId": model, "errors": errors, "warnings": warnings})).collect();
-        let review =
-            json!({"type": "review_evidence", "origin": "stored_reviews", "models": models})
-                .to_string();
+        let mut review =
+            json!({"type": "review_evidence", "origin": "stored_reviews", "models": models});
+        let exceptions = navigation_exceptions(store, run_id, exceptions);
+        if !exceptions.is_empty() {
+            review["navigationExceptions"] = json!(exceptions);
+        }
+        let review = review.to_string();
         outcome.push((
             "review",
             store.register_verified_evidence(run_id, epoch, "review", "review-evidence", &review),
@@ -2259,8 +2421,8 @@ async fn checked_smoke_source<P: LlmProvider, B: Backend>(
         () = d.job.cancel.cancelled() => Err("Körningen stoppades.".into()),
         result = tokio::time::timeout(d.call_timeout, check) => match result {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("Röktestets källa kunde inte kontrolleras.".into()),
-            Err(_) => Err("Tidsgränsen för kontroll av röktestets källa överskreds.".into()),
+            Ok(Err(_)) => Err("Dokumenttestets källa kunde inte kontrolleras.".into()),
+            Err(_) => Err("Kontrollen tog för lång tid.".into()),
         },
     }
 }
@@ -2423,6 +2585,15 @@ fn checked_languages(store: &Store, run_id: &str, result: &Value) -> bool {
     })
 }
 
+struct SavedReview {
+    model: String,
+    errors: i64,
+    recorded: bool,
+}
+
+const RECORDED: &str =
+    "JAIne recorded this model from read-back. Skip ims_record_model. Review findings still apply.";
+
 /// Saves what a review of the target model showed: findings, translations and, for a model
 /// this run made, that it was read back. Returns the model and its error count.
 fn record_review(
@@ -2432,7 +2603,8 @@ fn record_review(
     epoch: i64,
     result: &Value,
     target: Option<&str>,
-) -> Result<Option<(String, i64)>, &'static str> {
+) -> Result<Option<SavedReview>, &'static str> {
+    let mut recorded = false;
     let run_id = view.run_id.as_str();
     let Some((model, errors, warnings)) =
         review_errors_of(result).filter(|(model, ..)| target == Some(model.as_str()))
@@ -2440,8 +2612,9 @@ fn record_review(
         return Ok(None);
     };
     if view.instruction_version == "ims-plan-v3" {
-        store.record_model_review(run_id, epoch, &model, errors, warnings)
-            .map_err(|_| "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.")?;
+        store
+            .record_model_review(run_id, epoch, &model, errors, warnings)
+            .map_err(|_| "Granskningen kunde inte sparas. Görs om vid Fortsätt.")?;
         let kind = result
             .get("overviewKind")
             .and_then(Value::as_str)
@@ -2450,8 +2623,16 @@ fn record_review(
             .map_err(|_| "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.")?;
         // A check that did not cover every decided language does not pass.
         if let Some((passed, symbols, unchanged)) = translations_of(result) {
-            store.record_translation_review(run_id, epoch, &model, passed && checked_languages(store, run_id, result), &symbols, &unchanged)
-                .map_err(|_| "Språkkontrollen kunde inte sparas; granska modellen igen efter återupptagning.")?;
+            store
+                .record_translation_review(
+                    run_id,
+                    epoch,
+                    &model,
+                    passed && checked_languages(store, run_id, result),
+                    &symbols,
+                    &unchanged,
+                )
+                .map_err(|_| "Språkkontrollen kunde inte sparas. Görs om vid Fortsätt.")?;
         }
         // The review read the model back, so a model the run created needs no extra call.
         if mode != Mode::Reconcile
@@ -2460,12 +2641,15 @@ fn record_review(
         {
             store
                 .record_model(run_id, epoch, &model, title, true)
-                .map_err(
-                    |_| "Modellen kunde inte registreras; granska den igen efter återupptagning.",
-                )?;
+                .map_err(|_| "Modellen kunde inte noteras. Granskas om vid Fortsätt.")?;
+            recorded = true;
         }
     }
-    Ok(Some((model, errors)))
+    Ok(Some(SavedReview {
+        model,
+        errors,
+        recorded,
+    }))
 }
 
 /// Loads what is needed to correct a review's findings, so that the agent does not have to
@@ -2627,6 +2811,33 @@ fn review_for_model(review: &Value) -> Value {
     review
 }
 
+fn review_message(mut view: Value, recorded: bool) -> String {
+    let text = view.to_string();
+    if recorded
+        && text.len() < MAX_TOOL_TEXT
+        && let Some(object) = view.as_object_mut()
+        && !object.contains_key("jaineRegistration")
+    {
+        object.insert("jaineRegistration".into(), json!(RECORDED));
+        let annotated = view.to_string();
+        if annotated.len() <= MAX_TOOL_TEXT {
+            return annotated;
+        }
+    }
+    clip(&text, MAX_TOOL_TEXT)
+}
+
+#[test]
+fn registration_notice_requires_a_saved_model_and_room_for_the_entire_review() {
+    let review = json!({"modelId":"m","summary":{"warningCount":1}});
+    assert_eq!(review_message(review.clone(), false), review.to_string());
+    let shown: Value = serde_json::from_str(&review_message(review, true)).unwrap();
+    assert_eq!(shown["jaineRegistration"], RECORDED);
+    assert_eq!(shown["summary"]["warningCount"], 1);
+    let large = json!({"findings":"a".repeat(MAX_TOOL_TEXT-32)});
+    assert_eq!(review_message(large.clone(), true), large.to_string());
+}
+
 /// The write's result and its review in one answer, without the general advice both carry.
 /// The placed symbols are long and needed least, so they come last.
 fn written_and_reviewed(written: &Value, review: &Value) -> String {
@@ -2687,10 +2898,83 @@ fn review_errors_of(result: &Value) -> Option<(String, i64, i64)> {
     Some((model, errors, warnings))
 }
 
+/// The language the register's process names are written in: the decided default language
+/// once there is one, else the one the register states. Both, when given, are the same.
+fn register_language(register: &Value, decided: &[String]) -> Result<String, String> {
+    let stated = register
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    match (decided.first(), stated) {
+        (Some(first), Some(stated)) if !super::languages::same_language(first, stated) => Err(format!(
+            "the register says its names are in {stated}, but the default language of the run is {first}. Write every process name in {first}, set \"language\": \"{first}\" and save the register again."
+        )),
+        (Some(first), _) => Ok(first.clone()),
+        (None, Some(stated)) => Ok(stated.to_owned()),
+        (None, None) => Err("register needs \"language\": the default language of the repository, the first one in the assignment (for example \"sv_SE\"). Every process name is written in it.".into()),
+    }
+}
+
+/// The register's names that break modelM8's naming rules for processes, all in one message.
+/// The main map (L0) is the management system's name and is checked only for its language.
+async fn register_name_problems<B: Backend>(
+    backend: &B,
+    processes: &[Value],
+    language: &str,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    const UNCHECKED: &str = "modelM8 could not check the process names (check_titles). Try again; the register is not recorded until its names are checked.";
+    let titles: Vec<Value> = processes
+        .iter()
+        .filter_map(|p| {
+            let name = p.get("name").and_then(Value::as_str)?.trim();
+            let kind = if p.get("level").and_then(Value::as_str) == Some("L0") {
+                "processMap"
+            } else {
+                "process"
+            };
+            Some(json!({"title": name, "objectType": kind}))
+        })
+        .collect();
+    let issues = super::names::check(backend, titles, language, timeout)
+        .await
+        .map_err(|()| UNCHECKED)?;
+    if issues.is_empty() {
+        return Ok(None);
+    }
+    let lines = super::names::listed(&issues);
+    Ok(Some(format!(
+        "the register is not recorded: {} process name(s) break modelM8's naming rules. A process is named with an infinitive verb and a noun, 2-4 words, in {language}, never the heading of a source as it stands and never two names joined with '/' or '&'. Rename each of these in the register, keep the ids, and save and record it again:\n{}",
+        lines.len(),
+        lines.join("\n")
+    )))
+}
+
+/// Why the pilot choice does not name a process of the register, with the id to use.
+fn pilot_process_problem(scope: &Value, register: &[Value]) -> Option<String> {
+    let ids: Vec<&str> = register.iter().filter_map(|p| p["id"].as_str()).collect();
+    if scope["processId"]
+        .as_str()
+        .is_some_and(|id| ids.contains(&id))
+    {
+        return None;
+    }
+    let by_name =
+        context::process_named(register, scope["pilotTitle"].as_str().unwrap_or_default());
+    Some(match by_name {
+        Some(id) => format!(
+            "pilot_scope needs \"processId\": the register id of the pilot process. The pilot \"{}\" is the register's {id}; save the pilot_scope again with \"processId\": \"{id}\".",
+            scope["pilotTitle"].as_str().unwrap_or_default()
+        ),
+        None => "pilot_scope needs \"processId\": the register id of the pilot process, one of the register's ids, and a pilotTitle that is that process's name. Save the pilot_scope again.".into(),
+    })
+}
+
 /// The field a plan item's evidence must have for JAIne to use it later.
 fn evidence_shape(item: &str) -> Option<(&'static str, &'static str)> {
     Some(match item {
-        "pilot_scope" => ("pilotTitle", r#"{"pilotTitle":"…"}"#),
+        "pilot_scope" => ("pilotTitle", r#"{"pilotTitle":"…","processId":"…"}"#),
         "pilot_approval" => (
             "decisions",
             r#"{"pilotBuildArtifactId":"…","pilotReviewDecisionId":"…","feedbackDecisionIds":[],"feedbackMessageSeqs":[],"decisions":[]}"#,
@@ -2719,6 +3003,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
     models_with_open_errors: usize,
     settled: &mut bool,
     reconcile_reads: &mut usize,
+    single_call: bool,
 ) -> Result<String, String> {
     let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
     let text = |key: &str| {
@@ -2792,6 +3077,19 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     store.artifact_by_name(run_id, need("name")?).map_err(err)?
             {
                 content.insert_str(0, &earlier);
+            }
+            if context::pilot_approved(store, run_id)
+                && let Some(pilot) = view
+                    .plan_items
+                    .iter()
+                    .find(|i| i.id == "pilot_build")
+                    .and_then(|i| i.artifact_id.as_deref())
+                && store
+                    .artifact(run_id, pilot)
+                    .map_err(err)?
+                    .is_some_and(|(found, _, _)| found.name == need("name").unwrap_or_default())
+            {
+                return Err(PILOT_LOCKED.into());
             }
             if context::pilot_approved(store, run_id)
                 && let Some(register) = view
@@ -2933,46 +3231,31 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             }
             context::seed_work(store, &view);
             let shown = |item: &super::store::WorkItem| json!({"id": item.id, "name": item.name, "level": item.kind, "kind": item.form, "parent": item.parent, "band": item.band, "status": item.status, "modelId": item.model_id});
-            let changed = |what: &str,
-                           item: &super::store::WorkItem,
-                           items: &[super::store::WorkItem]| {
-                let _ = store.activity(run_id, epoch, "item.changed", &format!("{} {} ({}, {})", if what == "finished" { "Klar:" } else { "Arbetspost:" }, item.name, item.form_name(), item.kind), json!({"action": what, "itemId": item.id, "level": item.kind, "kind": item.form, "status": item.status,
-                    "done": items.iter().filter(|i| i.status == "done").count(), "total": items.len()}));
+            use super::store::WorkAction;
+            let action=match need("action")? {
+                "list" => return Ok(json!({"workItems": store.work_items(run_id).map_err(err)?.iter().map(shown).collect::<Vec<_>>()}).to_string()),
+                "next" => WorkAction::Next(text("itemId")),
+                "finish" => WorkAction::Finish{model:need("modelId")?,explanation:text("warningsExplanation"),advance:single_call && mode != Mode::Reconcile},
+                other => return Err(format!("\"{other}\" is not an action; use next, finish or list")),
             };
-            match need("action")? {
-                "list" => Ok(json!({"workItems": store.work_items(run_id).map_err(err)?.iter().map(shown).collect::<Vec<_>>()}).to_string()),
-                "next" => {
-                    let was_active = store.active_work_item(run_id).map_err(err)?.map(|item| item.id);
-                    match store.start_work_item(run_id, text("itemId")).map_err(err)? {
-                        Some(item) => {
-                            let restart = was_active.as_deref() != Some(item.id.as_str());
-                            if restart {
-                                changed("started", &item, &store.work_items(run_id).map_err(err)?);
-                            }
-                            Ok(json!({"active": shown(&item), "contextRestart": restart}).to_string())
-                        }
-                        None => {
-                            let _ = register_build_evidence(store, run_id, epoch);
-                            Ok(json!({"status": "all_items_done", "note": "Every item on the work list is done. Continue with consolidation and the checks of the plan. JAIne has registered the build evidence, and the review evidence when no model has errors."}).to_string())
-                        }
-                    }
-                }
-                "finish" => {
-                    let active = store.active_work_item(run_id).map_err(err)?.ok_or("no item is active")?;
-                    let model = need("modelId")?;
-                    store.work_model_ready(run_id, model).map_err(err)?;
-                    store.work_review_kind_ok(run_id, &active, model).map_err(err)?;
-                    let warnings = store.model_review_counts(run_id).map_err(err)?.unwrap_or_default().iter().find(|(id, _, _)| id == model).map_or(0, |(_, _, w)| *w);
-                    if warnings > 0 && text("warningsExplanation").is_none_or(|t| t.trim().len() < 20) {
-                        return Err(format!("the review of model {model} has {warnings} warning(s). Fix each one, or finish again with warningsExplanation that says per warning why it stays."));
-                    }
-                    let done = store.finish_work_item(run_id, &active.id, model).map_err(err)?;
-                    changed("finished", &done, &store.work_items(run_id).map_err(err)?);
-                    let _ = register_build_evidence(store, run_id, epoch);
-                    Ok(json!({"finished": shown(&done), "note": "Call ims_work_item next for the following item."}).to_string())
-                }
-                other => Err(format!("\"{other}\" is not an action; use next, finish or list")),
+            let change = store.change_work_item(run_id, epoch, action).map_err(err)?;
+            let mut result = json!({});
+            if let Some(done) = &change.finished {
+                result["finished"] = shown(done);
             }
+            if let Some(active) = &change.active {
+                result["active"] = shown(active);
+                result["contextRestart"] = json!(change.restart);
+            } else if change.remaining {
+                result["note"] = json!("Call ims_work_item next for the following item.");
+            } else {
+                result["status"] = json!("all_items_done");
+                result["note"] = json!(
+                    "Every item on the work list is done. Continue with consolidation and the checks of the plan."
+                );
+                let _ = register_build_evidence(store, run_id, epoch);
+            }
+            Ok(result.to_string())
         }
         "ims_information_need" => {
             let action = need("action")?;
@@ -3068,6 +3351,18 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_record_plan_item" => {
             let item = need("itemId")?;
             let artifact_id = need("artifactId")?;
+            if item == "pilot_build" && context::pilot_approved(store, run_id) {
+                let current = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+                let recorded = current
+                    .plan_items
+                    .iter()
+                    .find(|i| i.id == "pilot_build")
+                    .and_then(|i| i.artifact_id.as_deref());
+                if recorded == Some(artifact_id) {
+                    return Ok(json!({"ok": true, "note": "pilot_build is recorded as approved already; nothing to do."}).to_string());
+                }
+                return Err(PILOT_LOCKED.into());
+            }
             if item == "register"
                 && store
                     .view(run_id)
@@ -3153,6 +3448,32 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     &view.source_manifest_id,
                     &refs,
                 )?;
+                // The names go into every model, so they are checked here, before any is used.
+                if !context::pilot_approved(store, run_id) {
+                    let decided = store.decided_languages(run_id).map_err(err)?;
+                    let language = register_language(&value, &decided)?;
+                    if let Some(problem) =
+                        register_name_problems(d.backend, processes, &language, d.call_timeout)
+                            .await?
+                    {
+                        return Err(problem);
+                    }
+                }
+            }
+            let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+            if item == "pilot_scope" && view.instruction_version == "ims-plan-v3" {
+                let (_, content, _) = store
+                    .artifact(run_id, artifact_id)
+                    .map_err(err)?
+                    .ok_or("no such artifact")?;
+                let scope: Value = serde_json::from_str(&content).map_err(
+                    |_| "pilot_scope must be JSON like {\"pilotTitle\":\"…\",\"processId\":\"…\"}",
+                )?;
+                let register = context::register_entries(store, &view)
+                    .ok_or("record the register before the pilot_scope")?;
+                if let Some(problem) = pilot_process_problem(&scope, &register) {
+                    return Err(problem);
+                }
             }
             // The build and review evidence of a finished work list is JAIne's. A record the agent
             // writes by hand has replaced it before, with other field names, and every such
@@ -3167,10 +3488,21 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             {
                 let items = store.work_items(run_id).map_err(err)?;
                 if !items.is_empty() && items.iter().all(|i| i.status == "done") {
+                    let exceptions = if item == "review" {
+                        let (_, content, _) = store
+                            .artifact(run_id, artifact_id)
+                            .map_err(err)?
+                            .ok_or("no such artifact")?;
+                        agent_navigation_exceptions(&content)?
+                    } else {
+                        Vec::new()
+                    };
                     // Only when JAIne could write it itself; otherwise the agent is told what is missing.
-                    if let Err(reason) = register_build_evidence(store, run_id, epoch) {
+                    if let Err(reason) =
+                        register_build_evidence_with(store, run_id, epoch, &exceptions)
+                    {
                         return Err(format!(
-                            "JAIne writes the {item} evidence itself from the work list once the pilot evidence is current, and cannot yet: {reason}. Record pilot_build and pilot_approval again with ims_record_plan_item (their saved artifacts), then JAIne records {item}. Do not save {item} yourself."
+                            "JAIne writes the {item} evidence itself from the work list and cannot yet: {reason}. Do not save {item} yourself."
                         ));
                     }
                     let clean = store
@@ -3180,7 +3512,15 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                             !c.is_empty() && c.iter().all(|(_, errors, _)| *errors == 0)
                         });
                     if item == "build" || clean {
-                        return Ok(json!({"ok": true, "note": format!("JAIne records the {item} evidence itself from the work list and the stored reviews, and has made it current. What you saved for it is not used; do not record it again.")}).to_string());
+                        let kept = if exceptions.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " It holds the {} navigation exception(s) you gave.",
+                                exceptions.len()
+                            )
+                        };
+                        return Ok(json!({"ok": true, "note": format!("JAIne records the {item} evidence itself from the work list and the stored reviews, and has made it current.{kept} The rest of what you saved for it is not used; do not record it again.")}).to_string());
                     }
                 }
             }
@@ -3380,6 +3720,24 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             if view.instruction_version == "ims-plan-v3" && needed && languages.is_empty() {
                 return Err("state every repository language in `languages`, the default first, for example [\"sv_SE\", \"en_US\"]".into());
             }
+            // The register's names were checked in its language, which has to be the default one.
+            if view.instruction_version == "ims-plan-v3"
+                && purpose == Some("preparation_review")
+                && let Some(first) = languages.first()
+                && let Some(register) = context::register_value(store, &view)
+            {
+                let stated = register["language"].as_str().unwrap_or_default();
+                if !super::languages::same_language(first, stated) {
+                    return Err(format!(
+                        "the register's process names are checked in {}, but the default language is {first}. Write every process name in {first}, set \"language\": \"{first}\" in the register, save and record it again, then ask for the decision.",
+                        if stated.is_empty() {
+                            "no language"
+                        } else {
+                            stated
+                        }
+                    ));
+                }
+            }
             // The target named here, or the one the run already has, is checked before the user is asked.
             if !creates
                 && let Some(target) = request
@@ -3436,10 +3794,29 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                         .map(|r| r.id.clone())
                         .collect::<Vec<_>>()
                 };
-                let _ = store.activity(run_id, epoch, "readiness.checked", "Beslutsförutsättningar kontrollerade", json!({
+                let _ = store.activity(run_id, epoch, "readiness.checked", "Beslutsunderlag kontrollerat", json!({
                     "purpose": purpose, "ready": requirements.iter().all(|r| r.status == "satisfied"),
                     "satisfied": ids("satisfied"), "missing": ids("missing"), "stale": ids("stale")}));
-                for artifact in store.decision_evidence(run_id, purpose).map_err(err)? {
+                let evidence = store.decision_evidence(run_id, purpose).map_err(|e| {
+                    let mut why = e.to_string();
+                    // Everything the delivery lacks is said at once, not one refusal at a time.
+                    if purpose == "delivery_review" {
+                        let checks = store.delivery_missing(run_id);
+                        if !checks.is_empty() {
+                            let list: Vec<String> = checks
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| format!("({}) {c}", i + 1))
+                                .collect();
+                            why.push_str(&format!(
+                                ". Also missing before delivery, after the last write: {}",
+                                list.join("; ")
+                            ));
+                        }
+                    }
+                    why
+                })?;
+                for artifact in evidence {
                     if !request.evidence.contains(&artifact) {
                         request.evidence.push(artifact);
                     }
@@ -3564,7 +3941,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             }
             let mut summary = need("summary")?.to_owned();
             if !findings.is_empty() {
-                summary.push_str("\nKvarstående granskningsfynd:\n- ");
+                summary.push_str("\nKvarstående fynd:\n- ");
                 summary.push_str(&findings.join("\n- "));
             }
             store.complete(run_id, epoch, &summary).map_err(err)?;
@@ -3572,6 +3949,9 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             Ok(json!({"ok": true}).to_string())
         }
         "ims_block" => {
+            if let Some(refusal) = store.block_refusal(run_id) {
+                return Err(refusal);
+            }
             store
                 .block(run_id, epoch, need("reason")?, json!({}))
                 .map_err(err)?;
@@ -3779,24 +4159,22 @@ impl super::engine::AgentFactory for ProviderAgent {
             };
             let Some(registered) = crate::provider::registered_provider(&view.agent.provider)
             else {
-                return block("Den valda modellleverantören finns inte.");
+                return block("Leverantören finns inte.");
             };
             if !registered.enabled(&config) {
-                return block("Den valda modellleverantören är inte aktiverad.");
+                return block("Leverantören är inte aktiv.");
             }
             let client = match registered.model_client(&config, &view.agent.model, None, false) {
                 Ok(client) => client
                     .with_thinking(view.agent.reasoning_effort.as_deref())
                     .with_max_output(budget::REPLY_TOKENS),
-                Err(error) => return block(&format!("Modellklienten kunde inte startas: {error}")),
+                Err(error) => return block(&format!("AI-modellen kunde inte anslutas: {error}")),
             };
             let (Some(shared), Some(command)) = (
                 config.modelm8_process.clone(),
                 config.modelm8_command.clone(),
             ) else {
-                return block(
-                    "IMS-körningar kräver modelM8 via stdio; den anslutningen finns inte.",
-                );
+                return block("modelM8 är inte igång. Starta om JAIne.");
             };
             let writer = if view.mandate.is_some()
                 || matches!(store.pending_provision(&run_id), Ok(Some(_)))
@@ -3809,9 +4187,7 @@ impl super::engine::AgentFactory for ProviderAgent {
                 match started {
                     Ok(manager) => Some(Arc::new(manager)),
                     Err(error) => {
-                        return block(&format!(
-                            "Körningens modelM8-process kunde inte startas: {error}"
-                        ));
+                        return block(&format!("modelM8 kunde inte starta: {error}"));
                     }
                 }
             } else {
@@ -3864,6 +4240,13 @@ impl super::engine::AgentFactory for ProviderAgent {
                         .iter()
                         .any(|tool| tool["function"]["name"] == "run_ims_document_smoke")
                 });
+                // The register's names are checked by modelM8 while the register can change.
+                let names_checked = context::pilot_approved(&store, &view.run_id)
+                    || catalogue.as_array().is_some_and(|tools| {
+                        tools
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "check_titles")
+                    });
                 // Without an index these are the topics an older modelM8 has.
                 let wanted = match &method.index {
                     Some(index) => index.methods.clone(),
@@ -3894,21 +4277,31 @@ impl super::engine::AgentFactory for ProviderAgent {
                 }
                 if !job.cancel.is_cancelled()
                     && (analysis_method_missing
+                        || !names_checked
                         || (view.mandate.is_some()
                             && (!scoped_documents || !smoke_tool || !missing.is_empty())))
                 {
                     if let Some(writer) = &writer {
                         let _ = writer.close().await;
                     }
+                    let mut lacking: Vec<&str> = missing.iter().map(|part| part.as_ref()).collect();
+                    if !scoped_documents {
+                        lacking.push("dokumentlänkning");
+                    }
+                    if !smoke_tool {
+                        lacking.push("dokumenttest");
+                    }
+                    if !names_checked {
+                        lacking.push("namnkontroll");
+                    }
                     return block(&format!(
-                        "Den installerade modelM8-versionen saknar metod eller verktyg för IMS. Saknade metoddelar: {}. Dokumentkopplingsverktyg tillgängligt: {}. Dokumentröktest tillgängligt: {}. Uppdatera modelM8 och fortsätt körningen.",
-                        missing.join(", "),
-                        scoped_documents,
-                        smoke_tool
+                        "modelM8 saknar delar för IMS: {}. Uppdatera JAIne.",
+                        lacking.join(", ")
                     ));
                 }
                 if !missing.is_empty() || !scoped_documents || !smoke_tool {
-                    method.note = Some("Den installerade modelM8-versionen saknar delar av IMS-metoden; modellskrivning kräver en version som tillhandahåller dem.".into());
+                    method.note =
+                        Some("modelM8 saknar delar av IMS-metoden. Uppdatera JAIne.".into());
                 }
             }
             if job.cancel.is_cancelled() {
@@ -3953,5 +4346,145 @@ mod round_limit_tests {
         assert!(!limit.reached(2 * MAX_ROUNDS - 1, 3));
         assert!(limit.reached(2 * MAX_ROUNDS, 2), "redoing is no progress");
         assert!(limit.reached(2 * MAX_ROUNDS, 3));
+    }
+}
+
+#[cfg(test)]
+mod register_name_tests {
+    use super::super::gate::BackendError;
+    use super::*;
+
+    /// modelM8's check_titles as it answers, or a reply without issues.
+    struct Titles(Option<Value>, std::sync::Mutex<Vec<Value>>);
+
+    impl Backend for Titles {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, BackendError> {
+            assert_eq!(tool, "check_titles");
+            self.1.lock().unwrap().push(args);
+            Ok(self.0.clone().unwrap_or_else(|| json!({"ok": true})))
+        }
+    }
+
+    fn register() -> Vec<Value> {
+        vec![
+            json!({"id": "L0", "level": "L0", "name": "Ledningssystem"}),
+            json!({"id": "S", "level": "L1", "name": "Sales"}),
+            json!({"id": "LG", "level": "L2", "name": "Lead Generation"}),
+        ]
+    }
+
+    #[test]
+    fn the_names_are_in_the_default_language_stated_or_decided() {
+        let decided = vec!["sv_SE".to_owned(), "en_GB".to_owned()];
+        assert_eq!(register_language(&json!({}), &decided).unwrap(), "sv_SE");
+        assert_eq!(
+            register_language(&json!({"language": "Svenska"}), &decided).unwrap(),
+            "sv_SE"
+        );
+        let other = register_language(&json!({"language": "en_GB"}), &decided).unwrap_err();
+        assert!(other.contains("sv_SE"), "{other}");
+        assert_eq!(
+            register_language(&json!({"language": "sv_SE"}), &[]).unwrap(),
+            "sv_SE"
+        );
+        assert!(
+            register_language(&json!({}), &[])
+                .unwrap_err()
+                .contains("\"language\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_broken_name_is_named_and_the_register_is_refused() {
+        let backend = Titles(
+            Some(json!({"ok": false, "checked": 3, "issues": [
+                {"title": "Sales", "objectType": "process", "rule": "title-verb-form", "hint": "Börja med ett verb i infinitiv."},
+                {"title": "Lead Generation", "objectType": "process", "rule": "title-language", "hint": "Skriv på svenska."},
+                {"title": "Sales", "objectType": "process", "rule": "title-length", "hint": "Verb i infinitiv och substantiv."}
+            ]})),
+            Default::default(),
+        );
+        let problem =
+            register_name_problems(&backend, &register(), "sv_SE", Duration::from_secs(1))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(problem.contains("2 process name(s)"), "{problem}");
+        assert!(
+            problem.contains("- \"Sales\": title-verb-form: Börja med ett verb i infinitiv. title-length: Verb i infinitiv och substantiv."),
+            "{problem}"
+        );
+        assert!(
+            problem.contains("- \"Lead Generation\": title-language: Skriv på svenska."),
+            "{problem}"
+        );
+        let sent = backend.1.lock().unwrap()[0].clone();
+        assert_eq!(sent["language"], "sv_SE");
+        assert_eq!(
+            sent["titles"][0]["objectType"], "processMap",
+            "the main map's name is no process name"
+        );
+        assert_eq!(
+            sent["titles"][2],
+            json!({"title": "Lead Generation", "objectType": "process"})
+        );
+    }
+
+    #[tokio::test]
+    async fn good_names_pass_and_an_unclear_answer_does_not() {
+        let fine = Titles(
+            Some(json!({"ok": true, "checked": 3, "issues": []})),
+            Default::default(),
+        );
+        assert_eq!(
+            register_name_problems(&fine, &register(), "sv_SE", Duration::from_secs(1)).await,
+            Ok(None)
+        );
+        let unclear = Titles(None, Default::default());
+        let error = register_name_problems(&unclear, &register(), "sv_SE", Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(error.contains("could not check"), "{error}");
+    }
+
+    #[test]
+    fn the_pilot_choice_names_a_process_of_the_register() {
+        let register = register();
+        assert_eq!(
+            pilot_process_problem(
+                &json!({"pilotTitle": "Lead Generation", "processId": "LG"}),
+                &register
+            ),
+            None
+        );
+        let named =
+            pilot_process_problem(&json!({"pilotTitle": "lead generation "}), &register).unwrap();
+        assert!(named.contains("\"processId\": \"LG\""), "{named}");
+        let unknown =
+            pilot_process_problem(&json!({"pilotTitle": "Annat", "processId": "X"}), &register)
+                .unwrap();
+        assert!(unknown.contains("one of the register's ids"), "{unknown}");
+        // A pilot choice recorded before the id was required still finds its process.
+        assert_eq!(
+            context::pilot_process(&json!({"pilotTitle": "Lead Generation"}), &register).as_deref(),
+            Some("LG")
+        );
+        assert_eq!(
+            context::pilot_process(
+                &json!({"pilotTitle": "Lead Generation", "processId": "X"}),
+                &register
+            )
+            .as_deref(),
+            Some("LG")
+        );
+        let twice = [
+            register.clone(),
+            vec![json!({"id": "LG2", "level": "L2", "name": "Lead generation"})],
+        ]
+        .concat();
+        assert_eq!(
+            context::pilot_process(&json!({"pilotTitle": "Lead Generation"}), &twice),
+            None
+        );
     }
 }

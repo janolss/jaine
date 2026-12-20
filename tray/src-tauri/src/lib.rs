@@ -194,7 +194,7 @@ fn endpoint(state: &App) -> Result<Endpoint, String> {
     state
         .agent
         .endpoint()
-        .ok_or_else(|| "Agenten är inte igång än".to_string())
+        .ok_or_else(|| "JAIne startar.".to_string())
 }
 
 /// JAIne has an icon in the Dock or taskbar only while the settings window is open; otherwise it
@@ -333,9 +333,9 @@ async fn open_log(app: AppHandle, state: tauri::State<'_, Arc<App>>) -> Result<(
     let path = tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.debug_log_path())
         .await
         .map_err(|error| error.to_string())??
-        .ok_or("Det finns ingen loggfil än. Slå på debugloggning först.")?;
+        .ok_or("Ingen logg än. Slå på debugloggning.")?;
     if !std::path::Path::new(&path).is_file() {
-        return Err("Loggfilen finns inte än. Den skapas när agenten har gjort något med debugloggningen på.".into());
+        return Err("Loggen är tom.".into());
     }
     app.opener()
         .open_path(path, None::<&str>)
@@ -437,9 +437,9 @@ pub fn run() {
             // thing, and a black icon would vanish on a dark taskbar, so the colour icon
             // of the app is used.
             #[cfg(target_os = "macos")]
-            let builder = builder.icon_templated(tauri::image::Image::from_bytes(
-                include_bytes!("../icons/tray.png"),
-            )?);
+            let builder = builder.icon_templated(tauri::image::Image::from_bytes(include_bytes!(
+                "../icons/tray.png"
+            ))?);
             #[cfg(not(target_os = "macos"))]
             let builder = builder.icon(tauri::image::Image::from_bytes(include_bytes!(
                 "../icons/32x32.png"
@@ -461,13 +461,17 @@ pub fn run() {
                             let app = app.clone();
                             std::thread::spawn(move || {
                                 let text = match plugin::install(&jar, &ext) {
-                                    Ok(target) => format!(
-                                        "Pluginet kopierades till {}. Modeling Tool läser in det inom några sekunder.",
-                                        target.display()
-                                    ),
+                                    Ok(target) => {
+                                        format!("Pluginet kopierades till {}.", target.display())
+                                    }
                                     Err(error) => error,
                                 };
-                                let _ = app.notification().builder().title("JAIne").body(text).show();
+                                let _ = app
+                                    .notification()
+                                    .builder()
+                                    .title("JAIne")
+                                    .body(text)
+                                    .show();
                             });
                         }
                     }
@@ -500,12 +504,16 @@ pub fn run() {
                         hide_settings(&handle);
                     }
                     // Minimizing would leave an icon behind; it goes to the tray like closing does.
-                    WindowEvent::Resized(_) if watched.is_minimized().unwrap_or(false) => hide_settings(&handle),
+                    WindowEvent::Resized(_) if watched.is_minimized().unwrap_or(false) => {
+                        hide_settings(&handle)
+                    }
                     _ => {}
                 });
                 // Until the settings are opened, JAIne is in the tray only.
                 #[cfg(target_os = "macos")]
-                let _ = app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory);
+                let _ = app
+                    .handle()
+                    .set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
 
             // Ctrl-C, `kill` and a closed terminal end the agent too. Windows has no

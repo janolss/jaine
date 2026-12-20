@@ -14,13 +14,14 @@ use super::*;
 
 mod approval;
 mod coverage;
+mod decision_text;
 mod reads;
 mod reviews;
 mod schema;
 use reads::{load, view};
 use schema::{SCHEMA, migrate};
 mod work;
-pub(crate) use work::WorkItem;
+pub(crate) use work::{WorkAction, WorkItem};
 
 pub(crate) const DB_NAME: &str = "ims-runs.sqlite3";
 
@@ -400,7 +401,7 @@ impl Store {
                 row.event_seq += 1;
                 tx.execute(
                     "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,'model.changed','info',?4,?5)",
-                    params![run_id, row.event_seq, now_ms(), "Modellen ändrades", json!({"from": row.agent.model, "to": model, "by": "user"}).to_string()],
+                    params![run_id, row.event_seq, now_ms(), "AI-modellen byttes", json!({"from": row.agent.model, "to": model, "by": "user"}).to_string()],
                 )?;
                 row.agent.model = model;
             }
@@ -437,7 +438,19 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
+    /// Why the run may not be blocked: the delivery checks list something the model can still do itself.
+    pub(crate) fn block_refusal(&self, run_id: &str) -> Option<String> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.instruction_version != "ims-plan-v3" {
+                return Ok(None);
+            }
+            let missing = missing_delivery_checks(tx, &row)?;
+            Ok((!missing.is_empty()).then(|| format!("Do not block the run: this is still yours to do. {}. Do it, then ask for the delivery decision with ims_request_decision. Block only for an obstacle you cannot remove, such as a backend that does not answer.", missing.join("; "))))
+        })
+        .unwrap_or(None)
+    }
+
     pub(crate) fn delivery_missing(&self, run_id: &str) -> Vec<String> {
         self.tx(|tx| {
             let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
@@ -772,7 +785,7 @@ impl Store {
             commit_row(
                 tx,
                 &mut row,
-                vec![ev("run.created", Level::Info, "Körningen skapades", json!({}))],
+                vec![ev("run.created", Level::Info, "Körningen startades", json!({}))],
             )?;
             Ok((view(tx, &row)?, true))
         })
@@ -852,7 +865,7 @@ impl Store {
                     vec![ev(
                         "fork.created",
                         Level::Info,
-                        "En ny gren skapades från kontrollpunkten",
+                        "Omgjord från tidigare punkt",
                         json!({"forkedRunId": id, "checkpointId": command.checkpoint_id}),
                     )]
                 }
@@ -992,8 +1005,8 @@ impl Store {
         run_id: &str,
         epoch: i64,
         repository_id: &str,
-    ) -> Result<(), StoreError> {
-        self.owned(
+    ) -> Result<Option<String>, StoreError> {
+        let (pilot, _) = self.owned(
             run_id,
             epoch,
             &[RunState::Running, RunState::Reconciling],
@@ -1005,18 +1018,26 @@ impl Store {
                 )?;
                 row.repository_id = Some(repository_id.to_owned());
                 tx.execute("DELETE FROM provisions WHERE run_id=?1", [&row.run_id])?;
-                Ok((
-                    (),
-                    vec![ev(
-                        "repository.created",
-                        Level::Success,
-                        "Målrepot skapades och bands till körningen",
-                        json!({"repositoryId": repository_id}),
-                    )],
-                ))
+                let mut events = vec![ev(
+                    "repository.created",
+                    Level::Success,
+                    "Repot skapades",
+                    json!({"repositoryId": repository_id}),
+                )];
+                let preparation =
+                    if row.instruction_version == "ims-plan-v3" && row.mandate.is_none() {
+                        pilot_from_preparation(tx, row)?
+                    } else {
+                        None
+                    };
+                let pilot = preparation.as_ref().and_then(|p| p.pilot_title.clone());
+                if let Some(preparation) = &preparation {
+                    grant_pilot(tx, row, preparation, repository_id, &mut events)?;
+                }
+                Ok((pilot, events))
             },
         )?;
-        Ok(())
+        Ok(pilot)
     }
 
     /// Tools loaded beyond a phase's own, in the order they were loaded.
@@ -1649,7 +1670,11 @@ impl Store {
             if !decided.is_empty() && !request.languages.is_empty() && !super::languages::same(&decided, &request.languages) {
                 return Err(StoreError::Invalid(format!("the languages of this run are decided and cannot change: {}", decided.join(", "))));
             }
-            let previous_repository_id = row.repository_id.clone().filter(|old| Some(old) != request.repository_id.as_ref());
+            // Only a decision that names another target, or asks for a new one, changes the
+            // repository; one that names none stays in the run's own.
+            let previous_repository_id = row.repository_id.clone().filter(|old| {
+                request.new_repository.is_some() || request.repository_id.as_ref().is_some_and(|new| new != old)
+            });
             let previous_repository_name = if previous_repository_id.is_some() {
                 row.mandate.as_ref().and_then(|mandate| {
                     tx.query_row("SELECT request FROM decisions WHERE decision_id=?1", [&mandate.decision_id], |r| r.get::<_, String>(0))
@@ -1659,14 +1684,34 @@ impl Store {
             } else { None };
             // Some models write the two characters \n instead of a line break.
             let mut summary = clip(request.summary.replace("\\n", "\n").trim(), 3000);
+            // The question and what yes and no do are JAIne's for the plan's own decisions:
+            // the agent writes the sections under them.
+            let standard = match purpose {
+                Some(p) if row.instruction_version == "ims-plan-v3" && request.options.is_empty() => {
+                    let pilot = if matches!(p, "pilot_write" | "pilot_review") || (p == "preparation_review" && grants_pilot(row, request)) { pilot_title(tx, row).ok() } else { None };
+                    decision_text::standard(p, pilot.as_deref(), request.new_repository.as_ref().map(|new| new.name.as_str()))
+                }
+                _ => None,
+            };
+            if standard.is_some() {
+                summary = decision_text::sections(&summary);
+            }
             if purpose==Some("preparation_review") && let Some(c)=coverage::report(tx,run_id)? {
                 summary=format!("{}\n\n{}",c.details(),summary);
+            }
+            if let Some(standard) = &standard {
+                summary = if summary.trim().is_empty() { standard.lead.clone() } else { format!("{}\n\n{}", standard.lead, summary.trim()) };
             }
             if matches!(purpose, Some("pilot_review" | "delivery_review")) {
                 let unchanged = unchanged_titles(tx, row)?;
                 if !unchanged.is_empty() {
-                    summary.push_str(&format!("\n\nLika på alla språk enligt agenten (egennamn – kontrollera): {}", clip(&unchanged.join(", "), 900)));
+                    summary.push_str(&format!("\n\nLika på alla språk (namn, kontrollera): {}", clip(&unchanged.join(", "), 900)));
                 }
+            }
+            if kind_change.is_none() && purpose.is_none() && request.classes.is_empty() && request.new_repository.is_none()
+                && let Some(refusal) = work::unsent_kind_change(tx, &row.run_id, request)?
+            {
+                return Err(StoreError::Invalid(refusal));
             }
             if let Some(change) = kind_change {
                 if purpose.is_some() || !request.classes.is_empty() || request.repository_id.is_some() || request.new_repository.is_some() {
@@ -1684,8 +1729,9 @@ impl Store {
                 decision_id: Uuid::new_v4().to_string(),
                 purpose: purpose.map(str::to_owned),
                 languages: if decided.is_empty() { request.languages.clone() } else { decided },
-                pilot_title: if purpose == Some("pilot_write") { Some(pilot_title(tx, row)?) } else { None },
-                title: clip(request.title.trim(), 200),
+                pilot_title: if purpose == Some("pilot_write") || (purpose == Some("preparation_review") && row.instruction_version == "ims-plan-v3" && grants_pilot(row, request)) { Some(pilot_title(tx, row)?) } else { None },
+                grants_build: (purpose == Some("pilot_review") && row.instruction_version == "ims-plan-v3" && row.repository_id.is_some()).then_some(true),
+                title: standard.as_ref().map_or_else(|| clip(request.title.trim(), 200), |standard| standard.title.to_owned()),
                 summary,
                 options: request.options.iter().take(4).map(|option| super::DecisionOption { label: clip(option.label.trim(), 120), consequence: clip(option.consequence.trim(), 300) }).collect(),
                 evidence: request.evidence.iter().take(50).map(|e| clip(e, 200)).collect(),
@@ -1705,6 +1751,15 @@ impl Store {
                 new_repository: request.new_repository.clone(),
                 requested_at: now_ms(),
             };
+            // The user asked for changes: the same question again cannot be the answer.
+            if let Some((previous, note)) = changes_requested_last(tx, &row.run_id)?
+                && previous.same_question(&decision)
+            {
+                return Err(StoreError::Invalid(format!(
+                    "the user asked for changes to this decision, and this asks the same again unchanged. The user's answer: {}. Do what it says instead of asking the same question.",
+                    clip(note.trim(), 600)
+                )));
+            }
             tx.execute(
                 "INSERT INTO decisions (decision_id, run_id, request, evidence_revision, status, requested_at)
                  VALUES (?1,?2,?3,?4,'pending',?5)",
@@ -1885,10 +1940,34 @@ impl Store {
                 .filter_map(|r| r.artifact)
                 .collect());
         }
-        Err(StoreError::Invalid(format!(
-            "current evidence is required for {}: save an artifact for each and record it with ims_record_plan_item",
-            missing.join(", ")
-        )))
+        // The build and review evidence of a work list are JAIne's: asking the agent to save them
+        // sent it the wrong way.
+        let worklist = self.work_items(run_id).is_ok_and(|items| !items.is_empty());
+        let (own, agent): (Vec<&Requirement>, Vec<&Requirement>) = requirements
+            .iter()
+            .filter(|r| r.status != "satisfied")
+            .partition(|r| worklist && matches!(r.id.as_str(), "build" | "review"));
+        let describe = |r: &Requirement| {
+            if r.status == "stale" {
+                format!("{} (its artifact has a newer version)", r.id)
+            } else {
+                format!("{} (not recorded)", r.id)
+            }
+        };
+        let mut parts = Vec::new();
+        if !agent.is_empty() {
+            parts.push(format!(
+                "current evidence is required for {}: save an artifact for each and record it with ims_record_plan_item",
+                agent.iter().map(|r| describe(r)).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !own.is_empty() {
+            parts.push(format!(
+                "JAIne writes the {} evidence itself from the work list and the stored reviews once every work item is done and no model has review errors; do not save it yourself. Finish the work list and fix the review errors (a model with errors that stay: save review yourself and explain each)",
+                own.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(" and ")
+            ));
+        }
+        Err(StoreError::Invalid(parts.join(". ")))
     }
 
     /// Records evidence JAIne has verified itself, under the plan item it belongs to. The same
@@ -1971,7 +2050,7 @@ impl Store {
                     vec![ev(
                         "repository.bound",
                         Level::Info,
-                        "Målrepot reserverades",
+                        "Repot valt",
                         json!({"repositoryId": repository_id}),
                     )],
                 ))
@@ -2107,10 +2186,17 @@ impl Store {
                     .filter(|item| item.status != "done")
                     .map(|item| item.id).collect();
                 if !outstanding.is_empty() {
-                    return Err(StoreError::Invalid(format!("IMS plan items need current evidence: {}", outstanding.join(", "))));
+                    let mut reason = format!("IMS plan items need current evidence: {}", outstanding.join(", "));
+                    if row.instruction_version == "ims-plan-v3" {
+                        let missing = missing_delivery_checks(tx, row)?;
+                        if !missing.is_empty() {
+                            reason.push_str(&format!(". Still missing: {}", missing.join("; ")));
+                        }
+                    }
+                    return Err(StoreError::Invalid(reason));
                 }
                 if row.instruction_version == "ims-plan-v3" {
-                    let stale: Vec<&str> = [("pilot_review", "pilot_build", "pilot"), ("delivery_review", "delivery", "delivery")].into_iter()
+                    let stale: Vec<&str> = [("delivery_review", "delivery", "delivery")].into_iter()
                         .filter_map(|(purpose, item, name)| (!approved_evidence(tx, row, purpose, item).unwrap_or(false)).then_some(name)).collect();
                     if !stale.is_empty() {
                         return Err(StoreError::Invalid(format!(
@@ -2183,7 +2269,12 @@ impl Store {
                 return Err(StoreError::Invalid(format!("each plan item needs its own evidence artifact: '{name}' is already the evidence for {other}. Save another artifact for {item_id}")));
             }
             tx.execute("INSERT INTO plan_evidence(run_id, item_id, artifact_id) VALUES (?1, ?2, ?3) ON CONFLICT(run_id, item_id) DO UPDATE SET artifact_id = excluded.artifact_id", params![row.run_id, item_id, artifact_id])?;
-            Ok(((), vec![ev("plan.evidence", Level::Info, format!("Underlag registrerat för {item_id}"), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))]))
+            let mut events = vec![ev("plan.evidence", Level::Info, format!("Underlag sparat: {}", plan_item_label(item_id)), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))];
+            // The documented pilot decisions are what the approved pilot still waited for.
+            if item_id == "pilot_approval" {
+                grant_build(tx, row, &mut events)?;
+            }
+            Ok(((), events))
         }).map(|(_, view)| view)
     }
 
@@ -2201,12 +2292,8 @@ impl Store {
             epoch,
             &[RunState::Running, RunState::Reconciling],
             |tx, row| {
-                let mut events = close_inference(
-                    tx,
-                    row,
-                    "unknown",
-                    "Modellanropets slutläge kunde inte bekräftas.",
-                )?;
+                let mut events =
+                    close_inference(tx, row, "unknown", "Oklart hur AI-anropet slutade.")?;
                 row.state = RunState::Blocked;
                 events.push(ev(
                     "run.failed",
@@ -2236,7 +2323,7 @@ impl Store {
                 vec![ev(
                     "reconcile.done",
                     Level::Info,
-                    "Tidigare skrivningar är avstämda",
+                    "Ändringar kontrollerade",
                     json!({}),
                 )],
             ))
@@ -2301,11 +2388,10 @@ impl Store {
             {
                 return Ok(Err(Refusal::Policy("only a model this run created can have things removed from it".into())));
             }
-            if row.instruction_version == "ims-plan-v3" {
-                if let Err(reason) = validate_write_scope(tx, &row, &mandate, intent) {
-                    return Ok(Err(Refusal::Policy(reason)));
-                }
-                invalidate_pilot_for_write(tx, &row, &mandate, intent)?;
+            if row.instruction_version == "ims-plan-v3"
+                && let Err(reason) = validate_write_scope(tx, &row, &mandate, intent)
+            {
+                return Ok(Err(Refusal::Policy(reason)));
             }
             let seq: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM operations WHERE run_id = ?1",
@@ -2319,7 +2405,12 @@ impl Store {
                     tx.execute("UPDATE pilot_scope SET create_op=?2 WHERE run_id=?1", params![run_id, op_id])?;
                 }
             }
-            let touched = touched_models(tx, run_id, &intent.args)?.map(|models| json!(models).to_string());
+            // A new model has no earlier review, and creating it changes no other model.
+            let touched = if intent.tool == "create_process_model" {
+                Some(json!(Vec::<String>::new()).to_string())
+            } else {
+                touched_models(tx, run_id, &intent.args)?.map(|models| json!(models).to_string())
+            };
             tx.execute(
                 "INSERT INTO operations (op_id, run_id, seq, epoch, tool, class, repository_id, target,
                    args_digest, summary, state, intent_at, touches) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'intent',?11,?12)",
@@ -2443,6 +2534,8 @@ impl Store {
                 && let Some(model) = evidence.get("createdModelId").or_else(|| evidence.get("pilotModelId"))
                     .and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()) {
                     tx.execute("INSERT INTO models(run_id,model_id,title,verified) VALUES (?1,?2,'',0) ON CONFLICT(run_id,model_id) DO NOTHING", params![run_id, model.to_string()])?;
+                    // The model created while an item is active is that item's model.
+                    tx.execute("UPDATE work_items SET model_id=?2 WHERE run_id=?1 AND status='active' AND model_id IS NULL", params![run_id, model.to_string()])?;
                 }
             let evidence = bounded(evidence);
             tx.execute(
@@ -2509,7 +2602,7 @@ impl Store {
                 vec![ev(
                     "write.reconciled",
                     Level::Info,
-                    format!("Skrivningen stämdes av: {new_state}"),
+                    (if applied { "Ändring kontrollerad: gjord" } else { "Ändring kontrollerad: inte gjord" }).to_string(),
                     json!({"opId": op_id, "applied": applied}),
                 )],
             ))
@@ -2577,6 +2670,7 @@ impl Store {
                         approval::retire_duplicate(tx,row,&mut events)?;
                         if !events.is_empty() {
                             approval::record(tx,row,&mut events)?;
+                            grant_build(tx,row,&mut events)?;
                             events.extend(confirm_stop(tx,row)?);
                         }
                         Ok(((),events))
@@ -2589,13 +2683,13 @@ impl Store {
                             confirmed_at: Some(now_ms()),
                             unknown_writes: unknown,
                         });
-                        let mut events = close_inference(tx, row, "unknown", "Modellanropets slutläge kunde inte bekräftas efter omstart.")?;
+                        let mut events = close_inference(tx, row, "unknown", "Oklart hur AI-anropet slutade.")?;
                         row.state = RunState::Stopped;
                         // Writes with unknown outcome keep the reservation until reconciled.
                         if unknown == 0 {
                             release(tx, &row.run_id)?;
                         }
-                        events.push(ev("stop.confirmed", Level::Info, "Servern startades om; körningen väntar på Fortsätt",
+                        events.push(ev("stop.confirmed", Level::Info, "JAIne startades om. Välj Fortsätt.",
                             json!({"reason": "restart", "unknownWrites": unknown})));
                         Ok(((), events))
                     }
@@ -2955,98 +3049,6 @@ fn references_other_models(value: &Value, allowed: &str) -> bool {
     }
 }
 
-fn invalidate_pilot_for_write(
-    tx: &Transaction,
-    row: &Row,
-    mandate: &Mandate,
-    intent: &OpIntent,
-) -> Result<(), StoreError> {
-    let raw: String = tx.query_row(
-        "SELECT request FROM decisions WHERE decision_id=?1",
-        [&mandate.decision_id],
-        |r| r.get(0),
-    )?;
-    let decision: PendingDecision = serde_json::from_str(&raw)
-        .map_err(|_| StoreError::Storage("invalid stored decision".into()))?;
-    if decision.purpose.as_deref() != Some("build_write") {
-        return Ok(());
-    }
-    let pilot: Option<String> = tx
-        .query_row(
-            "SELECT model_id FROM pilot_scope WHERE run_id=?1",
-            [&row.run_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(pilot) = pilot else {
-        return Ok(());
-    };
-    let directly_targets_pilot = ["modelId", "targetModelId", "detailModelId"]
-        .iter()
-        .any(|key| intent.args.get(*key).and_then(Value::as_str) == Some(pilot.as_str()));
-    let pilot_symbols: Vec<String> = tx
-        .query_row(
-            "SELECT symbol_ids FROM translation_reviews WHERE run_id=?1 AND model_id=?2",
-            params![row.run_id, pilot],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|stored| serde_json::from_str(&stored).ok())
-        .unwrap_or_default();
-    let changes_shared_objects = (matches!(
-        intent.tool.as_str(),
-        "update_titles" | "update_symbol_description" | "unlink_document" | "confirm_translations"
-    ) && touches_pilot_symbols(&intent.args, &pilot, &pilot_symbols))
-        || (intent.tool == "link_document"
-            && (["updateDocumentId", "updateDocumentBody"]
-                .iter()
-                .any(|key| intent.args.get(*key).is_some_and(|value| !value.is_null()))
-                || (intent
-                    .args
-                    .get("symbolId")
-                    .is_some_and(|value| !value.is_null())
-                    && touches_pilot_symbols(&intent.args, &pilot, &pilot_symbols))));
-    if directly_targets_pilot || changes_shared_objects {
-        tx.execute("DELETE FROM plan_evidence WHERE run_id=?1 AND item_id IN ('pilot_build','pilot_approval','build','review','delivery')", [&row.run_id])?;
-    }
-    Ok(())
-}
-
-/// Whether a write that names symbols can reach the pilot. Writes to other process models do
-/// not change what the user approved in the pilot, so they keep the pilot evidence. A write
-/// that names nothing identifiable is treated as reaching the pilot.
-pub(crate) fn touches_pilot_symbols(args: &Value, pilot: &str, pilot_symbols: &[String]) -> bool {
-    let entries: Vec<&Value> = std::iter::once(args)
-        .chain(
-            args.get("items")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten(),
-        )
-        .collect();
-    let mut named = false;
-    for entry in entries {
-        for key in ["symbolId", "edgeId"] {
-            if let Some(id) = entry.get(key).and_then(Value::as_str) {
-                named = true;
-                if pilot_symbols.iter().any(|s| s == id) {
-                    return true;
-                }
-            }
-        }
-        if entry.get("modelId").and_then(Value::as_str) == Some(pilot) {
-            return true;
-        }
-        if let Some(model) = entry.get("modelId").and_then(Value::as_str)
-            && model != pilot
-        {
-            named = true;
-        }
-    }
-    !named
-}
-
 fn validate_write_scope(
     tx: &Transaction,
     row: &Row,
@@ -3067,13 +3069,41 @@ fn validate_write_scope(
         languages: decision.languages,
         options: Vec::new(),
     };
-    validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| {
-        let why = e.to_string();
-        if decision.purpose.as_deref() == Some("build_write") && (why.contains("pilot_approval") || why.contains("pilot_build")) {
-            format!("{why}. An earlier write changed something the pilot model also holds (a shared symbol or the pilot itself), so JAIne took the pilot evidence back. Nothing in this write is wrong. Record pilot_build and pilot_approval again with ims_record_plan_item (the saved artifacts pilot-build and pilot-approval; save a new version only if the pilot changed), then repeat the write.")
-        } else { why }
-    })?;
+    validate_plan_decision(tx, row, &request, decision.purpose.as_deref())
+        .map_err(|e| e.to_string())?;
     if decision.purpose.as_deref() == Some("build_write") {
+        // A work item has one model. One created for it is built on, also after a change of
+        // its kind; a second one would be left behind empty.
+        if intent.tool == "create_process_model"
+            && let Some((name, model)) = tx
+                .query_row(
+                    "SELECT name, model_id FROM work_items WHERE run_id=?1 AND status='active' AND model_id IS NOT NULL",
+                    [&row.run_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+        {
+            return Err(format!(
+                "the active item {name} has its model already: {model}. Build it in that model (modelId {model}), also after a change of its kind; do not create another"
+            ));
+        }
+        // A merge changes every model that shows a duplicate: only where all of them are the run's.
+        if matches!(
+            intent.tool.as_str(),
+            "merge_duplicate_objects" | "merge_duplicate_documents"
+        ) {
+            let new_repository: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM new_repository_targets WHERE run_id=?1)",
+                    [&row.run_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !new_repository {
+                return Err("duplicates are merged only in a new repository the run built; describe them in the delivery instead".into());
+            }
+        }
         if matches!(
             intent.tool.as_str(),
             "create_process_map" | "apply_model_proposal"
@@ -3183,6 +3213,211 @@ fn approved_evidence(
     Ok(false)
 }
 
+/// Whether a preparation review asked now also lets the pilot be built: only when the run
+/// has, or is to get, a repository the mandate can name.
+fn grants_pilot(row: &Row, request: &DecisionRequest) -> bool {
+    request.new_repository.is_some()
+        || request.repository_id.is_some()
+        || row.repository_id.is_some()
+}
+
+/// The approved preparation whose pilot is still to get its write mandate.
+fn pilot_from_preparation(
+    tx: &Transaction,
+    row: &Row,
+) -> Result<Option<PendingDecision>, StoreError> {
+    let Some((preparation, at)) = approval::last_answer(tx, &row.run_id, "preparation_review")?
+    else {
+        return Ok(None);
+    };
+    if preparation.pilot_title.is_none() {
+        return Ok(None);
+    }
+    let granted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved'
+         AND json_extract(request,'$.purpose')='pilot_write' AND requested_at>=?2)",
+        params![row.run_id, at],
+        |r| r.get(0),
+    )?;
+    Ok((!granted).then_some(preparation))
+}
+
+/// Records the pilot write the user granted by approving the preparation, as an approved
+/// pilot_write, so that everything that follows the pilot's mandate treats it as one.
+fn grant_pilot(
+    tx: &Transaction,
+    row: &mut Row,
+    preparation: &PendingDecision,
+    repository: &str,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), StoreError> {
+    let Some(title) = preparation.pilot_title.clone() else {
+        return Ok(());
+    };
+    let evidence = vec![
+        current_evidence(tx, row, "design")?,
+        current_evidence(tx, row, "pilot_scope")?,
+    ];
+    let mut grant = granted(
+        "pilot_write",
+        preparation,
+        repository,
+        evidence,
+        row.revision,
+    );
+    grant.pilot_title = Some(title.clone());
+    grant.title = "Skrivmandat för piloten (ingår i förberedelserna)".into();
+    grant.summary = format!("Piloten \"{title}\" får byggas. Godkänt med förberedelserna.");
+    grant.repository_name = grant.repository_name.or_else(|| {
+        preparation
+            .new_repository
+            .as_ref()
+            .map(|new| new.name.clone())
+    });
+    record_grant(
+        tx,
+        row,
+        grant,
+        &format!("Ingår i förberedelsebeslutet {}", preparation.decision_id),
+        format!("Piloten {title} får byggas"),
+        events,
+    )
+}
+
+/// Gives the build its write mandate when the user approved the pilot with a question that
+/// said so, once the pilot decisions are documented: right away when there was no feedback,
+/// otherwise when the agent has registered pilot_approval. Nothing happens when the
+/// documentation does not hold yet; build_write can then still be asked.
+fn grant_build(
+    tx: &Transaction,
+    row: &mut Row,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), StoreError> {
+    if row.instruction_version != "ims-plan-v3" || row.pending_decision.is_some() {
+        return Ok(());
+    }
+    let (Some(review), Some(repository)) = (approval::current(tx, row)?, row.repository_id.clone())
+    else {
+        return Ok(());
+    };
+    if review.grants_build != Some(true) {
+        return Ok(());
+    }
+    // Once per approval of the pilot: a review again during the build grants it anew.
+    let built: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved'
+         AND json_extract(request,'$.purpose')='build_write'
+         AND requested_at>=(SELECT resolved_at FROM decisions WHERE decision_id=?2))",
+        params![row.run_id, review.decision_id],
+        |r| r.get(0),
+    )?;
+    if built {
+        return Ok(());
+    }
+    let record = match current_evidence(tx, row, "pilot_approval") {
+        Ok(record) => record,
+        Err(StoreError::Invalid(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut grant = granted(
+        "build_write",
+        &review,
+        &repository,
+        vec![record],
+        row.revision,
+    );
+    grant.languages = decided_languages(tx, &row.run_id)?;
+    match validate_plan_decision(tx, row, &grant.as_request(), Some("build_write")) {
+        Ok(()) => {}
+        Err(StoreError::Invalid(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    grant.title = "Skrivmandat för bygget (ingår i pilotgodkännandet)".into();
+    grant.summary = "Resten av ledningssystemet får byggas. Godkänt med piloten.".into();
+    record_grant(
+        tx,
+        row,
+        grant,
+        &format!("Ingår i pilotgodkännandet {}", review.decision_id),
+        "Resten får byggas".into(),
+        events,
+    )
+}
+
+/// An approved write the user gave with another decision, before it is recorded.
+fn granted(
+    purpose: &str,
+    from: &PendingDecision,
+    repository: &str,
+    evidence: Vec<String>,
+    revision: i64,
+) -> PendingDecision {
+    PendingDecision {
+        kind_change: None,
+        decision_id: Uuid::new_v4().to_string(),
+        purpose: Some(purpose.into()),
+        languages: from.languages.clone(),
+        pilot_title: None,
+        grants_build: None,
+        title: String::new(),
+        summary: String::new(),
+        options: Vec::new(),
+        evidence,
+        evidence_revision: revision,
+        repository_id: Some(repository.to_owned()),
+        repository_name: from.repository_name.clone(),
+        primary_locale: from.primary_locale.clone(),
+        secondary_locale: from.secondary_locale.clone(),
+        model_count: None,
+        is_empty: None,
+        models_empty: None,
+        previous_repository_id: None,
+        previous_repository_name: None,
+        classes: vec![ToolClass::Create, ToolClass::Modify],
+        area: None,
+        new_repository: None,
+        requested_at: now_ms(),
+    }
+}
+
+/// Records the write as approved and makes it the run's mandate.
+fn record_grant(
+    tx: &Transaction,
+    row: &mut Row,
+    grant: PendingDecision,
+    note: &str,
+    message: String,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO decisions (decision_id, run_id, request, evidence_revision, status, note, requested_at, resolved_at)
+         VALUES (?1,?2,?3,?4,'approved',?5,?6,?6)",
+        params![
+            grant.decision_id,
+            row.run_id,
+            json_text(&grant),
+            grant.evidence_revision,
+            note,
+            grant.requested_at,
+        ],
+    )?;
+    let repository = grant.repository_id.clone().unwrap_or_default();
+    row.mandate = Some(Mandate {
+        decision_id: grant.decision_id.clone(),
+        repository_id: repository.clone(),
+        classes: with_lock(&grant.classes),
+        area: None,
+        revision_only: false,
+    });
+    events.push(ev(
+        "mandate.granted",
+        Level::Info,
+        message,
+        json!({"decisionId": grant.decision_id, "purpose": grant.purpose, "repositoryId": repository}),
+    ));
+    Ok(())
+}
+
 fn pilot_title(tx: &Transaction, row: &Row) -> Result<String, StoreError> {
     let id = current_evidence(tx, row, "pilot_scope")?;
     let content: String = tx.query_row(
@@ -3241,10 +3476,19 @@ fn touched_models(
                 if !models.iter().any(|m| m == id) {
                     models.push(id.to_owned());
                 }
-            } else if matches!(key.as_str(), "symbolid" | "edgeid")
+            } else if matches!(key.as_str(), "symbolid" | "edgeid" | "keepsymbolid")
                 && let Some(id) = value.as_str()
             {
                 symbols.push(id);
+            } else if key == "duplicatesymbolids" {
+                // A merge changes the models that show a duplicate.
+                symbols.extend(
+                    value
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                );
             }
         }
     }
@@ -3547,12 +3791,32 @@ fn missing_delivery_checks(tx: &Transaction, row: &Row) -> Result<Vec<String>, S
     if !current("navigation_reviews", "")? {
         missing.push("read the current navigation tree from the root model".into());
     }
+    let entries = register_entry_count(tx, row);
+    let every_entry = entries.map_or("every register entry".to_owned(), |n| {
+        format!("all {n} register entries")
+    });
     if !current("coverage_reviews", "")? {
-        missing.push(
-            "run verify_process_coverage for the approved register and navigation root".into(),
-        );
+        missing.push(format!(
+            "run verify_process_coverage from the navigation root with {every_entry} as expected (every level: L0, L1 and L2)"
+        ));
+    } else if let Some(n) = entries {
+        let covered: i64 = tx.query_row(&format!("SELECT expected_count FROM coverage_reviews WHERE run_id=?1 AND write_seq={LAST_WRITE}"), [&row.run_id], |r| r.get(0))?;
+        if covered != n as i64 {
+            missing.push(format!(
+                "run verify_process_coverage again with all {n} register entries as expected (every level: L0, L1 and L2); the last run had {covered}"
+            ));
+        }
     }
     Ok(missing)
+}
+
+/// How many entries the delivery's process coverage must have: every process of the register
+/// and of approved splits. None when the register cannot be read.
+fn register_entry_count(tx: &Transaction, row: &Row) -> Option<usize> {
+    let register = plan_artifact_json(tx, row, "register").ok()?;
+    let registered = register.get("processes")?.as_array()?.clone();
+    let history = decisions_of(tx, &row.run_id).ok()?;
+    Some(super::register::with_approved_changes(registered, &history).len())
 }
 
 fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreError> {
@@ -3745,7 +4009,7 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             ));
         }
         if !navigation_model_covered(&reachable, &exceptions, model) {
-            problems.push(format!("process {id} is not reachable from the navigation root; document justified exceptions in the review artifact as navigationExceptions entries with modelId and reason"));
+            problems.push(format!("process {id} is not reachable from the navigation root; if it is to stay unreachable, save an artifact with navigationExceptions [{{modelId, reason}}] and record it as review with ims_record_plan_item; JAIne keeps those exceptions in its review evidence"));
         }
         let verified: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)",
@@ -3777,13 +4041,19 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             r.get::<_, Option<i64>>(3)?,
         ))
     })?;
-    for result in rows {
-        let (model, verified, errors, warnings) = result?;
-        if !navigation_model_covered(&reachable, &exceptions, &model) {
-            return Err(StoreError::Invalid(format!(
-                "model {model} is not reachable; document justified exceptions in the review artifact as navigationExceptions entries with modelId and reason"
-            )));
-        }
+    let rows: Vec<(String, bool, Option<i64>, Option<i64>)> = rows.collect::<Result<_, _>>()?;
+    let unreachable: Vec<&str> = rows
+        .iter()
+        .map(|(model, ..)| model.as_str())
+        .filter(|model| !navigation_model_covered(&reachable, &exceptions, model))
+        .collect();
+    if !unreachable.is_empty() {
+        return Err(StoreError::Invalid(format!(
+            "these models are not reachable from the navigation root: {}. Link each into the navigation, or, if it is to stay unreachable, save an artifact with navigationExceptions [{{modelId, reason}}] for each and record it as review with ims_record_plan_item; JAIne keeps those exceptions in its review evidence",
+            unreachable.join(", ")
+        )));
+    }
+    for (model, verified, errors, warnings) in rows {
         if !verified
             || !current_model_review(tx, row, &model)?
             || errors.is_none()
@@ -3845,7 +4115,14 @@ pub(crate) struct PilotReview {
 fn required_items(purpose: &str) -> Option<&'static [&'static str]> {
     Some(match purpose {
         "" => &[],
-        "preparation_review" => &["sources", "register", "preparation"],
+        // The pilot is chosen in the preparation: its approval also lets the pilot be built.
+        "preparation_review" => &[
+            "sources",
+            "register",
+            "preparation",
+            "design",
+            "pilot_scope",
+        ],
         "pilot_write" => &["design", "pilot_scope"],
         "pilot_review" => &["repository_setup", "pilot_build"],
         "build_write" => &["pilot_approval"],
@@ -4061,7 +4338,7 @@ fn plan_items(tx: &Transaction, row: &Row) -> Result<Vec<PlanItem>, StoreError> 
     Ok(items)
 }
 
-/// Where the run is among its five phases, from the decisions the user has made.
+/// Where the run is among its four phases, from the decisions the user has made.
 fn phases(tx: &Transaction, row: &Row) -> Result<Vec<PhaseView>, StoreError> {
     if row.instruction_version != "ims-plan-v3" {
         return Ok(Vec::new());
@@ -4088,16 +4365,12 @@ fn phases(tx: &Transaction, row: &Row) -> Result<Vec<PhaseView>, StoreError> {
     };
     let completed = row.state == RunState::Completed;
     let delivery_asked = asked("delivery_review");
-    // (id, done, time to show)
-    let steps: [(&str, bool, Option<i64>); 5] = [
+    // (id, done, time to show). The preparation is done when the pilot may be built: its yes
+    // grants that, and in an older run the pilot was asked about on its own.
+    let steps: [(&str, bool, Option<i64>); 4] = [
         (
             "preparation",
-            approved("preparation_review").is_some(),
-            approved("preparation_review").flatten(),
-        ),
-        (
-            "pilot_scope",
-            approved("pilot_write").is_some(),
+            approved("preparation_review").is_some() && approved("pilot_write").is_some(),
             approved("pilot_write").flatten(),
         ),
         (
@@ -4248,9 +4521,7 @@ fn confirm_stop(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreE
         if unknown == 0 {
             "Körningen stoppades".to_owned()
         } else {
-            format!(
-                "Körningen stoppades; {unknown} skrivning(ar) har okänt utfall och stäms av vid Fortsätt"
-            )
+            format!("Stoppad. {unknown} oklara ändringar kontrolleras vid Fortsätt.")
         },
         json!({"unknownWrites": unknown}),
     )])
@@ -4281,7 +4552,7 @@ fn stop(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> {
         [&row.run_id],
         |r| r.get(0),
     )?;
-    let mut events = close_inference(tx, row, "cancelled", "JAIne avbröt väntan på modellen.")?;
+    let mut events = close_inference(tx, row, "cancelled", "Väntan på AI-modellen avbröts.")?;
     // The old worker can never reach the gate again, even if it is still alive.
     row.worker_epoch += 1;
     let requested = now_ms();
@@ -4326,11 +4597,12 @@ fn resume(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> 
     let mut events = Vec::new();
     approval::retire_duplicate(tx, row, &mut events)?;
     approval::record(tx, row, &mut events)?;
+    grant_build(tx, row, &mut events)?;
     let unresolved = unresolved_count(tx, &row.run_id)?;
     events.push(ev(
         "resume.requested",
         Level::Info,
-        "Fortsätt begärt; tillståndet verifieras före nytt arbete",
+        "Fortsätter.",
         json!({"unresolvedWrites": unresolved}),
     ));
     Ok(events)
@@ -4362,6 +4634,59 @@ impl PendingDecision {
             options: self.options.clone(),
         }
     }
+
+    /// A question that asks for nothing JAIne grants: no purpose, no permission, no
+    /// repository other than the run's, no new repository and no change of the work list.
+    /// Its answer leaves the mandate as it is.
+    fn asks_nothing(&self, row: &Row) -> bool {
+        row.instruction_version == "ims-plan-v3"
+            && self.purpose.is_none()
+            && self.classes.is_empty()
+            && self.new_repository.is_none()
+            && self.kind_change.is_none()
+            && self
+                .repository_id
+                .as_ref()
+                .is_none_or(|repo| row.repository_id.as_ref() == Some(repo))
+    }
+
+    /// Whether the user would read the same question again: everything they see and
+    /// everything an approval grants is unchanged.
+    fn same_question(&self, other: &PendingDecision) -> bool {
+        self.purpose == other.purpose
+            && self.title == other.title
+            && self.summary == other.summary
+            && self.options == other.options
+            && self.evidence == other.evidence
+            && self.repository_id == other.repository_id
+            && self.classes == other.classes
+            && self.area == other.area
+            && self.new_repository == other.new_repository
+            && self.kind_change == other.kind_change
+    }
+}
+
+/// The decision resolved last, with the user's note, when the user asked for changes to it.
+fn changes_requested_last(
+    tx: &Transaction,
+    run_id: &str,
+) -> Result<Option<(PendingDecision, String)>, StoreError> {
+    let last: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT request, status, COALESCE(note, '') FROM decisions
+             WHERE run_id=?1 AND status NOT IN ('pending','superseded')
+             ORDER BY resolved_at DESC, rowid DESC LIMIT 1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(last
+        .filter(|(_, status, _)| status == "changesRequested")
+        .and_then(|(request, _, note)| {
+            serde_json::from_str::<PendingDecision>(&request)
+                .ok()
+                .map(|decision| (decision, note))
+        }))
 }
 
 fn approve(
@@ -4371,6 +4696,8 @@ fn approve(
     note: Option<&str>,
 ) -> Result<Vec<NewEvent>, StoreError> {
     let decision = pending(row, decision_id)?.clone();
+    // Before the run's repository can change below.
+    let asks_nothing = decision.asks_nothing(row);
     check_target(
         tx,
         row,
@@ -4384,7 +4711,11 @@ fn approve(
         validate_plan_decision(tx, row, &request, decision.purpose.as_deref())?;
         approval::check_transition(tx, row, &request, decision.purpose.as_deref())?;
         validate_forked_pilot(tx, row, decision.purpose.as_deref())?;
-        if decision.purpose.as_deref() == Some("pilot_write") {
+        // The preparation that names the pilot settles it as the pilot write would.
+        if decision.purpose.as_deref() == Some("pilot_write")
+            || (decision.purpose.as_deref() == Some("preparation_review")
+                && decision.pilot_title.is_some())
+        {
             let title = pilot_title(tx, row)?;
             if decision.pilot_title.as_deref() != Some(title.as_str()) {
                 return Err(StoreError::Stale);
@@ -4454,9 +4785,9 @@ fn approve(
     if let Some(change) = &decision.kind_change {
         work::apply_kind_change(tx, &row.run_id, change)?;
     }
-    // A change of kind asks for no permission, so it takes none away either.
+    // A change of kind or a plain question asks for no permission, so it takes none away either.
     row.mandate = match (&decision.repository_id, decision.classes.is_empty()) {
-        _ if decision.kind_change.is_some() => row.mandate.take(),
+        _ if decision.kind_change.is_some() || asks_nothing => row.mandate.take(),
         (Some(repo), false) => Some(Mandate {
             decision_id: decision.decision_id.clone(),
             repository_id: repo.clone(),
@@ -4482,9 +4813,19 @@ fn approve(
     let mut events = vec![ev(
         "decision.approved",
         Level::Info,
-        decision.title,
+        decision.title.clone(),
         json!({"decisionId": decision.decision_id, "classes": decision.classes, "repositoryId": decision.repository_id}),
     )];
+    // The pilot may be built from the preparation's yes once the run has its repository; a
+    // repository still to be created gets the mandate when JAIne has made it.
+    if row.instruction_version == "ims-plan-v3"
+        && decision.purpose.as_deref() == Some("preparation_review")
+        && decision.pilot_title.is_some()
+        && decision.new_repository.is_none()
+        && let Some(repository) = row.repository_id.clone()
+    {
+        grant_pilot(tx, row, &decision, &repository, &mut events)?;
+    }
     if decision.purpose.as_deref() == Some("pilot_review") {
         // A previous record identifies a different decision. Preserve its artifact
         // in history, but never use it as evidence of the new approval.
@@ -4493,6 +4834,7 @@ fn approve(
             [&row.run_id],
         )?;
         approval::record(tx, row, &mut events)?;
+        grant_build(tx, row, &mut events)?;
     }
     Ok(events)
 }
@@ -4517,6 +4859,7 @@ fn request_changes(
         && row.mandate.as_ref().map(|mandate| &mandate.repository_id)
             == decision.repository_id.as_ref();
     if decision.kind_change.is_none()
+        && !decision.asks_nothing(row)
         && !same_repository
         && (row.instruction_version != "ims-plan-v3"
             || decision.purpose.as_deref() != Some("pilot_review"))
@@ -4814,7 +5157,7 @@ fn fork(
     let mut events = vec![ev(
         "run.created",
         Level::Info,
-        format!("Gren från kontrollpunkten ”{label}”"),
+        format!("Omgjord från ”{label}”"),
         json!({"forkedFrom": row.run_id, "checkpointId": checkpoint_id, "carriedArtifacts": carried}),
     )];
     events.extend(inherited_events);
@@ -4874,4 +5217,22 @@ fn need_row(tx: &Transaction, run_id: &str, id: &str) -> Result<Option<Value>, S
             },
         )
         .optional()?)
+}
+
+/// The plan item as the user reads it in an event.
+fn plan_item_label(item_id: &str) -> &str {
+    match item_id {
+        "sources" => "källor",
+        "register" => "processregister",
+        "preparation" => "förberedelse",
+        "design" => "design",
+        "pilot_scope" => "pilotval",
+        "repository_setup" => "repo",
+        "pilot_build" => "pilotbygge",
+        "pilot_approval" => "pilotgodkännande",
+        "build" => "bygge",
+        "review" => "granskning",
+        "delivery" => "leverans",
+        other => other,
+    }
 }
