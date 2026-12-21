@@ -49,6 +49,47 @@ fn retry_respects_the_actual_model_scale() {
 }
 
 #[test]
+fn a_template_may_be_excluded_after_it_was_read() {
+    let store = store();
+    let (run, _) = store
+        .create_run(PROJECT, "templates", "m1", "ims-plan-v3", &agent())
+        .unwrap();
+    let id = &run.run_id;
+    let epoch = store.claim(id).unwrap();
+    let sources: Vec<_> = [
+        ("t", "Stöd/Mall Beslutsunderlag.docx"),
+        ("r", "Stöd/Rutin.docx"),
+    ]
+    .map(|(source_id, name)| inventory::SourceEntry {
+        source_id: source_id.into(),
+        name: name.into(),
+        status: "readable".into(),
+        chars: 80,
+    })
+    .into();
+    store.remember_manifest(id, epoch, &sources).unwrap();
+    for source in &sources {
+        store
+            .set_source_progress(
+                id,
+                &source.source_id,
+                inventory::Progress::default().after(0, None),
+            )
+            .unwrap();
+    }
+    store
+        .exclude_source(id, epoch, "t", Some("Mall utan arbete"))
+        .unwrap();
+    let refused = store
+        .exclude_source(id, epoch, "r", Some("Mall"))
+        .unwrap_err();
+    assert!(refused.to_string().contains("noFlows"), "{refused}");
+    let c = json!(store.coverage(id).unwrap());
+    assert_eq!(c["excluded"], 1);
+    assert_eq!(c["started"], 1);
+}
+
+#[test]
 fn manifest_counts_survive_resume_and_distinguish_exceptions_from_inventory() {
     let store = store();
     let (run, _) = store
