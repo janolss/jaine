@@ -162,6 +162,16 @@ impl Store {
         self.tx(|tx| report(tx, run))
     }
 
+    /// The path of every source in the folder, excluded ones included.
+    pub(crate) fn source_names(&self, run: &str) -> Result<Vec<String>, StoreError> {
+        self.tx(|tx| {
+            Ok(tx
+                .prepare("SELECT name FROM inventory_manifest WHERE run_id=?1 ORDER BY rowid")?
+                .query_map([run], |r| r.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
     pub(crate) fn excluded_sources(
         &self,
         run: &str,

@@ -136,6 +136,7 @@ fn manifest_counts_survive_resume_and_distinguish_exceptions_from_inventory() {
                 steps: vec!["A".into(), "B".into()],
                 roles: vec![],
                 section: String::new(),
+                documents: vec![],
             }]
         } else {
             vec![]
@@ -3737,6 +3738,76 @@ pub(crate) mod agent_loop {
             inference_policy: Default::default(),
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn an_applied_model_gets_its_source_files_linked() {
+        let (store, run, epoch) = super::build_items("link-files");
+        store
+            .remember_manifest(
+                &run,
+                epoch,
+                &[inventory::SourceEntry {
+                    source_id: "t".into(),
+                    name: "Stöd/Mall GSPR checklista v1.0.docx".into(),
+                    status: "readable".into(),
+                    chars: 80,
+                }],
+            )
+            .unwrap();
+        let backend = Mock::new(Mode::Reply(json!({
+            "modelId": super::MODEL_A,
+            "data": {"modelId": super::MODEL_A, "placed": [
+                {"title": "GSPR checklista", "objectType": "core_document", "symbolId": "d1", "kind": "usedBy"},
+                {"title": "Okänd blankett", "objectType": "core_document", "symbolId": "d2", "kind": "usedBy"},
+            ]},
+            "summary": {"errorCount": 0, "warningCount": 0},
+            "translations": {"passed": true, "languages": [
+                {"id": "en"}, {"id": "sv", "default": true}]},
+        })));
+        let provider = Provider::new(vec![
+            vec![(
+                "apply_model_proposal",
+                json!({"repositoryId": REPO, "modelId": super::MODEL_A, "proposalId": "p"}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!(["apply_model_proposal", "link_document", "review_process_model"]
+            .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]})));
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &job(&store, &run, epoch, RunMode::Continue),
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let calls = backend.calls.lock().unwrap();
+        let tools: Vec<&str> = calls.iter().map(|(tool, _)| tool.as_str()).collect();
+        // Reviewed again after the link, which is a write.
+        assert_eq!(
+            tools[..4],
+            [
+                "apply_model_proposal",
+                "review_process_model",
+                "link_document",
+                "review_process_model"
+            ]
+        );
+        let link = &calls[2].1;
+        assert_eq!(link["symbolId"], "d1");
+        assert_eq!(link["relativePath"], "Stöd/Mall GSPR checklista v1.0.docx");
+        assert_eq!(link["languageId"], "sv");
+        assert_eq!(link["titles"]["en"], "Mall GSPR checklista v1.0");
+        let answer = provider.requests.lock().unwrap()[1].join("\n");
+        assert!(answer.contains("do not link them again"), "{answer}");
+        assert!(answer.contains("Okänd blankett"), "{answer}");
     }
 
     #[tokio::test]

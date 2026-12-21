@@ -515,6 +515,17 @@ fn item_scope(store: &Store, view: &RunView) -> Option<String> {
     Some(with_flow(store, view, &entry))
 }
 
+/// The inventoried flow the model being built is, when it is a detail flow.
+pub(super) fn current_flow(store: &Store, view: &RunView) -> Option<super::inventory::Flow> {
+    let scope = pilot_scope(store, view)?;
+    let flow = scope
+        .split_once("Inventoried flow to build: ")?
+        .1
+        .lines()
+        .next()?;
+    serde_json::from_str(flow).ok()
+}
+
 /// A register entry with the inventoried flow it is, when it is a detail flow.
 fn with_flow(store: &Store, view: &RunView, entry: &Value) -> String {
     let flow = entry["flowId"].as_str().and_then(|id| {
@@ -526,6 +537,9 @@ fn with_flow(store: &Store, view: &RunView, entry: &Value) -> String {
             .find(|flow| flow.id == id)
     });
     match flow.and_then(|flow| serde_json::to_string(&flow).ok()) {
+        Some(flow) if flow.contains("\"documents\":[") => format!(
+            "{entry}\nInventoried flow to build: {flow}\nIts documents: write a 'Mall:' line before the activity for each support document of a step and 'Styrdokument:' for each governing one. Write nothing for instructions. JAIne links the files itself."
+        ),
         Some(flow) => format!("{entry}\nInventoried flow to build: {flow}"),
         None => entry.to_string(),
     }
