@@ -439,7 +439,6 @@ test("a decision in the confirmed repo does not show the repo again", async () =
     assert.doesNotMatch(policy, /målrepo|T7-2|Språk/i, policy);
     if (rights) assert.match(policy, rights);
     else assert.equal(policy, "");
-    assert.equal(h.node("repository-target").hidden, true);
   }
 });
 
@@ -800,7 +799,6 @@ test("once the pilot is approved, and after the delivery, no other target is off
     ]);
     await flush();
     assert.equal(h.node("fresh-target").hidden, true, `${state} in ${current}`);
-    assert.equal(h.node("repository-target").hidden, true, `${state} in ${current}`);
     assert.doesNotMatch(h.node("resume-guidance").textContent, /nytt repo/);
   }
 });

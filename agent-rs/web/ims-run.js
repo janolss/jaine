@@ -469,12 +469,6 @@ function render(snapshot) {
     ? "Stoppad. Gjorda ändringar ligger kvar."
     : "";
   const unresolved = run.unresolvedOperations || [];
-  const target = run.approvedRepositoryName || run.newRepositoryName;
-  // A confirmed target needs no reminder; only a repository still to be created is shown.
-  $("repository-target").hidden = Boolean(run.repositoryId) || !target;
-  $("repository-target").textContent = run.repositoryId
-    ? `Repo: ${target || "befintligt repo"}`
-    : target ? `Skriver till ett nytt repo med namnet ${target}.` : "";
   // Another target is only an option while the pilot is not approved: after that the target is
   // settled, and a finished run has nothing left to move.
   const phase = Array.isArray(run.phases) ? run.phases.find(item => item.status === "current")?.id : undefined;
