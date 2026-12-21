@@ -4240,6 +4240,10 @@ pub(crate) mod agent_loop {
                 && fresh.contains("inc: Hantera incident (Incident -> Återställd drift, 2 steps)"),
             "{fresh}"
         );
+        assert!(
+            fresh.find("# Flow inventory") < fresh.find("# Run state"),
+            "the inventory precedes what changes with each source: {fresh}"
+        );
         assert_eq!(
             requests[4].len(),
             2,

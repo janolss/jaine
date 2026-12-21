@@ -50,6 +50,31 @@ fn next_source(
     next_pending(sources, saved, progress, &HashSet::new())
 }
 
+/// Obvious template and archive folders, read after the rest.
+fn deferred(name: &str) -> bool {
+    name.split(['/', '\\']).any(|segment| {
+        matches!(
+            segment.trim().to_lowercase().as_str(),
+            "mallar" | "templates" | "arkiv" | "archive" | "archived" | "ersatta"
+        )
+    })
+}
+
+/// Whether `next_pending` still has an ordinary source to hand out.
+pub(super) fn candidates_remain(
+    sources: &[SourceEntry],
+    saved: &[Inventoried],
+    excluded: &HashSet<String>,
+) -> bool {
+    let done: HashSet<_> = saved.iter().map(|s| s.source_id.as_str()).collect();
+    sources.iter().any(|source| {
+        source.status == "readable"
+            && !excluded.contains(&source.source_id)
+            && !done.contains(source.source_id.as_str())
+            && !deferred(&source.name)
+    })
+}
+
 pub(super) fn next_pending(
     sources: &[SourceEntry],
     saved: &[Inventoried],
@@ -69,13 +94,7 @@ pub(super) fn next_pending(
             continue;
         }
         // Deprioritize obvious template/archive folders, but keep them discoverable.
-        let deferred = source.name.split(['/', '\\']).any(|segment| {
-            matches!(
-                segment.trim().to_lowercase().as_str(),
-                "mallar" | "templates" | "arkiv" | "archive" | "archived" | "ersatta"
-            )
-        });
-        pending.push((source, read, deferred));
+        pending.push((source, read, deferred(&source.name)));
     }
     pending.sort_by_key(|(_, read, deferred)| (*deferred, !(read.complete || read.upto > 0)));
     let mut out = format!(
@@ -338,26 +357,19 @@ pub(crate) fn register_error(register: &Value, inventory: &[Inventoried]) -> Opt
     (!problems.is_empty()).then(|| problems.join("; "))
 }
 
-/// The inventory as the agent's brief shows it.
-pub(crate) fn summary(inventory: &[Inventoried]) -> Option<String> {
+/// The inventory as the agent's brief shows it. It only grows at its end while sources are
+/// being inventoried, so the model's prompt cache holds: no running count in the heading,
+/// and sources without flows are named only once `complete`, without their reasons.
+pub(crate) fn summary(inventory: &[Inventoried], complete: bool) -> Option<String> {
     if inventory.is_empty() {
         return None;
     }
-    let mut out = format!(
-        "# Flow inventory (kept by JAIne): {} sources done\n",
-        inventory.len()
-    );
-    for source in inventory {
-        out.push_str(&format!(
-            "- {} (sourceId {})",
-            json!(source.name),
-            source.source_id
-        ));
-        if source.flows.is_empty() {
-            out.push_str(&format!(": no flows ({})\n", source.no_flows));
-            continue;
-        }
-        out.push('\n');
+    let line = |source: &Inventoried| {
+        format!("- {} (sourceId {})\n", json!(source.name), source.source_id)
+    };
+    let mut out = "# Flow inventory (kept by JAIne)\n".to_owned();
+    for source in inventory.iter().filter(|s| !s.flows.is_empty()) {
+        out.push_str(&line(source));
         for flow in &source.flows {
             out.push_str(&format!(
                 "  - {}: {} ({} -> {}, {} steps)\n",
@@ -369,7 +381,22 @@ pub(crate) fn summary(inventory: &[Inventoried]) -> Option<String> {
             ));
         }
     }
-    out.push_str("Go on with the process documents not listed here. When all are done, group the flows into overviews and save the register.\n");
+    let without: Vec<_> = inventory.iter().filter(|s| s.flows.is_empty()).collect();
+    if !complete {
+        if !without.is_empty() {
+            out.push_str(&format!(
+                "Inventoried without flows: {} sources, listed here once the inventory is complete.\n",
+                without.len()
+            ));
+        }
+        out.push_str("Go on with the source JAIne names next.\n");
+    } else if !without.is_empty() {
+        out.push_str("Inventoried without flows:\n");
+        for source in without {
+            out.push_str(&line(source));
+        }
+    }
+    out.push_str("When all are done, group the flows into overviews and save the register.\n");
     Some(out)
 }
 
@@ -437,9 +464,34 @@ mod tests {
                 assert!(!brief.contains("rutin-237.pdf"));
             }
         }
+        assert!(!candidates_remain(&sources, &saved, &HashSet::new()));
+        assert!(candidates_remain(&sources, &saved[1..], &HashSet::new()));
         let end = next_source(&sources, &saved, &progress);
         assert!(end.contains("1 possible templates"));
         assert!(!end.contains("Call ims_source_read"));
+    }
+
+    #[test]
+    fn the_brief_names_sources_without_flows_once_the_inventory_is_complete() {
+        let mut saved = inventory();
+        let before = summary(&saved, false).unwrap();
+        saved.push(Inventoried {
+            source_id: "reg".into(),
+            name: "Register.xlsx".into(),
+            flows: vec![],
+            no_flows: "a register of requirements".into(),
+        });
+        let going = summary(&saved, false).unwrap();
+        assert!(!going.contains("Register.xlsx"), "{going}");
+        assert!(going.contains("Inventoried without flows: 1 sources"));
+        let kept = before.find("Go on with").unwrap();
+        assert_eq!(going[..kept], before[..kept], "the start stays the same");
+        let done = summary(&saved, true).unwrap();
+        assert!(
+            done.contains("- \"Register.xlsx\" (sourceId reg)"),
+            "{done}"
+        );
+        assert!(!done.contains("a register of requirements"), "{done}");
     }
 
     #[test]
