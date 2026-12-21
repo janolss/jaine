@@ -1008,6 +1008,32 @@ pub(super) fn brief(
     ];
     let phase = Phase::of(store, view);
     let build = matches!(phase, Phase::Write { pilot: false });
+    let mut next_source = None;
+    if phase == Phase::Prepare
+        && let Ok(saved) = store.inventory(&view.run_id)
+    {
+        let excluded = store.excluded_sources(&view.run_id).unwrap_or_default();
+        let inventorying = mode != Mode::Reconcile && inventory_stage(view);
+        let complete =
+            !(inventorying && super::inventory::candidates_remain(&ctx.sources, &saved, &excluded));
+        if let Some(summary) = super::inventory::summary(&saved, complete) {
+            // Ahead of the run state and the read list, which change with every source:
+            // what precedes the first change is what the model's prompt cache keeps.
+            let at = parts.len() - 1;
+            parts.insert(at, ("flowInventory", summary));
+        }
+        if inventorying
+            && !ctx.sources.is_empty()
+            && let Ok(progress) = store.inventory_progress(&view.run_id)
+        {
+            next_source = Some(super::inventory::next_pending(
+                &ctx.sources,
+                &saved,
+                &progress,
+                &excluded,
+            ));
+        }
+    }
     let decided = store.decided_languages(&view.run_id).unwrap_or_default();
     if !decided.is_empty() {
         let language_part = if build {
@@ -1093,27 +1119,8 @@ pub(super) fn brief(
     if let Some(read) = sources_read(store, view) {
         parts.push(("sourcesRead", read));
     }
-    if phase == Phase::Prepare
-        && let Ok(saved) = store.inventory(&view.run_id)
-    {
-        if let Some(summary) = super::inventory::summary(&saved) {
-            parts.push(("flowInventory", summary));
-        }
-        if mode != Mode::Reconcile
-            && inventory_stage(view)
-            && !ctx.sources.is_empty()
-            && let Ok(progress) = store.inventory_progress(&view.run_id)
-        {
-            parts.push((
-                "nextSource",
-                super::inventory::next_pending(
-                    &ctx.sources,
-                    &saved,
-                    &progress,
-                    &store.excluded_sources(&view.run_id).unwrap_or_default(),
-                ),
-            ));
-        }
+    if let Some(next) = next_source {
+        parts.push(("nextSource", next));
     }
     if let Some(needs) = information_needs(store, view) {
         parts.push(("informationNeeds", needs));
