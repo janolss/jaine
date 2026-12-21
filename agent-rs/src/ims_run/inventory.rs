@@ -50,14 +50,31 @@ fn next_source(
     next_pending(sources, saved, progress, &HashSet::new())
 }
 
-/// Obvious template and archive folders, read after the rest.
-fn deferred(name: &str) -> bool {
-    name.split(['/', '\\']).any(|segment| {
+/// A template or an archived document by its name: in such a folder, with "Mall" or
+/// "Template" as a word in its file name, or with the extension of an Office template. Read
+/// after the rest, and it may be excluded also once it has been read.
+pub(super) fn deferred(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let mut segments = name.rsplit(['/', '\\']);
+    let file = segments.next().unwrap_or_default();
+    let template_file = file.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(
-            segment.trim().to_lowercase().as_str(),
-            "mallar" | "templates" | "arkiv" | "archive" | "archived" | "ersatta"
+            ext,
+            "dot" | "dotx" | "dotm" | "xltx" | "xltm" | "potx" | "potm"
         )
-    })
+    }) || file.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "mall" | "mallen" | "mallar" | "template" | "templates"
+        )
+    });
+    template_file
+        || segments.any(|folder| {
+            matches!(
+                folder.trim(),
+                "mallar" | "templates" | "arkiv" | "archive" | "archived" | "ersatta"
+            )
+        })
 }
 
 /// Whether `next_pending` still has an ordinary source to hand out.
@@ -93,7 +110,7 @@ pub(super) fn next_pending(
             unavailable += 1;
             continue;
         }
-        // Deprioritize obvious template/archive folders, but keep them discoverable.
+        // Deprioritize templates and archived documents, but keep them discoverable.
         pending.push((source, read, deferred(&source.name)));
     }
     pending.sort_by_key(|(_, read, deferred)| (*deferred, !(read.complete || read.upto > 0)));
@@ -492,6 +509,28 @@ mod tests {
             "{done}"
         );
         assert!(!done.contains("a register of requirements"), "{done}");
+    }
+
+    #[test]
+    fn templates_are_known_by_folder_or_file_name() {
+        for name in [
+            "1. Ledning/Mall Beslutsunderlag ver 1.0.docx",
+            "Stöd/Riskhantering/Mall för riskhanteringsrapport 1.0.pdf",
+            "Utveckla/strategi.dotx",
+            "Stöd/Mallar/Intyg.docx",
+            "Arkiv/Rutin.pdf",
+            "Project_template.docx",
+        ] {
+            assert!(deferred(name), "{name}");
+        }
+        for name in [
+            "Stöd/Anvisning Granskning.pdf",
+            "Mallorca/Rutin.pdf",
+            "Stöd/Anvisning Kvalitetsmall.pdf",
+            "Stöd/Instruktion mallversioner.pdf",
+        ] {
+            assert!(!deferred(name), "{name}");
+        }
     }
 
     #[test]

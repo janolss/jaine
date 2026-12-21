@@ -1,5 +1,6 @@
 //! Coverage belongs to the immutable source manifest, never to the model's narrative.
 use super::*;
+use rusqlite::OptionalExtension;
 
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,16 +186,25 @@ impl Store {
             if row.mandate.is_some() || preparation_approved(tx,run)? {
                 return Err(StoreError::Invalid("preparation already approved".into()));
             }
+            // A template may be excluded after it was read: its name already says what it is.
+            let template = tx
+                .query_row(
+                    "SELECT name FROM inventory_manifest WHERE run_id=?1 AND source_id=?2",
+                    params![run, id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some_and(|name| super::super::inventory::deferred(&name));
             let changed = tx.execute(
                 "UPDATE inventory_manifest SET excluded_reason=?3
                  WHERE run_id=?1 AND source_id=?2 AND status='readable'
-                 AND NOT EXISTS(SELECT 1 FROM source_progress WHERE run_id=?1 AND source_id=?2 AND (complete OR upto>0))
+                 AND (?4 OR NOT EXISTS(SELECT 1 FROM source_progress WHERE run_id=?1 AND source_id=?2 AND (complete OR upto>0)))
                  AND NOT EXISTS(SELECT 1 FROM flow_inventory WHERE run_id=?1 AND source_id=?2)
                  AND (?3 IS NOT NULL OR excluded_reason IS NOT NULL)",
-                params![run, id, reason],
+                params![run, id, reason, template],
             )?;
             if changed == 0 {
-                return Err(StoreError::Invalid("only unread manifest sources can be excluded or reopened".into()));
+                return Err(StoreError::Invalid("only unread sources, templates and archived documents can be excluded or reopened, and none that is inventoried. Record a source you have read with ims_flow_inventory, giving noFlows if it describes no work".into()));
             }
             let message = if reason.is_some() { "Källan undantogs" } else { "Källan återöppnades" };
             Ok(((), vec![ev("inventory.exception", Level::Info, message, json!({"sourceId":id,"reason":reason}))]))

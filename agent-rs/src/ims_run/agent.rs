@@ -255,7 +255,7 @@ fn run_tool_definitions() -> Vec<Value> {
         ),
         f(
             "ims_source_coverage",
-            "List server counts and next unresolved documents. Exclude one unread template, superseded or archived document with its sourceId and reason, or reopen it. Folder names are hints only.",
+            "List server counts and next unresolved documents. Exclude one unread superseded or archived document, or one template (read or not), with its sourceId and reason, or reopen it. Folder and file names are hints only.",
             json!({"action":{"type":"string","enum":["list","exclude","reopen"]},"sourceId":{"type":"string"},"reason":{"type":"string"}}),
             &["action"],
         ),
