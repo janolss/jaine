@@ -3745,6 +3745,80 @@ pub(crate) mod agent_loop {
         );
     }
 
+    /// A link written after the review of Alpha, and a finish with no review call of its own.
+    async fn finish_after_a_link(key: &str, errors: i64) -> (Arc<Store>, String, Mock, Provider) {
+        let (store, run, epoch) = super::build_items(key);
+        let link = store::OpIntent {
+            tool: "link_document".into(),
+            class: gate::classify("link_document").unwrap(),
+            repository_id: REPO.into(),
+            target: None,
+            args_digest: "digest".into(),
+            summary: "link_document".into(),
+            args: json!({"modelId": super::MODEL_A}),
+        };
+        let op = store.begin_operation(&run, epoch, &link).unwrap();
+        store
+            .finish_operation(&run, &op, store::OpResult::Succeeded, json!({}))
+            .unwrap();
+        assert!(!store.model_review_current(&run, super::MODEL_A));
+        let backend = Mock::new(Mode::Reply(json!({
+            "modelId": super::MODEL_A,
+            "summary": {"errorCount": errors, "warningCount": 0},
+        })));
+        let provider = Provider::new(vec![
+            vec![(
+                "ims_work_item",
+                json!({"action":"finish","modelId":super::MODEL_A}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([{"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}}]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        (store, run, backend, provider)
+    }
+
+    #[tokio::test]
+    async fn finish_reviews_a_model_written_after_its_review() {
+        let (store, run, backend, provider) = finish_after_a_link("finish-reviews", 0).await;
+        assert!(
+            backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, _)| tool == "review_process_model")
+        );
+        assert_eq!(store.work_items(&run).unwrap()[0].status, "done");
+        assert!(provider.requests.lock().unwrap()[1][1].contains("Active: Beta"));
+    }
+
+    #[tokio::test]
+    async fn a_finish_refused_by_that_review_says_what_it_found() {
+        let (store, run, _, provider) = finish_after_a_link("finish-refused", 2).await;
+        assert_eq!(store.work_items(&run).unwrap()[0].status, "active");
+        let answer = provider.requests.lock().unwrap()[1].join("\n");
+        assert!(answer.contains("has 2 review error(s)"), "{answer}");
+        assert!(
+            answer.contains("JAIne ran review_process_model"),
+            "{answer}"
+        );
+    }
+
     struct PilotSources;
     impl Sources for PilotSources {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
