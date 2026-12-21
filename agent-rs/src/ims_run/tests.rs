@@ -3819,6 +3819,39 @@ pub(crate) mod agent_loop {
         );
     }
 
+    #[tokio::test]
+    async fn an_overview_is_not_created_as_a_process_model() {
+        let (store, run, epoch) = super::build_items_of("overview-as-map", "grouping");
+        let backend = Mock::new(Mode::Ok);
+        let provider = Provider::new(vec![
+            vec![(
+                "create_process_model",
+                json!({"repositoryId": REPO, "title": "Huvudprocesskarta"}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        run_drive(
+            &store,
+            &backend,
+            &provider,
+            &job(&store, &run, epoch, RunMode::Continue),
+        )
+        .await;
+        assert!(
+            !backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, _)| tool == "create_process_model")
+        );
+        let answer = provider.requests.lock().unwrap()[1].join("\n");
+        assert!(
+            answer.contains("create it with create_process_map"),
+            "{answer}"
+        );
+    }
+
     struct PilotSources;
     impl Sources for PilotSources {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
@@ -7598,6 +7631,11 @@ const MODEL_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const MODEL_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 fn build_items(key: &str) -> (Arc<Store>, String, i64) {
+    build_items_of(key, "detail")
+}
+
+/// As `build_items`, with the first item of the given kind.
+fn build_items_of(key: &str, kind: &str) -> (Arc<Store>, String, i64) {
     use store::WorkAction;
     let (store, run, _, pending) = pilot_review_fixture(key);
     approve_review(&store, &run, &pending);
@@ -7607,14 +7645,14 @@ fn build_items(key: &str) -> (Arc<Store>, String, i64) {
         .seed_work_items(
             &run,
             &[
-                json!({"id":"a","name":"Alpha","level":"L1","kind":"detail"}),
+                json!({"id":"a","name":"Alpha","level":"L1","kind":kind}),
                 json!({"id":"b","name":"Beta","level":"L1","kind":"detail"}),
             ],
             None,
         )
         .unwrap();
     store
-        .change_work_item(&run, epoch, WorkAction::Next(None))
+        .change_work_item(&run, epoch, WorkAction::Next(Some("a")))
         .unwrap();
     store
         .record_model(&run, epoch, MODEL_A, "Alpha", true)
