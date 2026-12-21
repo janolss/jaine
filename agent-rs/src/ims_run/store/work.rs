@@ -372,7 +372,7 @@ fn work_model_ready(tx: &Transaction, row: &Row, model_id: &str) -> Result<i64, 
             "model {model_id} is not recorded as read back; read it, then record it with ims_record_model"
         )));
     }
-    if !current_model_review(tx, row, model_id)? {
+    if !current_model_review(tx, &row.run_id, model_id)? {
         return Err(StoreError::Invalid(format!(
             "model {model_id} has no review after its last write; run review_process_model"
         )));
@@ -631,7 +631,7 @@ impl Store {
             let mut counts = Vec::new();
             for (model, verified, errors, warnings) in rows {
                 let (Some(errors), Some(warnings)) = (errors, warnings) else { return Ok(None) };
-                if !verified || !current_model_review(tx, &row, &model)? {
+                if !verified || !current_model_review(tx, &row.run_id, &model)? {
                     return Ok(None);
                 }
                 counts.push((model, errors, warnings));

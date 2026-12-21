@@ -3745,6 +3745,113 @@ pub(crate) mod agent_loop {
         );
     }
 
+    /// A link written after the review of Alpha, and a finish with no review call of its own.
+    async fn finish_after_a_link(key: &str, errors: i64) -> (Arc<Store>, String, Mock, Provider) {
+        let (store, run, epoch) = super::build_items(key);
+        let link = store::OpIntent {
+            tool: "link_document".into(),
+            class: gate::classify("link_document").unwrap(),
+            repository_id: REPO.into(),
+            target: None,
+            args_digest: "digest".into(),
+            summary: "link_document".into(),
+            args: json!({"modelId": super::MODEL_A}),
+        };
+        let op = store.begin_operation(&run, epoch, &link).unwrap();
+        store
+            .finish_operation(&run, &op, store::OpResult::Succeeded, json!({}))
+            .unwrap();
+        assert!(!store.model_review_current(&run, super::MODEL_A));
+        let backend = Mock::new(Mode::Reply(json!({
+            "modelId": super::MODEL_A,
+            "summary": {"errorCount": errors, "warningCount": 0},
+        })));
+        let provider = Provider::new(vec![
+            vec![(
+                "ims_work_item",
+                json!({"action":"finish","modelId":super::MODEL_A}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([{"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}}]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        (store, run, backend, provider)
+    }
+
+    #[tokio::test]
+    async fn finish_reviews_a_model_written_after_its_review() {
+        let (store, run, backend, provider) = finish_after_a_link("finish-reviews", 0).await;
+        assert!(
+            backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, _)| tool == "review_process_model")
+        );
+        assert_eq!(store.work_items(&run).unwrap()[0].status, "done");
+        assert!(provider.requests.lock().unwrap()[1][1].contains("Active: Beta"));
+    }
+
+    #[tokio::test]
+    async fn a_finish_refused_by_that_review_says_what_it_found() {
+        let (store, run, _, provider) = finish_after_a_link("finish-refused", 2).await;
+        assert_eq!(store.work_items(&run).unwrap()[0].status, "active");
+        let answer = provider.requests.lock().unwrap()[1].join("\n");
+        assert!(answer.contains("has 2 review error(s)"), "{answer}");
+        assert!(
+            answer.contains("JAIne ran review_process_model"),
+            "{answer}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_overview_is_not_created_as_a_process_model() {
+        let (store, run, epoch) = super::build_items_of("overview-as-map", "grouping");
+        let backend = Mock::new(Mode::Ok);
+        let provider = Provider::new(vec![
+            vec![(
+                "create_process_model",
+                json!({"repositoryId": REPO, "title": "Huvudprocesskarta"}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        run_drive(
+            &store,
+            &backend,
+            &provider,
+            &job(&store, &run, epoch, RunMode::Continue),
+        )
+        .await;
+        assert!(
+            !backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, _)| tool == "create_process_model")
+        );
+        let answer = provider.requests.lock().unwrap()[1].join("\n");
+        assert!(
+            answer.contains("create it with create_process_map"),
+            "{answer}"
+        );
+    }
+
     struct PilotSources;
     impl Sources for PilotSources {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
@@ -7528,6 +7635,11 @@ const MODEL_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const MODEL_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 fn build_items(key: &str) -> (Arc<Store>, String, i64) {
+    build_items_of(key, "detail")
+}
+
+/// As `build_items`, with the first item of the given kind.
+fn build_items_of(key: &str, kind: &str) -> (Arc<Store>, String, i64) {
     use store::WorkAction;
     let (store, run, _, pending) = pilot_review_fixture(key);
     approve_review(&store, &run, &pending);
@@ -7537,14 +7649,14 @@ fn build_items(key: &str) -> (Arc<Store>, String, i64) {
         .seed_work_items(
             &run,
             &[
-                json!({"id":"a","name":"Alpha","level":"L1","kind":"detail"}),
+                json!({"id":"a","name":"Alpha","level":"L1","kind":kind}),
                 json!({"id":"b","name":"Beta","level":"L1","kind":"detail"}),
             ],
             None,
         )
         .unwrap();
     store
-        .change_work_item(&run, epoch, WorkAction::Next(None))
+        .change_work_item(&run, epoch, WorkAction::Next(Some("a")))
         .unwrap();
     store
         .record_model(&run, epoch, MODEL_A, "Alpha", true)

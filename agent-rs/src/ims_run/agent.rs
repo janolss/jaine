@@ -275,7 +275,7 @@ fn run_tool_definitions() -> Vec<Value> {
         ),
         f(
             "ims_work_item",
-            "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and has a review_process_model with no errors after the item's last write; titles and document links count as writes. Write them first, then review, then finish. list shows every item. Work on the active item only.",
+            "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and has a review_process_model with no errors after the item's last write; titles and document links count as writes. Write them first, then finish: JAIne reviews the model again itself when it was written after its last review (not a flow map, which you review). list shows every item. Work on the active item only.",
             json!({"action": {"type": "string", "enum": ["next", "finish", "list"]},
                    "itemId": {"type": "string", "description": "next only: start this item instead of the next in order."},
                    "modelId": {"type": "string", "description": "finish only: the model built for the active item."},
@@ -1160,6 +1160,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         let mut others: Vec<String> = Vec::new();
         let single_call = calls.len() == 1;
         for call in calls {
+            // The review JAIne ran for a finish call, shown if the call is refused.
+            let mut finish_review = None;
             // A call that was sent is always awaited; only between calls may the run end.
             if d.job.cancel.is_cancelled() {
                 return End::Cancelled;
@@ -1464,20 +1466,63 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
                 answer
             } else if name.starts_with("ims_") {
-                let result = run_tool(
-                    &d,
-                    mode,
-                    &name,
-                    &args,
-                    tool_trace,
-                    &reads_since_write,
-                    wrote_since_read,
-                    review_errors.values().filter(|n| **n > 0).count(),
-                    &mut settled,
-                    &mut reconcile_reads,
-                    single_call,
-                )
-                .await;
+                let mut untranslated = false;
+                if name == "ims_work_item"
+                    && view.instruction_version == "ims-plan-v3"
+                    && mode != Mode::Reconcile
+                    && context::pilot_approved(store, run_id)
+                    && let Some((model, kind)) = stale_on_finish(store, run_id, &args)
+                {
+                    let handle = RunHandle {
+                        store,
+                        backend: d.backend,
+                        run_id,
+                        epoch,
+                        call_timeout: d.call_timeout,
+                    };
+                    let review = tokio::select! {
+                        biased;
+                        () = d.job.cancel.cancelled() => return End::Cancelled,
+                        review = review_of(&d, &handle, &view, &model, kind) => review,
+                    };
+                    if let Some(review) = review {
+                        if load_corrections(store, run_id, phase, &mut tools, &current, &review)
+                            .is_err()
+                        {
+                            return End::Failed("De valda verktygen kunde inte sparas.".into());
+                        }
+                        match record_review(store, &view, mode, epoch, &review, Some(&model)) {
+                            Ok(Some(saved)) => {
+                                review_errors.insert(saved.model, saved.errors);
+                                untranslated = store.translations_open(run_id, &model);
+                                finish_review = Some(review_for_model(&review));
+                            }
+                            Ok(None) => {}
+                            Err(why) => {
+                                let _ = store.block(run_id, epoch, why, json!({}));
+                                return End::Settled;
+                            }
+                        }
+                    }
+                }
+                let result = if untranslated {
+                    Err("the model is NOT ready for delivery: some titles are missing or identical across languages. Write every language with update_titles, then finish; only real proper names go in unchangedTitles of review_process_model.".to_owned())
+                } else {
+                    run_tool(
+                        &d,
+                        mode,
+                        &name,
+                        &args,
+                        tool_trace,
+                        &reads_since_write,
+                        wrote_since_read,
+                        review_errors.values().filter(|n| **n > 0).count(),
+                        &mut settled,
+                        &mut reconcile_reads,
+                        single_call,
+                    )
+                    .await
+                };
                 match result {
                     Ok(text) => text,
                     Err(why) => json!({"error": why}).to_string(),
@@ -1561,8 +1606,26 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     .flatten()
                     .filter(|id| unchecked_proposals.contains(*id))
                     .map(str::to_owned);
+                // An overview is a process map. Created as a process model, its name would be
+                // held to the verb form of a process, which a map does not follow.
+                let overview = name == "create_process_model"
+                    && store
+                        .active_work_item(run_id)
+                        .is_ok_and(|item| item.is_some_and(|item| item.is_overview()));
+                if overview
+                    && tools.activate("create_process_map")
+                    && store
+                        .add_tool(run_id, phase.as_str(), "create_process_map")
+                        .is_err()
+                {
+                    return End::Failed("De valda verktygen kunde inte sparas.".into());
+                }
                 let execute = handle.execute_traced(&name, args, has_repo, Some(tool_trace));
-                let outcome = if let Some(id) = unchecked_proposal {
+                let outcome = if overview {
+                    Outcome::Refused {
+                        reason: "the active work item is an overview: create it with create_process_map, not create_process_model. Keep its name from the register; a process map is not held to the verb form of a process.".into(),
+                    }
+                } else if let Some(id) = unchecked_proposal {
                     Outcome::Refused {
                         reason: format!(
                             "the proposal {id} has names that break modelM8's naming rules. Change them in the text, propose again and apply the new proposalId."
@@ -1742,7 +1805,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             Some(model) => tokio::select! {
                                 biased;
                                 () = d.job.cancel.cancelled() => return End::Cancelled,
-                                review = review_of(&d, &handle, &view, model) => review.map(|review| (model.to_owned(), result, review)),
+                                review = review_of(&d, &handle, &view, model, None) => review.map(|review| (model.to_owned(), result, review)),
                             },
                             None => None,
                         }
@@ -1861,6 +1924,13 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 return End::Failed("Den lästa källan kunde inte noteras.".into());
             }
             activity("tool.completed", completed);
+            // A refused finish says what the review JAIne ran for it found.
+            if failed && let Some(review) = finish_review {
+                text.push_str(&format!(
+                    "\n\nJAIne ran review_process_model for this finish, as the model was written after its last review:\n{}",
+                    clip(&review.to_string(), MAX_TOOL_TEXT)
+                ));
+            }
             if crate::debuglog::enabled() {
                 crate::debuglog::log(
                     "ims.tool.result",
@@ -2730,10 +2800,32 @@ async fn review_pilot_again<P: LlmProvider, B: Backend>(
         epoch,
         call_timeout: d.call_timeout,
     };
-    if let Some(review) = review_of(d, &handle, &view, &pilot.model).await {
+    if let Some(review) = review_of(d, &handle, &view, &pilot.model, None).await {
         record_review(store, &view, mode, epoch, &review, Some(&pilot.model))?;
     }
     Ok(())
+}
+
+/// The model a `finish` call closes when it was written after its last review, with the
+/// overview kind to review it as. Links and titles written after the review JAIne ran on the
+/// written model make it stale. A flow map is left to the agent, which knows its detail models.
+fn stale_on_finish(
+    store: &Store,
+    run_id: &str,
+    args: &Map<String, Value>,
+) -> Option<(String, Option<&'static str>)> {
+    if args.get("action").and_then(Value::as_str) != Some("finish") {
+        return None;
+    }
+    let model = args.get("modelId").and_then(Value::as_str)?;
+    let item = store.active_work_item(run_id).ok().flatten()?;
+    let kind = match item.form.as_str() {
+        "flow" => return None,
+        "grouping" => Some("grouping"),
+        _ => None,
+    };
+    let own = item.model_id.as_deref().is_none_or(|own| own == model);
+    (own && !store.model_review_current(run_id, model)).then(|| (model.to_owned(), kind))
 }
 
 /// The review of a model just written; `None` leaves the agent to ask for it.
@@ -2742,6 +2834,7 @@ async fn review_of<P: LlmProvider, B: Backend>(
     handle: &RunHandle<'_, B>,
     view: &RunView,
     model: &str,
+    overview_kind: Option<&str>,
 ) -> Option<Value> {
     let offered = d.modelm8_tools.as_array().is_some_and(|tools| {
         tools
@@ -2752,6 +2845,9 @@ async fn review_of<P: LlmProvider, B: Backend>(
     let mut args = json!({"repositoryId": repository, "modelId": model})
         .as_object()
         .cloned()?;
+    if let Some(kind) = overview_kind {
+        args.insert("overviewKind".into(), json!(kind));
+    }
     with_proper_names(handle.store, handle.run_id, &mut args);
     match handle.execute("review_process_model", args, true).await {
         Outcome::Done { result, .. } => match result {

@@ -476,6 +476,12 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// Whether a model has been reviewed since the last write that can have changed it.
+    pub(crate) fn model_review_current(&self, run_id: &str, model_id: &str) -> bool {
+        self.tx(|tx| current_model_review(tx, run_id, model_id))
+            .unwrap_or(false)
+    }
+
     /// Whether the latest review of a model found titles missing or identical across languages.
     pub(crate) fn translations_open(&self, run_id: &str, model_id: &str) -> bool {
         self.tx(|tx| Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM translation_reviews WHERE run_id=?1 AND model_id=?2 AND passed=0)", params![run_id, model_id], |r| r.get(0))?)).unwrap_or(false)
@@ -2007,7 +2013,7 @@ impl Store {
             let Some(model) = model else { return Ok(None) };
             let stored: Option<(String, String)> = tx.query_row("SELECT unchanged, symbol_ids FROM translation_reviews WHERE run_id=?1 AND model_id=?2", params![run_id, model], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let (unchanged, symbols) = stored.map(|(u, s)| (serde_json::from_str(&u).unwrap_or_default(), serde_json::from_str(&s).unwrap_or_default())).unwrap_or_default();
-            let current = current_model_review(tx, &row, &model)?;
+            let current = current_model_review(tx, &row.run_id, &model)?;
             Ok(Some(PilotReview { model, unchanged, current, symbols }))
         })
     }
@@ -2214,7 +2220,7 @@ impl Store {
                         .query_map([&row.run_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
                     if models.is_empty() { return Err(StoreError::Invalid("no models have been registered".into())); }
                     for (model, verified) in models {
-                        if !verified || !current_model_review(tx, row, &model)? {
+                        if !verified || !current_model_review(tx, &row.run_id, &model)? {
                             return Err(StoreError::Invalid(format!("model {model} needs a current readback and review")));
                         }
                     }
@@ -3440,10 +3446,14 @@ fn pilot_title(tx: &Transaction, row: &Row) -> Result<String, StoreError> {
 /// Whether a model's latest review is newer than every write that can have changed it. A
 /// write that names a model, or symbols only some models hold, leaves the other models'
 /// reviews as they were; a write that names nothing identifiable can have changed any.
-fn current_model_review(tx: &Transaction, row: &Row, model_id: &str) -> Result<bool, StoreError> {
+fn current_model_review(
+    tx: &Transaction,
+    run_id: &str,
+    model_id: &str,
+) -> Result<bool, StoreError> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM model_reviews WHERE run_id=?1 AND model_id=?2 AND write_seq >= COALESCE((SELECT MAX(seq) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1) AND (touches IS NULL OR EXISTS(SELECT 1 FROM json_each(touches) WHERE value=?2))),0))",
-        params![row.run_id, model_id], |r| r.get(0)
+        params![run_id, model_id], |r| r.get(0)
     )?)
 }
 
@@ -3768,7 +3778,7 @@ fn missing_delivery_checks(tx: &Transaction, row: &Row) -> Result<Vec<String>, S
     let mut models = tx.prepare("SELECT model_id FROM models WHERE run_id=?1 ORDER BY model_id")?;
     for model in models.query_map([&row.run_id], |r| r.get::<_, String>(0))? {
         let model = model?;
-        if !current_model_review(tx, row, &model)? {
+        if !current_model_review(tx, &row.run_id, &model)? {
             stale.push(model.clone());
         }
         let open: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM translation_reviews WHERE run_id=?1 AND model_id=?2 AND passed=0)", params![row.run_id, model], |r| r.get(0))?;
@@ -4020,7 +4030,7 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             problems.push(format!(
                 "process {id} (model {model}) is not verified: record it with ims_record_model"
             ));
-        } else if !current_model_review(tx, row, model)? {
+        } else if !current_model_review(tx, &row.run_id, model)? {
             problems.push(format!("process {id} (model {model}) has no review after the last write to the repository: run review_process_model on it, then ims_record_model"));
         }
     }
@@ -4055,7 +4065,7 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
     }
     for (model, verified, errors, warnings) in rows {
         if !verified
-            || !current_model_review(tx, row, &model)?
+            || !current_model_review(tx, &row.run_id, &model)?
             || errors.is_none()
             || warnings.is_none()
         {
@@ -4224,7 +4234,7 @@ fn validate_plan_decision(
                 "the created pilot model must be read back and verified".into(),
             ));
         }
-        if !current_model_review(tx, row, &model)? {
+        if !current_model_review(tx, &row.run_id, &model)? {
             return Err(StoreError::Invalid(
                 "the pilot model needs a current modelM8 review".into(),
             ));
@@ -4287,7 +4297,7 @@ fn validate_forked_pilot(
             params![row.run_id, model],
             |r| r.get(0),
         )?;
-        if !verified || !current_model_review(tx, row, &model)? {
+        if !verified || !current_model_review(tx, &row.run_id, &model)? {
             return Err(StoreError::Invalid(
                 "read back and review the inherited pilot before requesting build access".into(),
             ));
