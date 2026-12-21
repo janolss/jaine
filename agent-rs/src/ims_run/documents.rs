@@ -62,9 +62,45 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_lowercase)
 }
 
+/// Phrases that file names write as an abbreviation.
+const ABBREVIATED: &[(&[&str], &str)] = &[
+    (&["medicinteknisk", "produkt"], "mtp"),
+    (&["medicintekniska", "produkter"], "mtp"),
+    (&["nationella", "medicinska", "informationssystem"], "nmi"),
+];
+
+fn abbreviated(mut all: Vec<String>) -> Vec<String> {
+    for (phrase, short) in ABBREVIATED {
+        while let Some(at) = all
+            .windows(phrase.len())
+            .position(|w| w.iter().zip(*phrase).all(|(word, part)| word == part))
+        {
+            all.splice(at..at + phrase.len(), [short.to_string()]);
+        }
+    }
+    all
+}
+
+/// The kind a document is linked as. Its name decides it where it says what it is; otherwise
+/// what the agent gave holds.
+pub(super) fn kind_for(name: &str, given: &str) -> &'static str {
+    match DocumentType::of(name) {
+        DocumentType::Template | DocumentType::Checklist | DocumentType::Form => "support",
+        DocumentType::Policy | DocumentType::Guideline => "governing",
+        DocumentType::Guidance | DocumentType::Instruction | DocumentType::Procedure => {
+            "instruction"
+        }
+        DocumentType::Other => match given.trim() {
+            "governing" => "governing",
+            "instruction" => "instruction",
+            _ => "support",
+        },
+    }
+}
+
 /// The words that name a document, and the numbers of its version and date.
 fn name_of(text: &str) -> (BTreeSet<String>, Vec<u64>) {
-    let all: Vec<String> = words(text).collect();
+    let all: Vec<String> = abbreviated(words(text).collect());
     let number = |word: &str| word.chars().all(|c| c.is_ascii_digit());
     let marker = all.iter().position(|word| {
         word == "ver"
@@ -289,18 +325,55 @@ fn placed(written: &Value) -> Vec<Placed<'_>> {
         .collect()
 }
 
+/// The words of a step or a title, cut so that their forms meet: "upprättas" and "Upprätta".
+fn stems(text: &str) -> HashSet<String> {
+    words(text)
+        .filter(|word| {
+            word.chars().count() > 2
+                && !matches!(
+                    word.as_str(),
+                    "och"
+                        | "eller"
+                        | "att"
+                        | "som"
+                        | "med"
+                        | "för"
+                        | "till"
+                        | "den"
+                        | "det"
+                        | "the"
+                        | "and"
+                )
+        })
+        .map(|word| word.chars().take(5).collect())
+        .collect()
+}
+
 /// The activity a step of the inventoried flow became: the one whose title shares the most
-/// words with it, if it shares most of its words and no other does as well.
+/// words with it. Most words of the shorter of the two must be shared, so that the step
+/// "Testa" finds "Testa systemkrav", and no other activity may do as well.
 fn activity_of<'a, 'b>(step: &str, activities: &'b [&'a Placed<'a>]) -> Option<&'b Placed<'a>> {
-    let step: HashSet<String> = words(step).collect();
+    // What a step says in parentheses explains it; the activity is named after the rest.
+    let head = step.split('(').next().unwrap_or(step);
+    let step = stems(head);
     let mut scored: Vec<(f64, &Placed)> = activities
         .iter()
         .map(|activity| {
-            let title: HashSet<String> = words(activity.title).collect();
+            let title = stems(activity.title);
             let shared = title.intersection(&step).count();
-            (shared as f64 / title.len().max(1) as f64, *activity)
+            let shorter = title.len().min(step.len()).max(1);
+            // Between two that share as much, the one with fewer other words is nearer.
+            let nearness = shared as f64 / title.len().max(step.len()).max(1) as f64;
+            (
+                if shared as f64 / shorter as f64 >= 0.6 {
+                    nearness
+                } else {
+                    0.0
+                },
+                *activity,
+            )
         })
-        .filter(|(score, _)| *score >= 0.6)
+        .filter(|(score, _)| *score > 0.0)
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     match scored.as_slice() {
@@ -489,6 +562,44 @@ mod tests {
             title_among("Stöd/Instruktion Klassning v1.1.pdf", &files),
             "Instruktion Klassning v1.1"
         );
+    }
+
+    #[test]
+    fn the_name_decides_the_kind_and_abbreviations_are_understood() {
+        assert_eq!(kind_for("Anvisning Krav", "governing"), "instruction");
+        assert_eq!(kind_for("Mall Testrapport", "instruction"), "support");
+        assert_eq!(kind_for("Policy Säkerhet", "support"), "governing");
+        assert_eq!(kind_for("Delegationsordningen", "governing"), "governing");
+        let files = ["a/Anvisning Produktframtagning MTP v1.1 2025-11-26.pdf".to_owned()];
+        assert_eq!(
+            find_file(
+                "Anvisning Produktframtagning medicinteknisk produkt",
+                Kind::Instruction,
+                &files
+            ),
+            Some(files[0].as_str())
+        );
+    }
+
+    #[test]
+    fn a_short_step_finds_its_activity_unless_two_could_be_it() {
+        let activity = |title: &'static str, id: &'static str| Placed {
+            title,
+            symbol_id: id,
+            object_type: "activity",
+            place: "",
+        };
+        let all = [
+            activity("Testa systemkrav", "t"),
+            activity("Analysera behov", "a"),
+            activity("Analysera risker", "r"),
+        ];
+        let activities: Vec<&Placed> = all.iter().collect();
+        let found = |step: &str| activity_of(step, &activities).map(|a| a.symbol_id);
+        assert_eq!(found("Testa (inom systemtest)"), Some("t"));
+        assert_eq!(found("Analysera risker"), Some("r"));
+        assert_eq!(found("Analysera"), None);
+        assert_eq!(found("Frysa"), None);
     }
 
     #[test]

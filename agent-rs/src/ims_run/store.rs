@@ -1195,11 +1195,17 @@ impl Store {
                 .collect::<Result<_, _>>()?;
             rows.into_iter()
                 .map(|(source_id, name, flows, no_flows)| {
+                    let mut flows: Vec<super::inventory::Flow> = serde_json::from_str(&flows)
+                        .map_err(|_| StoreError::Storage("invalid stored inventory".into()))?;
+                    // Also for what was saved before the name of a document decided its kind.
+                    for document in flows.iter_mut().flat_map(|flow| &mut flow.documents) {
+                        document.kind =
+                            super::documents::kind_for(&document.name, &document.kind).to_owned();
+                    }
                     Ok(super::inventory::Inventoried {
                         source_id,
                         name,
-                        flows: serde_json::from_str(&flows)
-                            .map_err(|_| StoreError::Storage("invalid stored inventory".into()))?,
+                        flows,
                         no_flows,
                     })
                 })
