@@ -172,6 +172,19 @@ impl Store {
         })
     }
 
+    /// Whether the run has put the source files into this repository.
+    pub(crate) fn documents_registered(&self, run: &str, repository: &str) -> bool {
+        self.tx(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND kind='documents.registered'
+                 AND json_extract(data,'$.repositoryId')=?2)",
+                params![run, repository],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .unwrap_or(false)
+    }
+
     pub(crate) fn excluded_sources(
         &self,
         run: &str,

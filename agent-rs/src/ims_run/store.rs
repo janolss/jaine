@@ -3139,7 +3139,7 @@ fn validate_write_scope(
         )
         .map_err(|_| "pilot scope is unavailable".to_owned())?;
     match intent.tool.as_str() {
-        "lock_write_repository" | "create_document_root" | "create_document_type" | "create_description_type" => Ok(()),
+        "lock_write_repository" | "create_document_root" | "create_document_type" | "create_document_list" | "create_description_type" => Ok(()),
         "run_ims_document_smoke" if create_op.is_none() && model_id.is_none() => Ok(()),
         "link_document" if ["symbolId", "documentIds", "updateDocumentId", "updateDocumentBody"].iter().all(|key| intent.args.get(*key).is_none_or(Value::is_null)) => Ok(()),
         "create_process_model" if create_op.is_none() && model_id.is_none()

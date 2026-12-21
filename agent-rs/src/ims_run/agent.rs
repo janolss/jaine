@@ -272,7 +272,7 @@ fn run_tool_definitions() -> Vec<Value> {
                        "documents": {"type": "array", "description": "Every other document the source names for this flow, and the source itself where one of its sections says how one step is done.",
                            "items": {"type": "object", "properties": {
                                "name": {"type": "string", "description": "As the source writes it, or the file name."},
-                               "step": {"type": "string", "description": "The step, exactly as in steps; leave out for the whole flow."},
+                               "step": {"type": "string", "description": "The step where the source uses or mentions the document, exactly as in steps. Give it whenever one step does; leave out only for the whole flow."},
                                "kind": {"type": "string", "enum": ["support", "governing", "instruction"], "description": "support: a template, form or checklist. governing: a policy or guideline. instruction: a work instruction for how the step is done."}},
                                "required": ["name", "kind"]}}},
                        "required": ["id", "name", "start", "end", "steps"]}},
@@ -622,6 +622,40 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
             Setup::Block(why) => {
                 let _ = store.block(run_id, epoch, &why, json!({}));
+                return End::Settled;
+            }
+        }
+    }
+    // Every source file becomes a document before anything links one, so that each gets its
+    // type: a document used again keeps what it was made with. It waits for the pilot model,
+    // since a new document type would ask for the smoke test again before it.
+    if mode != Mode::Reconcile
+        && view.instruction_version == "ims-plan-v3"
+        && offered(&d, "link_document")
+        && let Some(mandate) = view.mandate.as_ref()
+        && matches!(
+            store.pilot_to_set_up(run_id, &mandate.decision_id),
+            Ok(None)
+        )
+    {
+        let handle = RunHandle {
+            store,
+            backend: d.backend,
+            run_id,
+            epoch,
+            call_timeout: d.call_timeout,
+        };
+        let lists = offered(&d, "create_document_list");
+        match super::filing::register(&handle, &view, lists, &d.job.cancel).await {
+            // The run goes on: the model is built, and links make their own documents.
+            Ok(()) | Err(super::filing::Stop::Failed(_)) => {}
+            Err(super::filing::Stop::Unknown(reason)) => {
+                let _ = store.block(
+                    run_id,
+                    epoch,
+                    &format!("Oklart om en ändring blev gjord ({reason}). Inga fler ändringar före kontroll."),
+                    json!({}),
+                );
                 return End::Settled;
             }
         }
@@ -1821,15 +1855,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let mut linked_note = String::new();
                 let review = match review {
                     Some((model, written, review))
-                        if name == "apply_model_proposal" && links_offered(&d) =>
+                        if name == "apply_model_proposal" && offered(&d, "link_document") =>
                     {
-                        match link_documents(&handle, &view, written, &review).await {
-                            Linking::Unknown(reason) => {
+                        match super::filing::link(&handle, &view, &model, written).await {
+                            Err(super::filing::Stop::Unknown(reason)) => {
                                 let _ = store.block(run_id, epoch, &format!("Oklart om en ändring blev gjord ({reason}). Inga fler ändringar före kontroll."), json!({}));
                                 return End::Settled;
                             }
-                            Linking::Done { linked, note } => {
-                                linked_note = note;
+                            Err(super::filing::Stop::Failed(_)) => Some((model, written, review)),
+                            Ok((linked, note)) => {
+                                linked_note = clip(&note, MAX_TOOL_TEXT / 4);
                                 // The links are writes, so the model is reviewed after them.
                                 let review = match linked {
                                     0 => review,
@@ -2861,111 +2896,12 @@ fn stale_on_finish(
     (own && !store.model_review_current(run_id, model)).then(|| (model.to_owned(), kind))
 }
 
-fn links_offered<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>) -> bool {
+fn offered<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, tool: &str) -> bool {
     d.modelm8_tools.as_array().is_some_and(|tools| {
         tools
             .iter()
-            .any(|tool| tool["function"]["name"] == "link_document")
+            .any(|offered| offered["function"]["name"] == tool)
     })
-}
-
-enum Linking {
-    /// The number of files linked, and what the agent is told.
-    Done { linked: usize, note: String },
-    /// A link may or may not have been made.
-    Unknown(String),
-}
-
-/// Links the source files to the document symbols and activities of a model just written.
-async fn link_documents<B: Backend>(
-    handle: &RunHandle<'_, B>,
-    view: &RunView,
-    written: &Value,
-    review: &Value,
-) -> Linking {
-    let none = Linking::Done {
-        linked: 0,
-        note: String::new(),
-    };
-    let (store, run_id) = (handle.store, handle.run_id);
-    let (Some(repository), Ok(files)) = (view.repository_id.as_deref(), store.source_names(run_id))
-    else {
-        return none;
-    };
-    let flow = context::current_flow(store, view);
-    let plan = super::documents::plan(written, flow.as_ref(), &files);
-    let languages = review_languages(review);
-    let Some(default) = languages.first() else {
-        return none;
-    };
-    let (mut done, mut open) = (Vec::new(), plan.open);
-    for link in plan.links {
-        let title = super::documents::title(&link.file);
-        let titles: Map<String, Value> = languages
-            .iter()
-            .map(|id| (id.clone(), json!(title)))
-            .collect();
-        let args = json!({"repositoryId": repository, "symbolId": link.symbol_id,
-            "documentRootKey": "ims-sources", "relativePath": link.file, "title": title,
-            "languageId": default, "titles": titles});
-        let Value::Object(args) = args else {
-            continue;
-        };
-        match handle.execute("link_document", args, true).await {
-            Outcome::Done { .. } => done.push(format!("{} → {}", title, link.symbol)),
-            Outcome::Unknown { reason, .. } => return Linking::Unknown(reason),
-            _ => open.push(format!(
-                "Linking {} to \"{}\" (symbolId {}) failed.",
-                json!(link.file),
-                link.symbol,
-                link.symbol_id
-            )),
-        }
-    }
-    let linked = done.len();
-    if done.is_empty() && open.is_empty() {
-        return none;
-    }
-    let _ = store.activity(
-        run_id,
-        handle.epoch,
-        "documents.linked",
-        "Dokument länkade till modellen",
-        json!({"linked": done, "open": open}),
-    );
-    let mut note = String::new();
-    if linked > 0 {
-        note.push_str(&format!(
-            "\nJAIne has linked these files, do not link them again: {}.",
-            done.join("; ")
-        ));
-    }
-    if !open.is_empty() {
-        note.push_str("\nJAIne, documents still open:\n- ");
-        note.push_str(&open.join("\n- "));
-    }
-    Linking::Done {
-        linked,
-        note: clip(&note, MAX_TOOL_TEXT / 4),
-    }
-}
-
-/// The ids of the repository's languages as a review states them, the default one first.
-fn review_languages(review: &Value) -> Vec<String> {
-    let mut languages: Vec<(bool, String)> = review
-        .pointer("/translations/languages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|language| {
-            Some((
-                language["default"] != true,
-                language["id"].as_str()?.to_owned(),
-            ))
-        })
-        .collect();
-    languages.sort_by_key(|(other, _)| *other);
-    languages.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The review of a model just written; `None` leaves the agent to ask for it.

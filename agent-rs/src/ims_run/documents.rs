@@ -31,6 +31,8 @@ pub(super) struct Plan {
     pub(super) links: Vec<Link>,
     /// What the agent has to decide or add, one line each.
     pub(super) open: Vec<String>,
+    /// References for the whole flow that are deliberately not linked, for the run's record.
+    pub(super) unlinked: Vec<String>,
 }
 
 fn file_name(path: &str) -> &str {
@@ -93,7 +95,96 @@ fn name_of(text: &str) -> (BTreeSet<String>, Vec<u64>) {
     (key, version)
 }
 
-fn archived(path: &str) -> bool {
+/// What kind of document a source file is, from its name.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum DocumentType {
+    Template,
+    Checklist,
+    Form,
+    Policy,
+    Guideline,
+    Guidance,
+    Instruction,
+    Procedure,
+    Other,
+}
+
+impl DocumentType {
+    /// The first word of the file name that names a kind, else template by folder or format.
+    pub(super) fn of(path: &str) -> Self {
+        words(split_extension(path).0)
+            .find_map(|word| match word.as_str() {
+                "mall" | "mallen" | "mallar" | "template" => Some(Self::Template),
+                "checklista" | "checklist" => Some(Self::Checklist),
+                "blankett" | "formulär" | "form" => Some(Self::Form),
+                "policy" => Some(Self::Policy),
+                "riktlinje" | "riktlinjer" | "guideline" => Some(Self::Guideline),
+                "anvisning" | "anvisningar" => Some(Self::Guidance),
+                "instruktion" | "instruction" => Some(Self::Instruction),
+                "rutin" | "rutinbeskrivning" | "procedure" => Some(Self::Procedure),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                if super::inventory::deferred(path) {
+                    Self::Template
+                } else {
+                    Self::Other
+                }
+            })
+    }
+
+    fn names(self) -> [&'static str; 4] {
+        match self {
+            Self::Template => ["Mall", "Template", "Mallar", "Templates"],
+            Self::Checklist => ["Checklista", "Checklist", "Checklistor", "Checklists"],
+            Self::Form => ["Blankett", "Form", "Blanketter", "Forms"],
+            Self::Policy => ["Policy", "Policy", "Policys", "Policies"],
+            Self::Guideline => ["Riktlinje", "Guideline", "Riktlinjer", "Guidelines"],
+            Self::Guidance => ["Anvisning", "Guidance", "Anvisningar", "Guidance"],
+            Self::Instruction => [
+                "Instruktion",
+                "Instruction",
+                "Instruktioner",
+                "Instructions",
+            ],
+            Self::Procedure => ["Rutin", "Procedure", "Rutiner", "Procedures"],
+            Self::Other => [
+                "Övrigt dokument",
+                "Other document",
+                "Övriga dokument",
+                "Other documents",
+            ],
+        }
+    }
+
+    /// The name of the document type, in Swedish or English.
+    pub(super) fn name(self, swedish: bool) -> &'static str {
+        self.names()[usize::from(!swedish)]
+    }
+
+    /// The name of the saved list of the documents of the type.
+    pub(super) fn list_name(self, swedish: bool) -> &'static str {
+        self.names()[2 + usize::from(!swedish)]
+    }
+}
+
+/// The title of a file's document: its name, with the format when another file of the
+/// folder has the same name, so that the two are not taken for duplicates.
+pub(super) fn title_among(path: &str, files: &[String]) -> String {
+    let stem = title(path).to_lowercase();
+    let twins = files
+        .iter()
+        .filter(|file| !archived(file) && title(file).to_lowercase() == stem)
+        .count();
+    let extension = split_extension(path).1;
+    if twins > 1 && !extension.is_empty() {
+        format!("{} ({extension})", title(path))
+    } else {
+        title(path).to_owned()
+    }
+}
+
+pub(super) fn archived(path: &str) -> bool {
     path.rsplit(['/', '\\']).skip(1).any(|folder| {
         matches!(
             folder.trim().to_lowercase().as_str(),
@@ -282,17 +373,24 @@ pub(super) fn plan(written: &Value, flow: Option<&Flow>, files: &[String]) -> Pl
             "governing" => Kind::Governing,
             _ => Kind::Support,
         };
-        let file = find_file(&document.name, kind, files);
+        // Without a step only a policy or guideline is linked, to the process itself. The
+        // rest are mostly lists of related documents, which would bury the model in links.
+        if document.step.is_empty() {
+            if drawn.contains(document.name.as_str()) {
+                continue;
+            }
+            match (kind, find_file(&document.name, kind, files), process) {
+                (Kind::Governing, Some(file), Some(symbol)) => link(&mut plan, symbol, file),
+                _ => plan.unlinked.push(document.name.clone()),
+            }
+            continue;
+        }
         if kind != Kind::Instruction {
             if !drawn.contains(document.name.as_str()) {
                 plan.open.push(format!(
-                    "The source refers to \"{}\"{} but it is not on the model: add it with {} and link_document if it belongs to a step.",
+                    "The source refers to \"{}\" at the step \"{}\" but it is not on the model: add it with {} and link_document if it belongs to a step.",
                     document.name,
-                    if document.step.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" at the step \"{}\"", document.step)
-                    },
+                    document.step,
                     if kind == Kind::Governing {
                         "set_activity_controls"
                     } else {
@@ -302,19 +400,14 @@ pub(super) fn plan(written: &Value, flow: Option<&Flow>, files: &[String]) -> Pl
             }
             continue;
         }
-        let Some(file) = file else {
+        let Some(file) = find_file(&document.name, kind, files) else {
             plan.open.push(format!(
                 "No single source file for the instruction \"{}\".",
                 document.name
             ));
             continue;
         };
-        let target = if document.step.is_empty() {
-            process
-        } else {
-            activity_of(&document.step, &activities)
-        };
-        match target {
+        match activity_of(&document.step, &activities) {
             Some(symbol) => link(&mut plan, symbol, file),
             None => plan.open.push(format!(
                 "Link the instruction with relativePath {} to the activity that does the step \"{}\".",
@@ -378,6 +471,27 @@ mod tests {
     }
 
     #[test]
+    fn a_file_name_gives_the_type_and_twins_keep_their_format_in_the_title() {
+        let of = |name: &str| DocumentType::of(name).name(true);
+        assert_eq!(of("Stöd/Mall GSPR checklista v1.docx"), "Mall");
+        assert_eq!(of("Stöd/Anvisning Krav.pdf"), "Anvisning");
+        assert_eq!(of("Mallar/Intyg.docx"), "Mall");
+        assert_eq!(of("Stöd/Delegationsordning.pdf"), "Övrigt dokument");
+        let files = files();
+        assert_eq!(
+            title_among(
+                "Stöd/Policy Informationssäkerhet v1.0 2025-10-30.pdf",
+                &files
+            ),
+            "Policy Informationssäkerhet v1.0 2025-10-30 (pdf)"
+        );
+        assert_eq!(
+            title_among("Stöd/Instruktion Klassning v1.1.pdf", &files),
+            "Instruktion Klassning v1.1"
+        );
+    }
+
+    #[test]
     fn nothing_is_linked_when_the_file_cannot_be_told() {
         let files = files();
         assert_eq!(find_file("Avtal", Kind::Support, &files), None);
@@ -416,6 +530,7 @@ mod tests {
                 ),
                 document("Policy Informationssäkerhet", "", "governing"),
                 document("Instruktion Klassning", "Något helt annat", "instruction"),
+                document("Instruktion Klassning", "", "instruction"),
             ],
         };
         let plan = plan(&written, Some(&flow), &files());
@@ -429,10 +544,11 @@ mod tests {
             [
                 ("d1", "Mall GSPR checklista ver 1.1 20240101"),
                 ("a1", "Instruktion Klassning v1.1"),
+                ("p", "Policy Informationssäkerhet v1.0 2025-10-30"),
             ]
         );
-        assert_eq!(plan.open.len(), 2, "{:?}", plan.open);
-        assert!(plan.open[0].contains("set_activity_controls"));
-        assert!(plan.open[1].contains("Något helt annat"));
+        assert_eq!(plan.open.len(), 1, "{:?}", plan.open);
+        assert!(plan.open[0].contains("Något helt annat"));
+        assert_eq!(plan.unlinked, ["Instruktion Klassning"]);
     }
 }

@@ -521,6 +521,59 @@ fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
 }
 
 /// A run whose pilot write has been approved.
+fn template_source() -> inventory::SourceEntry {
+    inventory::SourceEntry {
+        source_id: "t".into(),
+        name: "Stöd/Mall GSPR checklista v1.0.docx".into(),
+        status: "readable".into(),
+        chars: 80,
+    }
+}
+
+/// A modelM8 that answers each tool as the filing of documents expects.
+#[derive(Default)]
+struct FilingBackend {
+    calls: std::sync::Mutex<Vec<(String, Value)>>,
+}
+
+impl FilingBackend {
+    fn tools(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(tool, _)| tool.clone())
+            .collect()
+    }
+}
+
+impl Backend for FilingBackend {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, BackendError> {
+        if tool == "list_languages" {
+            return Ok(json!({"data": [
+                {"uuid": "en", "locale": "en_GB"},
+                {"uuid": "sv", "locale": "sv_SE", "defaultLanguage": true},
+            ]}));
+        }
+        self.calls.lock().unwrap().push((tool.to_owned(), args));
+        Ok(match tool {
+            "list_document_types" => {
+                json!({"data": {"documentTypes": [{"uuid": "policy", "title": "Policy"}]}})
+            }
+            "create_document_type" => json!({"data": {"uuid": "template"}}),
+            "link_document" => json!({"data": {"documentId": "doc"}}),
+            "apply_model_proposal" => json!({"data": {"modelId": MODEL_A, "placed": [
+                {"title": "GSPR checklista", "objectType": "core_document", "symbolId": "d1", "kind": "usedBy"},
+                {"title": "Okänd blankett", "objectType": "core_document", "symbolId": "d2", "kind": "usedBy"},
+            ]}}),
+            "review_process_model" => {
+                json!({"modelId": MODEL_A, "summary": {"errorCount": 0, "warningCount": 0}})
+            }
+            _ => json!({"ok": true}),
+        })
+    }
+}
+
 fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
     approved_pilot_in(key, &[])
 }
@@ -1441,6 +1494,34 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     assert!(
         refused.contains("link_documents_to_exclusive_model_symbol"),
         "{refused}"
+    );
+    // JAIne's own filing follows the same scope: the pilot's files are attached that way.
+    store
+        .remember_manifest(&run.run_id, epoch, &[template_source()])
+        .unwrap();
+    let backend = FilingBackend::default();
+    let view = store.view(&run.run_id).unwrap().unwrap();
+    let written = json!({"data": {"placed": [
+        {"title": "GSPR checklista", "objectType": "core_document", "symbolId": "d1", "kind": "usedBy"},
+    ]}});
+    let (linked, note) = super::filing::link(
+        &RunHandle {
+            store: &store,
+            backend: &backend,
+            run_id: &run.run_id,
+            epoch,
+            call_timeout: Duration::from_secs(2),
+        },
+        &view,
+        model,
+        &written,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("linking failed"));
+    assert_eq!(linked, 1, "{note}");
+    assert_eq!(
+        backend.tools().last().unwrap(),
+        "link_documents_to_exclusive_model_symbol"
     );
     store
         .record_model(&run.run_id, epoch, model, "Pilotprocess", true)
@@ -3741,30 +3822,12 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
-    async fn an_applied_model_gets_its_source_files_linked() {
+    async fn source_files_are_filed_before_the_build_and_linked_to_a_written_model() {
         let (store, run, epoch) = super::build_items("link-files");
         store
-            .remember_manifest(
-                &run,
-                epoch,
-                &[inventory::SourceEntry {
-                    source_id: "t".into(),
-                    name: "Stöd/Mall GSPR checklista v1.0.docx".into(),
-                    status: "readable".into(),
-                    chars: 80,
-                }],
-            )
+            .remember_manifest(&run, epoch, &[super::template_source()])
             .unwrap();
-        let backend = Mock::new(Mode::Reply(json!({
-            "modelId": super::MODEL_A,
-            "data": {"modelId": super::MODEL_A, "placed": [
-                {"title": "GSPR checklista", "objectType": "core_document", "symbolId": "d1", "kind": "usedBy"},
-                {"title": "Okänd blankett", "objectType": "core_document", "symbolId": "d2", "kind": "usedBy"},
-            ]},
-            "summary": {"errorCount": 0, "warningCount": 0},
-            "translations": {"passed": true, "languages": [
-                {"id": "en"}, {"id": "sv", "default": true}]},
-        })));
+        let backend = super::FilingBackend::default();
         let provider = Provider::new(vec![
             vec![(
                 "apply_model_proposal",
@@ -3773,7 +3836,7 @@ pub(crate) mod agent_loop {
             vec![("ims_block", json!({"reason":"test complete"}))],
         ]);
         let sources: Arc<dyn Sources> = Arc::new(FakeSources);
-        let catalogue = json!(["apply_model_proposal", "link_document", "review_process_model"]
+        let catalogue = json!(["apply_model_proposal", "link_document", "create_document_list", "review_process_model"]
             .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]})));
         drive(Drive {
             provider: &provider,
@@ -3788,23 +3851,39 @@ pub(crate) mod agent_loop {
             inference_policy: Default::default(),
         })
         .await;
-        let calls = backend.calls.lock().unwrap();
-        let tools: Vec<&str> = calls.iter().map(|(tool, _)| tool.as_str()).collect();
-        // Reviewed again after the link, which is a write.
         assert_eq!(
-            tools[..4],
+            backend.tools()[..11],
             [
+                // Filed with its type and a list, before anything is written.
+                "list_document_types",
+                "create_document_type",
+                "link_document",
+                "create_document_list",
                 "apply_model_proposal",
                 "review_process_model",
+                // Linked: the document again (it is reused), then attached to the symbol.
+                "list_document_types",
+                "create_document_type",
                 "link_document",
-                "review_process_model"
+                "link_document",
+                // Reviewed again, since a link is a write.
+                "review_process_model",
             ]
         );
-        let link = &calls[2].1;
-        assert_eq!(link["symbolId"], "d1");
-        assert_eq!(link["relativePath"], "Stöd/Mall GSPR checklista v1.0.docx");
-        assert_eq!(link["languageId"], "sv");
-        assert_eq!(link["titles"]["en"], "Mall GSPR checklista v1.0");
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(calls[2].1["documentTypeIds"], json!(["template"]));
+        assert_eq!(
+            calls[2].1["relativePath"],
+            "Stöd/Mall GSPR checklista v1.0.docx"
+        );
+        assert_eq!(calls[2].1["languageId"], "sv");
+        assert_eq!(calls[2].1["titles"]["en"], "Mall GSPR checklista v1.0");
+        assert_eq!(
+            calls[3].1["titles"],
+            json!({"sv": "Mallar", "en": "Templates"})
+        );
+        assert_eq!(calls[9].1["symbolId"], "d1");
+        assert_eq!(calls[9].1["documentIds"], json!(["doc"]));
         let answer = provider.requests.lock().unwrap()[1].join("\n");
         assert!(answer.contains("do not link them again"), "{answer}");
         assert!(answer.contains("Okänd blankett"), "{answer}");
