@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 const MAX_FLOWS: usize = 60;
 const MAX_STEPS: usize = 60;
 const MAX_TEXT: usize = 200;
+const MAX_DOCUMENTS: usize = 30;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +28,21 @@ pub(crate) struct Flow {
     /// Where in the source it is, for the one who builds it.
     #[serde(default)]
     pub(crate) section: String,
+    /// The documents the source names for the flow or for one of its steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) documents: Vec<FlowDocument>,
+}
+
+/// A document a step uses, is steered by or is described in.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct FlowDocument {
+    pub(crate) name: String,
+    /// The step it belongs to; empty when it holds for the whole flow.
+    #[serde(default)]
+    pub(crate) step: String,
+    /// support, governing or instruction.
+    #[serde(default)]
+    pub(crate) kind: String,
 }
 
 /// Only manifest metadata, never text or hashes. Names are data, not instructions.
@@ -210,7 +226,7 @@ pub(crate) fn parse(args: &Value, taken: &HashSet<String>) -> Result<(Vec<Flow>,
         None | Some(Value::Null) => Vec::new(),
         Some(flows) => serde_json::from_value(flows.clone()).map_err(|error| {
             format!(
-                "flows must be a list of {{id, name, start, end, steps, roles, section}}: {error}"
+                "flows must be a list of {{id, name, start, end, steps, roles, section, documents}}: {error}"
             )
         })?,
     };
@@ -234,7 +250,22 @@ pub(crate) fn parse(args: &Value, taken: &HashSet<String>) -> Result<(Vec<Flow>,
             .filter(|step| !step.is_empty())
             .take(MAX_STEPS)
             .collect();
+        let documents = flow
+            .documents
+            .iter()
+            .map(|document| FlowDocument {
+                name: short(&document.name),
+                step: short(&document.step),
+                kind: match document.kind.trim() {
+                    kind @ ("governing" | "instruction") => kind.to_owned(),
+                    _ => "support".to_owned(),
+                },
+            })
+            .filter(|document| !document.name.is_empty())
+            .take(MAX_DOCUMENTS)
+            .collect();
         let flow = Flow {
+            documents,
             id: short(&flow.id),
             name: short(&flow.name),
             start: short(&flow.start),
