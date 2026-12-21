@@ -123,10 +123,22 @@ fn name_of(text: &str) -> (BTreeSet<String>, Vec<u64>) {
         .filter(|word| {
             !matches!(
                 word.as_str(),
-                "mall" | "mallen" | "mallar" | "template" | "för"
+                "mall"
+                    | "mallen"
+                    | "mallar"
+                    | "template"
+                    | "för"
+                    | "i"
+                    | "av"
+                    | "på"
+                    | "om"
+                    | "och"
+                    | "en"
+                    | "ett"
             )
         })
-        .cloned()
+        // Forms of a word meet: "genomförande" and "genomförandet", "regelverket" and "regelverken".
+        .map(|word| word.chars().take(7).collect())
         .collect();
     (key, version)
 }
@@ -579,6 +591,30 @@ mod tests {
             ),
             Some(files[0].as_str())
         );
+    }
+
+    #[test]
+    fn small_words_and_word_endings_do_not_hide_a_file() {
+        let files = [
+            "m/Instruktion för genomförandet av riskanalys ver 1 91 20240604.pdf".to_owned(),
+            "m/Anvisning Dokumenthantering Ineras ledningssystem v3.2 2026-04-20.pdf".to_owned(),
+            "m/Instruktion Revision enligt medicintekniska regelverken v3.0 2025-11-20.pdf"
+                .to_owned(),
+        ];
+        let found = |name: &str| find_file(name, Kind::Instruction, &files);
+        assert_eq!(
+            found("Instruktion Genomförande av riskanalys"),
+            Some(files[0].as_str())
+        );
+        assert_eq!(
+            found("Anvisning Dokumenthantering i Ineras ledningssystem"),
+            Some(files[1].as_str())
+        );
+        assert_eq!(
+            found("Instruktion Revision enligt medicintekniska regelverket"),
+            Some(files[2].as_str())
+        );
+        assert_eq!(found("Instruktion Revision av ekonomi"), None);
     }
 
     #[test]
