@@ -147,6 +147,15 @@ pub(super) fn find_file<'a>(reference: &str, kind: Kind, files: &'a [String]) ->
             })
             .collect();
     }
+    // A symbol may be named more fully than the template it stands for.
+    if found.is_empty() && kind == Kind::Support {
+        found = named
+            .iter()
+            .filter(|(file, key, _)| {
+                key.len() > 1 && key.is_subset(&wanted) && super::inventory::deferred(file)
+            })
+            .collect();
+    }
     if found
         .iter()
         .map(|(_, key, _)| key)
@@ -334,6 +343,7 @@ mod tests {
             "Stöd/Instruktion Klassning v1.1.pdf",
             "Stöd/Mall Avtal kund.docx",
             "Stöd/Mall Avtal leverantör.docx",
+            "Stöd/Mall för säkerhetsmeddelande FSN ver 1.0.docx",
         ]
         .map(String::from)
         .into()
@@ -352,6 +362,18 @@ mod tests {
         assert_eq!(
             find_file("Policy Informationssäkerhet", Kind::Governing, &files),
             Some("Stöd/Policy Informationssäkerhet v1.0 2025-10-30.pdf")
+        );
+    }
+
+    #[test]
+    fn a_symbol_may_say_more_than_the_name_of_its_template() {
+        assert_eq!(
+            find_file(
+                "Säkerhetsmeddelande till marknaden – FSN",
+                Kind::Support,
+                &files()
+            ),
+            Some("Stöd/Mall för säkerhetsmeddelande FSN ver 1.0.docx")
         );
     }
 
