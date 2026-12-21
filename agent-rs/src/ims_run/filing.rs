@@ -58,11 +58,26 @@ fn titles(languages: &[(String, String)], title: impl Fn(bool) -> String) -> Map
         .collect()
 }
 
+/// The locale of a language row. 2c8 does not give one, so it is the decided language that
+/// the row's name stands for; a repository with one language has the first decided.
+fn locale_of(row: &Value, decided: &[String]) -> Option<String> {
+    let name = row["name"].as_str().or_else(|| row["iso"].as_str());
+    decided
+        .iter()
+        .find(|locale| name.is_some_and(|name| super::languages::same_language(locale, name)))
+        .or_else(|| decided.first())
+        .cloned()
+}
+
 impl<'a> Filing<'a> {
     async fn open<B: Backend>(
         handle: &RunHandle<'_, B>,
         repository: &'a str,
     ) -> Result<Filing<'a>, Stop> {
+        let decided = handle
+            .store
+            .decided_languages(handle.run_id)
+            .unwrap_or_default();
         let rows = super::languages::rows(handle.backend, repository, handle.call_timeout)
             .await
             .map_err(Stop::Failed)?;
@@ -75,7 +90,11 @@ impl<'a> Filing<'a> {
                         .as_str()
                         .or_else(|| row["id"].as_str())?
                         .to_owned(),
-                    row["locale"].as_str().unwrap_or_default().to_owned(),
+                    row["locale"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| locale_of(row, &decided))
+                        .unwrap_or_default(),
                 ))
             })
             .collect();

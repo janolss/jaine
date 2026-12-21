@@ -213,7 +213,7 @@ impl Store {
         }
     }
 
-    fn tx<T>(
+    pub(super) fn tx<T>(
         &self,
         f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {

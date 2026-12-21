@@ -551,8 +551,8 @@ impl Backend for FilingBackend {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, BackendError> {
         if tool == "list_languages" {
             return Ok(json!({"data": [
-                {"uuid": "en", "locale": "en_GB"},
-                {"uuid": "sv", "locale": "sv_SE", "defaultLanguage": true},
+                {"uuid": "en", "name": "English"},
+                {"uuid": "sv", "name": "Svenska", "defaultLanguage": true},
             ]}));
         }
         self.calls.lock().unwrap().push((tool.to_owned(), args));
@@ -3824,6 +3824,15 @@ pub(crate) mod agent_loop {
     #[tokio::test]
     async fn source_files_are_filed_before_the_build_and_linked_to_a_written_model() {
         let (store, run, epoch) = super::build_items("link-files");
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO run_languages (run_id, languages) VALUES (?1, '[\"sv_SE\",\"en_GB\"]')",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         store
             .remember_manifest(&run, epoch, &[super::template_source()])
             .unwrap();
