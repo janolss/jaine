@@ -63,7 +63,7 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond(200, {})
         if self.path == MODEL_PATH + "/canvas":
             self.server.canvas_count += 1
-            if self.server.fail_canvas == self.server.canvas_count:
+            if self.server.fail_canvas is not None and self.server.canvas_count >= self.server.fail_canvas:
                 return self.respond(503, {
                     "error": "synthetic canvas unavailable",
                     "secret": FAILURE_SECRET,
@@ -181,7 +181,7 @@ def verify(distribution):
                     "activity-missing-input-bo", "activity-missing-output-bo",
                     "activity-missing-performer", "error/methodology", "info/methodology",
                     "warning/translation", "warning/naming",
-                    "Registrera order", "activity-vertex", "Fynd: 2 fel, 2 varningar, 1 information",
+                    "Registrera order", "activity-vertex", "process-symbol-missing", "Fynd: 3 fel, 2 varningar, 1 information",
                 ):
                     assert evidence in reply, (evidence, result)
                 # Replies are written for a person, so the identifiers are taken out of them.
@@ -193,7 +193,8 @@ def verify(distribution):
                 assert "2c8 API error in review_process_model (HTTP 503, reported)" in result["error"], result
                 for sensitive in (KEY, FAILURE_SECRET, "synthetic canvas unavailable", MODEL_PATH):
                     assert sensitive not in json.dumps(result), result
-                assert fixture.canvas_count == 4, fixture.requests
+                # modelM8 tries a failing read three times, so the failure has to last through the retries.
+                assert fixture.canvas_count == 6, fixture.requests
                 fixture.fail_canvas = None
                 status, result = request(base + "/v1/chat", body)
                 assert status == 200 and "activity-missing-input-bo" in result["reply"], result

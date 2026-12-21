@@ -106,7 +106,7 @@ SDK experiment that preceded the Copilot integration is in
 ## The locked modelM8 release
 
 `modelm8.lock.json` pins the modelM8 release, platform assets and their SHA-256
-(currently `v5.0.0`, for `macos-arm64`, `linux-x64` and `windows-x64`). JAIne 0.7.0 needs modelM8 5.0.0 (for `find_duplicate_objects`, `merge_duplicate_objects` and `merge_duplicate_documents`; `describe_model` and searches across every model type came in 4.2.0; `list_repository_items` came in 4.1.0 and the rest in 4.0.0): the IMS workflow requires its `get_write_scope` write configuration and process identity and its activity index, and its tool list matches `READ_ONLY_TOOL_NAMES` and `scripts/verify_web_writes.py`. `fetch_modelm8.py` already accepts a `.zip` Windows package for `windows-x64` and `windows-arm64`. The archive is verified
+(currently `v6.0.0`, for `macos-arm64`, `linux-x64` and `windows-x64`). JAIne 0.8.0 needs modelM8 6.0.0 (for `check_titles`; `find_duplicate_objects` `find_duplicate_objects`, `merge_duplicate_objects` and `merge_duplicate_documents`; `describe_model` and searches across every model type came in 4.2.0; `list_repository_items` came in 4.1.0 and the rest in 4.0.0): the IMS workflow requires its `get_write_scope` write configuration and process identity and its activity index, and its tool list matches `READ_ONLY_TOOL_NAMES` and `scripts/verify_web_writes.py`. `fetch_modelm8.py` already accepts a `.zip` Windows package for `windows-x64` and `windows-arm64`. The archive is verified
 against the checksum **before** unpacking; then the manifest's name, version,
 release tag, target platform, STDIO support and exact JAIne version are checked.
 The checksum is the trust anchor; there is no signature.
