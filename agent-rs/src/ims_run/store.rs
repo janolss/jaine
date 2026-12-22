@@ -1554,6 +1554,10 @@ impl Store {
             "tools.recovery" => "tools.recovery",
             "inventory.saved" => "inventory.saved",
             "reasoning.changed" => "reasoning.changed",
+            "documents.registering" => "documents.registering",
+            "documents.registered" => "documents.registered",
+            "documents.failed" => "documents.failed",
+            "documents.linked" => "documents.linked",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
         };
         let message = clip(message, MAX_EVENT_MESSAGE);

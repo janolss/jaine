@@ -3860,6 +3860,10 @@ pub(crate) mod agent_loop {
             inference_policy: Default::default(),
         })
         .await;
+        assert!(
+            store.documents_registered(&run, REPO),
+            "the registration must be recorded so that it is not repeated"
+        );
         assert_eq!(
             backend.tools()[..11],
             [
