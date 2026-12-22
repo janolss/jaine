@@ -1196,7 +1196,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 return End::Settled;
             }
             messages.push(Message::new("user", if trace.truncated() {
-                "Your reply was cut off at the length limit before it did anything. Stop weighing alternatives: take the best one you have and call the tool now, its checks will judge it. Note open doubts in work-notes. A large artifact does not fit in one reply: save it in parts of at most 8000 characters, the first without append and the later ones with append=true. The parts are joined exactly as sent, so one JSON object may be split between two entries of a list: the first part opens it, a later part goes on with the comma and the last part closes it."
+                "Your reply was cut off at the length limit before it did anything. Stop weighing alternatives: take the best one you have and call the tool now, its checks will judge it. If a name keeps failing, do not try other forms of the same word: a participle of the activity's verb is a status echo in every form, so name the result as a noun (a plan, report, decision, list or basis) or change the wording of the activity. Note open doubts in work-notes. A large artifact does not fit in one reply: save it in parts of at most 8000 characters, the first without append and the later ones with append=true. The parts are joined exactly as sent, so one JSON object may be split between two entries of a list: the first part opens it, a later part goes on with the comma and the last part closes it."
             } else {
                 "Continue the work with tools, or finish with ims_complete, ims_request_decision or ims_block."
             }));
