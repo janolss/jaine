@@ -180,6 +180,16 @@ test("active run shows progress; a new failure gets a red toast without claiming
   assert.equal(h.node("app-feedback").hidden, false);
 });
 
+test("a write under way in a running run is not shown as something to check", async () => {
+  const running = { ...view(1, 1, "running"), unresolvedOperations: [
+    { summary: "create_document_list", state: "intent" },
+  ] };
+  const h = harness([response(running), response({ events: [event(1, "progress")], gap: false })]);
+  await flush();
+  assert.equal(h.node("block-detail").hidden, true);
+  assert.equal(h.node("resume-guidance").textContent, "");
+});
+
 test("blocked run restores current reason and unknown writes without replaying old failure", async () => {
   const blocked = { ...view(4, 4, "blocked"), unresolvedOperations: [
     { summary: "Skriv <pilot>", state: "unknown" },

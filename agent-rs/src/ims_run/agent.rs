@@ -760,6 +760,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         std::collections::HashSet::new();
     let mut nudges = 0;
     let mut round = 0;
+    let mut stage_shown = None;
     let mut reconcile_reads = 0;
     let mut warned = false;
     let mut last_reduction = None;
@@ -796,6 +797,14 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     };
     'rounds: while !limit.reached(round, progress_of(store, run_id)) {
         round += 1;
+        // Only when it changes, so that a step the model reports stays until then.
+        let stage = store.stage(run_id);
+        if stage != stage_shown {
+            if let Some(line) = &stage {
+                let _ = store.activity(run_id, epoch, "step.progress", line, json!({}));
+            }
+            stage_shown = stage;
+        }
         if d.job.cancel.is_cancelled() {
             return End::Cancelled;
         }

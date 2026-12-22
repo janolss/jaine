@@ -4481,6 +4481,14 @@ pub(crate) mod agent_loop {
         let events = store.events_after(&run, 0, 500).unwrap().events;
         let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
         assert_eq!(count("names.refused"), 2);
+        // JAIne says where the run is without waiting for the model to.
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "step.progress" && e.message == "Bygger piloten"),
+            "{:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
         let accepted = events.iter().find(|e| e.kind == "names.accepted").unwrap();
         assert!(
             accepted.message.contains("Account Manager"),

@@ -1572,6 +1572,7 @@ impl Store {
             "documents.registered" => "documents.registered",
             "documents.failed" => "documents.failed",
             "documents.linked" => "documents.linked",
+            "step.progress" => "step.progress",
             "names.refused" => "names.refused",
             "names.accepted" => "names.accepted",
             "names.released" => "names.released",
@@ -1596,6 +1597,10 @@ impl Store {
                 params![row.run_id, row.event_seq, now_ms(), kind, level.as_str(), message, bounded(data).to_string()],
             )?;
             tx.execute("UPDATE runs SET event_seq = ?2 WHERE run_id = ?1", params![row.run_id, row.event_seq])?;
+            // JAIne's own progress is also what the run shows as its current step.
+            if matches!(kind, "step.progress" | "documents.registering") {
+                tx.execute("UPDATE runs SET step = ?2 WHERE run_id = ?1", params![row.run_id, message])?;
+            }
             Ok(())
         })
     }
