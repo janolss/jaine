@@ -1169,11 +1169,29 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if calls.is_empty() {
             nudges += 1;
             if nudges > MAX_NUDGES {
+                let step = store
+                    .view(run_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|view| view.step)
+                    .map(|step| format!(" vid steget ”{}”", clip(&step, 120)))
+                    .unwrap_or_default();
+                let why = if trace.truncated() {
+                    format!(
+                        "AI-modellen nådde gränsen för svarslängd {} gånger i rad utan att anropa något verktyg{step}. Den resonerar för länge i stället för att svara. Välj Fortsätt för ett nytt försök. Hjälper det inte: sänk resonemangsnivån för fasen, eller stoppa och starta om körningen.",
+                        MAX_NUDGES + 1
+                    )
+                } else {
+                    format!(
+                        "AI-modellen svarade {} gånger i rad utan text eller verktygsanrop{step}. Välj Fortsätt för ett nytt försök.",
+                        MAX_NUDGES + 1
+                    )
+                };
                 let _ = store.block(
                     run_id,
                     epoch,
-                    "AI-modellen slutade utan resultat, fråga eller hinder.",
-                    json!({"lastReply": clip(&reply, 500)}),
+                    &why,
+                    json!({"lastReply": clip(&reply, 500), "cutOffAtLengthLimit": trace.truncated(), "repliesInARow": MAX_NUDGES + 1}),
                 );
                 return End::Settled;
             }
