@@ -4020,7 +4020,7 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
-    async fn an_overview_is_not_created_as_a_process_model() {
+    async fn the_model_of_an_overview_is_made_so_that_the_map_tool_can_fill_it() {
         let (store, run, epoch) = super::build_items_of("overview-as-map", "grouping");
         let backend = Mock::new(Mode::Ok);
         let provider = Provider::new(vec![
@@ -4037,18 +4037,16 @@ pub(crate) mod agent_loop {
             &job(&store, &run, epoch, RunMode::Continue),
         )
         .await;
+        // create_process_map needs a tracked model, so the model is made first; the name is
+        // checked as a map's, which is not held to the verb form.
         assert!(
-            !backend
+            backend
                 .calls
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(tool, _)| tool == "create_process_model")
-        );
-        let answer = provider.requests.lock().unwrap()[1].join("\n");
-        assert!(
-            answer.contains("create it with create_process_map"),
-            "{answer}"
+                .any(|(tool, args)| tool == "create_process_model"
+                    && args["title"] == "Huvudprocesskarta")
         );
     }
 

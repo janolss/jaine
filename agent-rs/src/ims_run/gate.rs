@@ -424,7 +424,19 @@ impl<B: Backend> RunHandle<'_, B> {
             if view.instruction_version == "ims-plan-v3"
                 && let Some(default) = decided.first()
             {
-                let names = super::names::written(tool, &args);
+                let mut names = super::names::written(tool, &args);
+                // The model of an overview is made with create_process_model, to be filled by
+                // create_process_map; its name is a map's, not a process's.
+                if tool == "create_process_model"
+                    && self
+                        .store
+                        .active_work_item(self.run_id)
+                        .is_ok_and(|item| item.is_some_and(|item| item.is_overview()))
+                {
+                    for name in &mut names {
+                        "processMap".clone_into(&mut name.object_type);
+                    }
+                }
                 if !names.is_empty() {
                     match super::names::problems(
                         self.backend,

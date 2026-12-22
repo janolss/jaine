@@ -1646,8 +1646,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     .flatten()
                     .filter(|id| unchecked_proposals.contains(*id))
                     .map(str::to_owned);
-                // An overview is a process map. Created as a process model, its name would be
-                // held to the verb form of a process, which a map does not follow.
+                // An overview is a process map. Its model is still made with create_process_model
+                // (create_process_map needs one), and its name is checked as a map's; the map
+                // tool is offered at once.
                 let overview = name == "create_process_model"
                     && store
                         .active_work_item(run_id)
@@ -1661,11 +1662,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     return End::Failed("De valda verktygen kunde inte sparas.".into());
                 }
                 let execute = handle.execute_traced(&name, args, has_repo, Some(tool_trace));
-                let outcome = if overview {
-                    Outcome::Refused {
-                        reason: "the active work item is an overview: create it with create_process_map, not create_process_model. Keep its name from the register; a process map is not held to the verb form of a process.".into(),
-                    }
-                } else if let Some(id) = unchecked_proposal {
+                let outcome = if let Some(id) = unchecked_proposal {
                     Outcome::Refused {
                         reason: format!(
                             "the proposal {id} has names that break modelM8's naming rules. Change them in the text, propose again and apply the new proposalId."
