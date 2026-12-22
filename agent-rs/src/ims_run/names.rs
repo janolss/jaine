@@ -127,6 +127,15 @@ pub(super) fn proposed(proposal: &Value, language_id: Option<&str>) -> Vec<Name>
             .unwrap_or("activity");
         push(&mut out, node["title"].as_str(), kind, language_id);
     }
+    // A proposal lists an activity twice, and only one of the lists gives the types of what it
+    // uses: a document must not be checked as a system because the other list leaves it out.
+    let types: Map<String, Value> = ["activities", "steps"]
+        .iter()
+        .flat_map(|key| proposal[*key].as_array().into_iter().flatten())
+        .filter_map(|item| item["usedByTypes"].as_object())
+        .flatten()
+        .map(|(name, kind)| (name.clone(), kind.clone()))
+        .collect();
     let parts = |out: &mut Vec<Name>, item: &Value| {
         for role in texts(&item["performers"]).chain(item["performerTitle"].as_str()) {
             push(out, Some(role), "role", language_id);
@@ -137,6 +146,7 @@ pub(super) fn proposed(proposal: &Value, language_id: Option<&str>) -> Vec<Name>
         for system in texts(&item["usedBy"]) {
             let kind = item["usedByTypes"][system]
                 .as_str()
+                .or_else(|| types.get(system).and_then(Value::as_str))
                 .unwrap_or("application");
             push(out, Some(system), kind, language_id);
         }
@@ -385,6 +395,25 @@ mod tests {
 
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn a_document_typed_in_one_list_is_not_a_system_in_the_other() {
+        let names = proposed(
+            &json!({
+                "title": "Genomföra revision",
+                "activities": [{"title": "Skriva rapport", "usedBy": ["Mall Revisionsrapport"],
+                    "usedByTypes": {"Mall Revisionsrapport": "core_document"}}],
+                "steps": [{"title": "Skriva rapport", "usedBy": ["Mall Revisionsrapport"]}],
+            }),
+            None,
+        );
+        let kinds: Vec<&str> = names
+            .iter()
+            .filter(|n| n.title == "Mall Revisionsrapport")
+            .map(|n| n.object_type.as_str())
+            .collect();
+        assert_eq!(kinds, ["core_document"]);
     }
 
     #[test]
