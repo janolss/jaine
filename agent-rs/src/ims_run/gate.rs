@@ -449,9 +449,11 @@ impl<B: Backend> RunHandle<'_, B> {
                     {
                         Ok(lines) if lines.is_empty() => {}
                         Ok(lines) => {
-                            return Outcome::Refused {
-                                reason: super::names::refusal(&lines),
-                            };
+                            if super::names::judge(self.store, self.run_id, self.epoch, &lines) {
+                                return Outcome::Refused {
+                                    reason: super::names::refusal(&lines),
+                                };
+                            }
                         }
                         Err(reason) => return Outcome::Refused { reason },
                     }

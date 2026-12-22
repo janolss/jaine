@@ -1195,6 +1195,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 );
                 return End::Settled;
             }
+            if trace.truncated() && super::names::release(store, run_id, epoch) {
+                messages.push(Message::new("user", "Your reply was cut off at the length limit before it did anything. The naming rules no longer stop this work item: stop renaming, and apply your latest proposal (apply_model_proposal) or repeat the write as it stands now. The user checks the names at review."));
+                continue;
+            }
             messages.push(Message::new("user", if trace.truncated() {
                 "Your reply was cut off at the length limit before it did anything. Stop weighing alternatives: take the best one you have and call the tool now, its checks will judge it. If a name keeps failing, do not try other forms of the same word: a participle of the activity's verb is a status echo in every form, so name the result as a noun (a plan, report, decision, list or basis) or change the wording of the activity. Note open doubts in work-notes. A large artifact does not fit in one reply: save it in parts of at most 8000 characters, the first without append and the later ones with append=true. The parts are joined exactly as sent, so one JSON object may be split between two entries of a list: the first part opens it, a later part goes on with the comma and the last part closes it."
             } else {
@@ -1662,7 +1666,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let unchecked_proposal = (name == "apply_model_proposal")
                     .then(|| args.get("proposalId").and_then(Value::as_str))
                     .flatten()
-                    .filter(|id| unchecked_proposals.contains(*id))
+                    .filter(|id| {
+                        unchecked_proposals.contains(*id) && super::names::enforced(store, run_id)
+                    })
                     .map(str::to_owned);
                 // An overview is a process map. Its model is still made with create_process_model
                 // (create_process_map needs one), and its name is checked as a map's; the map
@@ -1710,6 +1716,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             .await;
                     let problem = match checked {
                         Ok(lines) if lines.is_empty() => None,
+                        Ok(lines) if !super::names::judge(store, run_id, epoch, &lines) => None,
                         Ok(lines) => Some(format!(
                             "this proposal is NOT applied as it stands: {} apply_model_proposal with this proposalId is refused. Write the names this way in the text and propose again.",
                             super::names::refusal(&lines)

@@ -4433,6 +4433,63 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn a_name_refused_twice_is_let_through_and_noted() {
+        let (store, run, epoch) = super::approved_pilot_in("released-names", &["sv_SE"]);
+        let backend = EnglishRole(Default::default());
+        let propose = || {
+            vec![(
+                "propose_model_from_text",
+                json!({"text":"Kvalificera affär"}),
+            )]
+        };
+        let provider = Provider::new(vec![
+            propose(),
+            propose(),
+            propose(),
+            vec![(
+                "apply_model_proposal",
+                json!({"repositoryId": REPO, "modelId": OTHER, "proposalId": "p"}),
+            )],
+            vec![("ims_block", json!({"reason": "slut"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([
+            {"type": "function", "function": {"name": "propose_model_from_text", "parameters": {}}, "baseFor": ["model"]},
+            {"type": "function", "function": {"name": "apply_model_proposal", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
+        ]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert_eq!(
+            heard.matches("this proposal is NOT applied").count(),
+            2,
+            "{heard}"
+        );
+        assert!(!heard.contains("has names that break"), "{heard}");
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+        assert_eq!(count("names.refused"), 2);
+        let accepted = events.iter().find(|e| e.kind == "names.accepted").unwrap();
+        assert!(
+            accepted.message.contains("Account Manager"),
+            "{}",
+            accepted.message
+        );
+    }
+
+    #[tokio::test]
     async fn a_proposal_with_a_name_against_the_rules_is_not_applied() {
         let (store, run, epoch) = super::approved_pilot_in("proposal-names", &["sv_SE"]);
         let backend = EnglishRole(Default::default());

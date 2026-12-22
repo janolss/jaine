@@ -3,11 +3,80 @@
 //! write that creates or renames something. A name of a product, system or document keeps
 //! the form its source gives it, so only the language rule leaves those alone.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use super::gate::Backend;
+use super::store::Store;
+
+/// How often a work item's names are refused before they are let through.
+const REFUSALS: i64 = 2;
+
+/// Whether names that break the rules still stop the work item being built. A rule the model
+/// cannot satisfy must not stop the run: after [`REFUSALS`] refusals, or when [`release`]
+/// has been called, the names are accepted and noted for the user's review.
+pub(super) fn enforced(store: &Store, run_id: &str) -> bool {
+    let (refused, released) = store.name_refusals(run_id, &item(store, run_id));
+    !released && refused < REFUSALS
+}
+
+/// Records what happens to names that break the rules; true when they are refused.
+pub(super) fn judge(store: &Arc<Store>, run_id: &str, epoch: i64, lines: &[String]) -> bool {
+    let refuse = enforced(store, run_id);
+    let (kind, message, data) = if refuse {
+        (
+            "names.refused",
+            "Namn avvisade mot namnreglerna.".to_owned(),
+            json!({"item": item(store, run_id)}),
+        )
+    } else {
+        let titles: Vec<&str> = lines.iter().filter_map(|line| titled(line)).collect();
+        (
+            "names.accepted",
+            format!(
+                "Namn släpptes igenom trots namnreglerna, kontrollera dem: {}",
+                titles.join(", ")
+            ),
+            json!({"item": item(store, run_id), "names": titles}),
+        )
+    };
+    let _ = store.activity(run_id, epoch, kind, &message, data);
+    refuse
+}
+
+/// Stops enforcing the rules for the work item, if its names have been refused: called when
+/// the model used up its reply without calling anything. True when it did so.
+pub(super) fn release(store: &Arc<Store>, run_id: &str, epoch: i64) -> bool {
+    let item = item(store, run_id);
+    let (refused, released) = store.name_refusals(run_id, &item);
+    refused > 0
+        && !released
+        && store
+            .activity(
+                run_id,
+                epoch,
+                "names.released",
+                "Namnreglerna spärrar inte längre det här objektet: modellen kom inte vidare.",
+                json!({"item": item}),
+            )
+            .is_ok()
+}
+
+fn item(store: &Store, run_id: &str) -> String {
+    store
+        .active_work_item(run_id)
+        .ok()
+        .flatten()
+        .map(|item| item.id)
+        .unwrap_or_default()
+}
+
+/// The name a line of [`listed`] is about.
+fn titled(line: &str) -> Option<&str> {
+    line.strip_prefix("- \"")?.split("\": ").next()
+}
 
 /// A name a call would write, with what it names and the language it is written in.
 #[derive(Clone, Debug, PartialEq)]
