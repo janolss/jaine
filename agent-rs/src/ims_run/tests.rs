@@ -534,6 +534,8 @@ fn template_source() -> inventory::SourceEntry {
 #[derive(Default)]
 struct FilingBackend {
     calls: std::sync::Mutex<Vec<(String, Value)>>,
+    /// The next link_document is refused, as when the connection to 2c8 is lost once.
+    lose_one: std::sync::atomic::AtomicBool,
 }
 
 impl FilingBackend {
@@ -556,6 +558,13 @@ impl Backend for FilingBackend {
             ]}));
         }
         self.calls.lock().unwrap().push((tool.to_owned(), args));
+        if tool == "link_document"
+            && self
+                .lose_one
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(BackendError::Rejected("the connection was lost".into()));
+        }
         Ok(match tool {
             "list_document_types" => {
                 json!({"data": {"documentTypes": [{"uuid": "policy", "title": "Policy"}]}})
@@ -3900,6 +3909,60 @@ pub(crate) mod agent_loop {
         let answer = provider.requests.lock().unwrap()[1].join("\n");
         assert!(answer.contains("do not link them again"), "{answer}");
         assert!(answer.contains("Okänd blankett"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_could_not_be_filed_is_tried_again() {
+        let (store, run, epoch) = super::build_items("link-files-retry");
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO run_languages (run_id, languages) VALUES (?1, '[\"sv_SE\",\"en_GB\"]')",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .remember_manifest(&run, epoch, &[super::template_source()])
+            .unwrap();
+        let backend = super::FilingBackend::default();
+        backend
+            .lose_one
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let provider = Provider::new(vec![
+            vec![(
+                "apply_model_proposal",
+                json!({"repositoryId": REPO, "modelId": super::MODEL_A, "proposalId": "p"}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!(["apply_model_proposal", "link_document", "create_document_list", "review_process_model"]
+            .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]})));
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &job(&store, &run, epoch, RunMode::Continue),
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let filed = backend
+            .tools()
+            .iter()
+            .filter(|tool| *tool == "link_document")
+            .count();
+        assert!(filed >= 2, "the lost file is sent again");
+        assert!(
+            store.documents_registered(&run, REPO),
+            "a file that was filed on the second try completes the registration"
+        );
     }
 
     #[tokio::test]

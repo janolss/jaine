@@ -253,6 +253,25 @@ pub(super) async fn register<B: Backend>(
             Err(unknown) => return Err(unknown),
         }
     }
+    // A file that failed once is tried again after the others: a lost connection is usually
+    // gone by then, and a file that is already there is found again, not made twice.
+    let retry: Vec<String> = failed
+        .iter()
+        .filter_map(|row| row["file"].as_str().map(str::to_owned))
+        .collect();
+    failed.clear();
+    for file in &retry {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        match filing.document(handle, file, &files).await {
+            Ok(_) => made += 1,
+            Err(Stop::Failed(why)) => {
+                failed.push(json!({"file": file, "error": context::clip(&why, 300)}));
+            }
+            Err(unknown) => return Err(unknown),
+        }
+    }
     let mut lists = 0;
     if lists_offered {
         let kinds: Vec<(DocumentType, String)> = filing
@@ -281,11 +300,26 @@ pub(super) async fn register<B: Backend>(
             }
         }
     }
+    // Not recorded as done while a file is missing, so that the next start tries it again.
+    let (kind, message) = if failed.is_empty() {
+        (
+            "documents.registered",
+            format!("{made} källdokument finns i repot, {lists} dokumentlistor"),
+        )
+    } else {
+        (
+            "documents.failed",
+            format!(
+                "{made} källdokument finns i repot, {} saknas, {lists} dokumentlistor",
+                failed.len()
+            ),
+        )
+    };
     let _ = store.activity(
         run_id,
         epoch,
-        "documents.registered",
-        &format!("{made} källdokument finns i repot, {lists} dokumentlistor"),
+        kind,
+        &message,
         json!({"repositoryId": repository, "documents": made, "lists": lists, "failed": failed}),
     );
     Ok(())
