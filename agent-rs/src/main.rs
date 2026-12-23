@@ -1,4 +1,5 @@
 mod approvals;
+mod awake;
 mod catalogue;
 mod changes;
 mod chat;

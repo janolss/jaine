@@ -2063,12 +2063,25 @@ $("copy-token").addEventListener("click", () => copyText(token, "Token"));
 // Shows the address that is saved, so it need not be found again.
 async function loadSettings() {
   try {
-    const { twoC8 } = await request("/v1/settings");
+    const { twoC8, keepAwake } = await request("/v1/settings");
     if (twoC8?.baseUrl && !$("base-url").value) $("base-url").value = twoC8.baseUrl;
+    $("keep-awake-section").hidden = !keepAwake?.supported;
+    $("keep-awake").checked = keepAwake?.enabled === true;
   } catch {
     // The settings only help; connecting works without them.
   }
 }
+
+$("keep-awake").addEventListener("change", async () => {
+  const enabled = $("keep-awake").checked;
+  try {
+    await request("/v1/settings/keep-awake", { method: "PUT", body: JSON.stringify({ enabled }) });
+    $("keep-awake-status").textContent = "";
+  } catch (error) {
+    $("keep-awake").checked = !enabled;
+    $("keep-awake-status").textContent = `Inställningen kunde inte sparas: ${error.message}`;
+  }
+});
 
 // Notices and inline progress are shared with the run page: see feedback.js.
 JAIneFeedback.watch({
