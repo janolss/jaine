@@ -261,12 +261,27 @@ pub(super) fn written(tool: &str, args: &Map<String, Value>) -> Vec<Name> {
     out
 }
 
-/// A product, system or document keeps its own name in every language.
+fn document(object_type: &str) -> bool {
+    object_type.to_ascii_lowercase().contains("document")
+}
+
 fn proper_name(object_type: &str) -> bool {
     let kind = object_type.to_ascii_lowercase();
-    ["application", "system", "document"]
+    ["application", "system"]
         .iter()
         .any(|word| kind.contains(word))
+}
+
+/// The issues that stop a write. A document is called what it is called, so no rule stops
+/// its name; a product or system keeps its own name in every language.
+fn stopping(issues: Vec<Value>) -> Vec<Value> {
+    issues
+        .into_iter()
+        .filter(|issue| {
+            let kind = issue["objectType"].as_str().unwrap_or_default();
+            !document(kind) && (issue["rule"] != "title-language" || !proper_name(kind))
+        })
+        .collect()
 }
 
 /// What modelM8 finds wrong with the titles, in one language. An answer without its list
@@ -364,13 +379,7 @@ pub(super) async fn problems<B: Backend>(
         let issues = check(backend, titles, &language, timeout)
             .await
             .map_err(|()| UNCHECKED.to_owned())?;
-        let kept: Vec<Value> = issues
-            .into_iter()
-            .filter(|issue| {
-                issue["rule"] != "title-language"
-                    || !proper_name(issue["objectType"].as_str().unwrap_or_default())
-            })
-            .collect();
+        let kept = stopping(issues);
         lines.extend(
             listed(&kept)
                 .into_iter()
@@ -395,6 +404,26 @@ mod tests {
 
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn no_rule_stops_the_name_of_a_document() {
+        let issue = |kind: &str, rule: &str| json!({"objectType": kind, "rule": rule});
+        let kept = stopping(vec![
+            issue("core_document", "joint-name"),
+            issue("mt_document", "title-length"),
+            issue("core_document", "title-language"),
+            issue("application", "joint-name"),
+            issue("application", "title-language"),
+            issue("role", "title-language"),
+        ]);
+        assert_eq!(
+            kept,
+            [
+                issue("application", "joint-name"),
+                issue("role", "title-language")
+            ]
+        );
     }
 
     #[test]
