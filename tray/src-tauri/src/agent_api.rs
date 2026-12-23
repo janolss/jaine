@@ -37,6 +37,42 @@ pub struct Settings {
     pub two_c8: TwoC8,
     pub providers: Vec<Provider>,
     pub codex: CodexSettings,
+    #[serde(rename = "keepAwake")]
+    pub keep_awake: KeepAwake,
+    #[serde(rename = "savedChats")]
+    pub saved_chats: SavedChats,
+    pub desktop: Option<Desktop>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct KeepAwake {
+    pub supported: bool,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct SavedChats {
+    pub enabled: bool,
+}
+
+/// The tray's own settings as the agent shows them to the web view.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DesktopValues {
+    pub autostart: bool,
+    pub notify: bool,
+    pub check_updates: bool,
+    pub debug_log: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct Desktop {
+    pub values: DesktopValues,
+    /// Changed in the web view and not yet taken over here.
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -86,6 +122,45 @@ impl Endpoint {
                 .map_or_else(|| format!("Agenten svarade {status}"), str::to_owned))
         }
     }
+    fn send(&self, method: &str, path: &str, body: serde_json::Value) -> Result<(), String> {
+        let url = format!("{}{path}", self.base_url);
+        let client = Self::client();
+        let request = if method == "PUT" {
+            client.put(url)
+        } else {
+            client.post(url)
+        };
+        let reply = request
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_json(body)
+            .map_err(|_| "Kunde inte kontakta agenten".to_string())?;
+        if reply.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("Agenten svarade {}", reply.status()))
+        }
+    }
+
+    pub fn save_keep_awake(&self, enabled: bool) -> Result<(), String> {
+        self.send(
+            "PUT",
+            "/v1/settings/keep-awake",
+            serde_json::json!({"enabled": enabled}),
+        )
+    }
+
+    pub fn save_chat_saving(&self, saving: bool) -> Result<(), String> {
+        self.send(
+            "POST",
+            "/simple/chats/saving",
+            serde_json::json!({"saving": saving}),
+        )
+    }
+
+    pub fn report_desktop(&self, values: DesktopValues) -> Result<(), String> {
+        self.send("POST", "/v1/settings/desktop", serde_json::json!(values))
+    }
+
     /// The line `jaine-agent web` prints: `Öppna JAIne: http://127.0.0.1:PORT/simple/#TOKEN`.
     pub fn from_start_line(line: &str) -> Option<Endpoint> {
         let url = line.strip_prefix("Öppna JAIne: ")?.trim();

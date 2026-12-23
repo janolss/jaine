@@ -8,7 +8,7 @@ mod tray_settings;
 mod update_check;
 mod update_logic;
 
-use agent_api::{Endpoint, Saved, Settings};
+use agent_api::{DesktopValues, Endpoint, Saved, Settings};
 use serde::Serialize;
 use status::Phase;
 use std::path::PathBuf;
@@ -268,6 +268,22 @@ async fn save_codex(state: tauri::State<'_, Arc<App>>, enabled: bool) -> Result<
 }
 
 #[tauri::command]
+async fn save_keep_awake(state: tauri::State<'_, Arc<App>>, enabled: bool) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.save_keep_awake(enabled))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn save_chat_saving(state: tauri::State<'_, Arc<App>>, saving: bool) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.save_chat_saving(saving))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn copilot_login(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.start_login(COPILOT))
@@ -300,30 +316,81 @@ fn set_options(
     check_updates: bool,
     debug_log: bool,
 ) -> Result<(), String> {
-    // A debug build must not register itself as a login item.
-    if autostart && !cfg!(debug_assertions) {
-        app.autolaunch()
-            .enable()
-            .map_err(|error| error.to_string())?;
-    } else if !autostart {
-        app.autolaunch()
-            .disable()
-            .map_err(|error| error.to_string())?;
-    }
-    let settings = TraySettings {
-        notify,
-        check_updates,
-        debug_log,
-    };
-    tray_settings::save(&data_dir(&app), &settings)?;
-    *state.settings_warning.lock().unwrap() = false;
-    let changed = state.settings.lock().unwrap().debug_log != debug_log;
-    *state.settings.lock().unwrap() = settings;
+    let changed = apply_options(
+        &app,
+        &state,
+        DesktopValues {
+            autostart,
+            notify,
+            check_updates,
+            debug_log,
+        },
+    )?;
     if changed {
         // The agent reads the option when it starts.
         restart_agent(&app, &state)?;
     }
     Ok(())
+}
+
+/// Takes over the tray's own settings. True when the agent has to be started again.
+fn apply_options(app: &AppHandle, state: &App, values: DesktopValues) -> Result<bool, String> {
+    // A debug build must not register itself as a login item.
+    if values.autostart && !cfg!(debug_assertions) {
+        app.autolaunch()
+            .enable()
+            .map_err(|error| error.to_string())?;
+    } else if !values.autostart && app.autolaunch().is_enabled().unwrap_or(false) {
+        app.autolaunch()
+            .disable()
+            .map_err(|error| error.to_string())?;
+    }
+    let settings = TraySettings {
+        notify: values.notify,
+        check_updates: values.check_updates,
+        debug_log: values.debug_log,
+    };
+    tray_settings::save(&data_dir(app), &settings)?;
+    *state.settings_warning.lock().unwrap() = false;
+    let changed = state.settings.lock().unwrap().debug_log != values.debug_log;
+    *state.settings.lock().unwrap() = settings;
+    Ok(changed)
+}
+
+/// Keeps the web view's copy of the tray's settings equal to them: a change made there is
+/// taken over here, and otherwise the agent is told what is set here.
+fn sync_desktop(app: &AppHandle, state: &App) {
+    let Some(settings) = state.view.lock().unwrap().settings.clone() else {
+        return;
+    };
+    let Ok(agent) = endpoint(state) else {
+        return;
+    };
+    let mine = {
+        let held = *state.settings.lock().unwrap();
+        DesktopValues {
+            autostart: app.autolaunch().is_enabled().unwrap_or(false),
+            notify: held.notify,
+            check_updates: held.check_updates,
+            debug_log: held.debug_log,
+        }
+    };
+    match settings.desktop {
+        Some(desktop) if desktop.pending => {
+            let Ok(restart) = apply_options(app, state, desktop.values) else {
+                return;
+            };
+            // Told what was asked for, so that the change is not waiting any more.
+            let _ = agent.report_desktop(desktop.values);
+            if restart {
+                let _ = restart_agent(app, state);
+            }
+        }
+        Some(desktop) if desktop.values == mine => {}
+        _ => {
+            let _ = agent.report_desktop(mine);
+        }
+    }
 }
 
 /// Opens the debug log in the program the system uses for text files.
@@ -374,6 +441,8 @@ pub fn run() {
             get_view,
             save_2c8,
             save_codex,
+            save_keep_awake,
+            save_chat_saving,
             copilot_login,
             codex_login,
             setup_codex_sandbox,
@@ -543,6 +612,7 @@ pub fn run() {
                 start_and_note(&handle, &state);
                 loop {
                     refresh(&handle, &state, &status_item);
+                    sync_desktop(&handle, &state);
                     std::thread::sleep(POLL);
                 }
             });

@@ -2004,7 +2004,11 @@ function openSettings() {
   if (!dialog.open) dialog.showModal?.();
 }
 
-$("settings-open").addEventListener("click", openSettings);
+$("settings-open").addEventListener("click", () => {
+  openSettings();
+  // Read again: a setting may have been changed in the tray app since the page was opened.
+  loadSettings();
+});
 if (openSettingsOnLoad) openSettings();
 $("settings-close").addEventListener("click", () => $("settings").close?.());
 
@@ -2063,7 +2067,16 @@ $("copy-token").addEventListener("click", () => copyText(token, "Token"));
 // Shows the address that is saved, so it need not be found again.
 async function loadSettings() {
   try {
-    const { twoC8, keepAwake } = await request("/v1/settings");
+    const { twoC8, keepAwake, codex, savedChats, desktop } = await request("/v1/settings");
+    if (typeof twoC8?.allowWrites === "boolean") $("writes").checked = twoC8.allowWrites;
+    $("codex-section").hidden = !codex;
+    $("codex-enabled").checked = codex?.enabled === true;
+    if (savedChats) {
+      $("save-chats").checked = savedChats.enabled === true;
+      $("save-chats").disabled = false;
+    }
+    $("desktop-section").hidden = !desktop;
+    for (const [id, key] of DESKTOP) $(id).checked = desktop?.values[key] === true;
     if (twoC8?.baseUrl && !$("base-url").value) $("base-url").value = twoC8.baseUrl;
     $("keep-awake-section").hidden = !keepAwake?.supported;
     $("keep-awake").checked = keepAwake?.enabled === true;
@@ -2082,6 +2095,32 @@ $("keep-awake").addEventListener("change", async () => {
     $("keep-awake-status").textContent = `Inställningen kunde inte sparas: ${error.message}`;
   }
 });
+
+$("codex-enabled").addEventListener("change", async () => {
+  const enabled = $("codex-enabled").checked;
+  try {
+    await request("/v1/settings/codex", { method: "PUT", body: JSON.stringify({ enabled }) });
+    $("codex-settings-status").textContent = "Sparat. Ladda om sidan för att uppdatera modellvalet.";
+  } catch (error) {
+    $("codex-enabled").checked = !enabled;
+    $("codex-settings-status").textContent = `Inställningen kunde inte sparas: ${error.message}`;
+  }
+});
+
+// The tray app's own settings, and their names in the agent's answer.
+const DESKTOP = [["autostart", "autostart"], ["notify", "notify"], ["check-updates", "checkUpdates"], ["debug-log", "debugLog"]];
+for (const [changed] of DESKTOP) {
+  $(changed).addEventListener("change", async () => {
+    const values = Object.fromEntries(DESKTOP.map(([id, key]) => [key, $(id).checked]));
+    try {
+      await request("/v1/settings/desktop", { method: "PUT", body: JSON.stringify(values) });
+      $("desktop-status").textContent = "Sparat.";
+    } catch (error) {
+      $(changed).checked = !$(changed).checked;
+      $("desktop-status").textContent = `Inställningen kunde inte sparas: ${error.message}`;
+    }
+  });
+}
 
 // Notices and inline progress are shared with the run page: see feedback.js.
 JAIneFeedback.watch({
