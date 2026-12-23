@@ -660,6 +660,19 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
         }
     }
+    match super::delivery::build_start_map(&d, mode).await {
+        Ok(false) => {}
+        Ok(true) => {
+            view = match store.view(run_id) {
+                Ok(Some(view)) => view,
+                _ => return End::Failed("Körningens sparade läge kunde inte läsas.".into()),
+            };
+        }
+        Err(why) => {
+            let _ = store.block(run_id, epoch, &why, json!({}));
+            return End::Settled;
+        }
+    }
     let phase = Phase::of(store, &view);
     let mut own = run_tool_definitions();
     if ctx.sources.is_empty() || view.instruction_version != "ims-plan-v3" {
@@ -1576,19 +1589,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         }
                     }
                 }
-                let mut faulty = Vec::new();
+                let mut wrong = Vec::new();
                 if name == "ims_request_decision"
                     && args.get("purpose").and_then(Value::as_str) == Some("delivery_review")
                 {
-                    match review_stale_models(&d, mode).await {
-                        Ok(found) => faulty = found,
+                    match super::delivery::prepare(&d, mode).await {
+                        Ok(found) => wrong = found,
                         Err(why) => {
                             let _ = store.block(run_id, epoch, why, json!({}));
                             return End::Settled;
                         }
-                    }
-                    for (model, errors) in &faulty {
-                        review_errors.insert(model.clone(), *errors);
                     }
                 }
                 let result = if untranslated {
@@ -1612,17 +1622,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 match result {
                     Ok(text) => text,
                     Err(mut why) => {
-                        if !faulty.is_empty() {
-                            let listed: Vec<String> = faulty
-                                .iter()
-                                .take(10)
-                                .map(|(model, errors)| format!("{model} ({errors})"))
-                                .collect();
-                            why.push_str(&format!(
-                                " JAIne reviewed the models again for this and found errors in {}: {}. Run review_process_model on them to see the findings.",
-                                faulty.len(),
-                                listed.join(", ")
-                            ));
+                        for problem in &wrong {
+                            why.push(' ');
+                            why.push_str(problem);
                         }
                         json!({"error": why}).to_string()
                     }
@@ -1801,11 +1803,14 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             && mode != Mode::Reconcile
                             && let Some(root) = navigation_root.as_deref()
                         {
+                            let items = store.work_items(run_id).unwrap_or_default();
+                            let in_order =
+                                super::delivery::tree_problems(&items, result).is_empty();
                             let saved = match navigation_models_of(result, root) {
-                                Some(models) => {
+                                Some(models) if in_order => {
                                     store.record_navigation_review(run_id, epoch, root, &models)
                                 }
-                                None => store.clear_navigation_review(run_id, epoch),
+                                _ => store.clear_navigation_review(run_id, epoch),
                             };
                             if saved.is_err() {
                                 let _ = store.block(
@@ -2350,19 +2355,7 @@ async fn pilot_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, view: &Run
         Outcome::Unknown { reason, .. } => return unknown(&reason),
         other => return left("the document smoke test", &other),
     }
-    let languages = tokio::time::timeout(
-        d.call_timeout,
-        d.backend
-            .call("list_languages", json!({"repositoryId": repository})),
-    )
-    .await;
-    let language = languages.ok().and_then(Result::ok).and_then(|read| {
-        crate::simple_web::first_array(&read)?
-            .iter()
-            .find(|row| row["defaultLanguage"] == true || row["default"] == true)
-            .and_then(|row| row["uuid"].as_str().or_else(|| row["id"].as_str()))
-            .map(str::to_owned)
-    });
+    let language = default_language(d, repository).await;
     let Some(language) = language else {
         return Setup::Done("JAIne ran the document smoke test for the approved pilot and it passed. Create the pilot model yourself.".into());
     };
@@ -2783,10 +2776,10 @@ fn checked_languages(store: &Store, run_id: &str, result: &Value) -> bool {
     })
 }
 
-struct SavedReview {
-    model: String,
-    errors: i64,
-    recorded: bool,
+pub(super) struct SavedReview {
+    pub(super) model: String,
+    pub(super) errors: i64,
+    pub(super) recorded: bool,
 }
 
 const RECORDED: &str =
@@ -2794,7 +2787,7 @@ const RECORDED: &str =
 
 /// Saves what a review of the target model showed: findings, translations and, for a model
 /// this run made, that it was read back. Returns the model and its error count.
-fn record_review(
+pub(super) fn record_review(
     store: &Store,
     view: &RunView,
     mode: Mode,
@@ -2934,65 +2927,23 @@ async fn review_pilot_again<P: LlmProvider, B: Backend>(
     Ok(())
 }
 
-/// Before the delivery is asked for, reviews every model whose review is older than the last
-/// write. The model decides nothing there, and a round of it for every few models took half
-/// an hour on a large register. Flow maps are left to the agent, which knows their detail
-/// models. Returns the models that have errors, with their counts.
-async fn review_stale_models<P: LlmProvider, B: Backend>(
+/// The repository's default language id.
+pub(super) async fn default_language<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>,
-    mode: Mode,
-) -> Result<Vec<(String, i64)>, &'static str> {
-    let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
-    let mut faulty = Vec::new();
-    let (Ok(Some(view)), Ok(items)) = (store.view(run_id), store.work_items(run_id)) else {
-        return Ok(faulty);
-    };
-    if items.is_empty() || items.iter().any(|item| item.status != "done") {
-        return Ok(faulty);
-    }
-    let stale: Vec<(String, Option<&str>)> = store
-        .stale_models(run_id)
-        .into_iter()
-        .filter_map(|model| {
-            let form = items
-                .iter()
-                .find(|item| item.model_id.as_deref() == Some(model.as_str()))
-                .map(|item| item.form.as_str());
-            match form {
-                Some("flow") => None,
-                Some("grouping") => Some((model, Some("grouping"))),
-                _ => Some((model, None)),
-            }
-        })
-        .collect();
-    let handle = RunHandle {
-        store,
-        backend: d.backend,
-        run_id,
-        epoch,
-        call_timeout: d.call_timeout,
-    };
-    for (index, (model, kind)) in stale.iter().enumerate() {
-        if d.job.cancel.is_cancelled() {
-            break;
-        }
-        if index % 10 == 0 {
-            let line = format!(
-                "Granskar modellerna inför leveransen: {index} av {}",
-                stale.len()
-            );
-            let _ = store.activity(run_id, epoch, "step.progress", &line, json!({}));
-        }
-        // A review that fails is left stale, and the refusal of the decision says so.
-        if let Some(review) = review_of(d, &handle, &view, model, *kind).await
-            && let Some(saved) = record_review(store, &view, mode, epoch, &review, Some(model))?
-            && saved.errors > 0
-        {
-            faulty.push((saved.model, saved.errors));
-        }
-    }
-    let _ = register_build_evidence(store, run_id, epoch);
-    Ok(faulty)
+    repository: &str,
+) -> Option<String> {
+    let languages = tokio::time::timeout(
+        d.call_timeout,
+        d.backend
+            .call("list_languages", json!({"repositoryId": repository})),
+    )
+    .await;
+    let read = languages.ok()?.ok()?;
+    crate::simple_web::first_array(&read)?
+        .iter()
+        .find(|row| row["defaultLanguage"] == true || row["default"] == true)
+        .and_then(|row| row["uuid"].as_str().or_else(|| row["id"].as_str()))
+        .map(str::to_owned)
 }
 
 /// The model a `finish` call closes when it was written after its last review, with the
@@ -3017,7 +2968,7 @@ fn stale_on_finish(
     (own && !store.model_review_current(run_id, model)).then(|| (model.to_owned(), kind))
 }
 
-fn offered<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, tool: &str) -> bool {
+pub(super) fn offered<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, tool: &str) -> bool {
     d.modelm8_tools.as_array().is_some_and(|tools| {
         tools
             .iter()
@@ -3026,7 +2977,7 @@ fn offered<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, tool: &str) -> bool 
 }
 
 /// The review of a model just written; `None` leaves the agent to ask for it.
-async fn review_of<P: LlmProvider, B: Backend>(
+pub(super) async fn review_of<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>,
     handle: &RunHandle<'_, B>,
     view: &RunView,
@@ -3531,7 +3482,26 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 "finish" => WorkAction::Finish{model:need("modelId")?,explanation:text("warningsExplanation"),advance:single_call && mode != Mode::Reconcile},
                 other => return Err(format!("\"{other}\" is not an action; use next, finish or list")),
             };
-            let change = store.change_work_item(run_id, epoch, action).map_err(err)?;
+            let mut change = store.change_work_item(run_id, epoch, action).map_err(err)?;
+            // The main process map is JAIne's to build: the model decides nothing in it.
+            let mut built = false;
+            if change.active.as_ref().is_some_and(|item| item.kind == "L0") {
+                match super::delivery::build_start_map(d, mode).await {
+                    Ok(done) => built = done,
+                    Err(why) => {
+                        let _ = store.block(run_id, epoch, &why, json!({}));
+                        return Err(why);
+                    }
+                }
+                if built {
+                    change.active = None;
+                    change.remaining = store
+                        .work_items(run_id)
+                        .map_err(err)?
+                        .iter()
+                        .any(|item| item.status != "done");
+                }
+            }
             let mut result = json!({});
             if let Some(done) = &change.finished {
                 result["finished"] = shown(done);
@@ -3547,6 +3517,13 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     "Every item on the work list is done. Continue with consolidation and the checks of the plan."
                 );
                 let _ = register_build_evidence(store, run_id, epoch);
+            }
+            if built {
+                result["startMap"] = json!(format!(
+                    "JAIne built {} itself from the register. Do not create or change it.",
+                    super::delivery::START_MAP
+                ));
+                result["contextRestart"] = json!(true);
             }
             Ok(result.to_string())
         }

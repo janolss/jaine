@@ -81,6 +81,12 @@ pub(super) fn overview_to_change(
         .ok_or_else(|| {
             StoreError::Invalid(format!("no item {} on the work list", change.item_id))
         })?;
+    if found.kind == "L0" {
+        return Err(StoreError::Invalid(format!(
+            "{} is always a grouped overview that JAIne builds from the register",
+            found.name
+        )));
+    }
     if !change.processes.is_empty() {
         return split_to_change(tx, run_id, change, found);
     }
@@ -563,9 +569,16 @@ impl Store {
                 let text = |key: &str| process.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
                 let (Some(id), Some(kind)) = (text("id"), text("level")) else { continue };
                 let pilot = built.filter(|(process, _)| *process == id).map(|(_, model)| model);
+                // The main process map has one name and is a grouped overview, whatever the
+                // register says about its overview.
+                let (name, form) = if kind == "L0" {
+                    (super::super::delivery::START_MAP, "grouping")
+                } else {
+                    (text("name").unwrap_or(id), text("kind").unwrap_or_else(|| super::super::register::default_kind(kind)))
+                };
                 tx.execute(
                     "INSERT OR IGNORE INTO work_items (run_id, item_id, position, kind, name, parent, band, status, model_id, form) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                    params![run_id, id, position as i64, kind, text("name").unwrap_or(id), text("parent"), text("band"), if pilot.is_some() { "done" } else { "todo" }, pilot, text("kind").unwrap_or_else(|| super::super::register::default_kind(kind))],
+                    params![run_id, id, position as i64, kind, name, text("parent"), text("band"), if pilot.is_some() { "done" } else { "todo" }, pilot, form],
                 )?;
             }
             Ok(())
@@ -822,7 +835,7 @@ mod tests {
                 form("delivery").as_str(),
                 form("stock").as_str()
             ),
-            ("flow", "grouping", "detail")
+            ("grouping", "grouping", "detail")
         );
     }
 
@@ -882,7 +895,12 @@ mod tests {
         ];
         store.seed_work_items("run", &old, None).unwrap();
         let items = store.work_items("run").unwrap();
-        assert_eq!(items.iter().find(|i| i.id == "map").unwrap().form, "flow");
+        // The main process map is a grouped overview under one name, whatever was stored.
+        let map = items.iter().find(|i| i.id == "map").unwrap();
+        assert_eq!(
+            (map.name.as_str(), map.form.as_str()),
+            ("Huvudprocesskarta", "grouping")
+        );
         assert_eq!(items.iter().find(|i| i.id == "a").unwrap().form, "detail");
     }
 

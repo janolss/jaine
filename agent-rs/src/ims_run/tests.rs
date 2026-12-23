@@ -907,7 +907,7 @@ fn a_preparation_review_is_refused_once_the_build_is_approved() {
 fn a_kind_change_is_applied_when_the_user_approves_and_keeps_the_write_mandate() {
     let (store, run, epoch) = approved_pilot("kind-change");
     store.seed_work_items(&run, &[
-        json!({"id":"map","name":"Huvudprocesskarta","level":"L0","kind":"flow"}),
+        json!({"id":"map","name":"Huvudprocesskarta","level":"L1","kind":"flow","band":"core"}),
         json!({"id":"sales","name":"Sälja","level":"L1","kind":"detail","parent":"map","band":"core"}),
     ], None).unwrap();
     let request = DecisionRequest {
@@ -2400,6 +2400,8 @@ pub(crate) enum Mode {
     Reply(Value),
     /// Waits for the notify before answering.
     Hold(Arc<Notify>, Arc<Notify>),
+    /// Answers by the tool that was called.
+    Answer(fn(&str, &Value) -> Value),
 }
 
 pub(crate) struct Mock {
@@ -2425,6 +2427,11 @@ impl Mock {
 impl Backend for Mock {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, BackendError> {
         match tool {
+            "list_languages" if matches!(*self.mode.lock().unwrap(), Mode::Answer(_)) => {
+                return Ok(
+                    json!({"data":[{"uuid":OTHER,"locale":"sv_SE","defaultLanguage":true}]}),
+                );
+            }
             "list_repositories" => {
                 return Ok(
                     json!({"data":[{"uuid":REPO,"name":"Serverrepo"},{"uuid":OTHER,"name":"Annat repo"}]}),
@@ -2445,6 +2452,7 @@ impl Backend for Mock {
         match mode {
             Mode::Ok => Ok(json!({"ok": true})),
             Mode::Reply(value) => Ok(value),
+            Mode::Answer(answer) => Ok(answer(tool, &self.calls.lock().unwrap().last().unwrap().1)),
             Mode::Reject => Err(BackendError::Rejected("invalid".into())),
             Mode::RejectWith(why) => Err(BackendError::Rejected(why.into())),
             Mode::Hang => {
@@ -4057,6 +4065,151 @@ pub(crate) mod agent_loop {
         })
         .await;
         (store, run, backend, provider)
+    }
+
+    /// The server as the main process map is built: a new id for the model and each symbol.
+    fn map_server(tool: &str, args: &Value) -> Value {
+        match tool {
+            "check_titles" => json!({"issues": []}),
+            "create_process_model" => json!({"data": {"uuid": super::MODEL_B}}),
+            "create_symbol" => json!({"data": {"symbolId": uuid::Uuid::new_v4().to_string()}}),
+            "review_process_model" => json!({
+                "modelId": args["modelId"], "modelTitle": "Huvudprocesskarta",
+                "overviewKind": "grouping", "summary": {"errorCount": 0, "warningCount": 0},
+            }),
+            _ => json!({"data": []}),
+        }
+    }
+
+    #[tokio::test]
+    async fn jaine_builds_the_main_process_map_itself_as_a_general_model() {
+        let (store, run, epoch) = super::build_items("start-map");
+        store
+            .tx(|tx| {
+                tx.execute("DELETE FROM work_items WHERE run_id=?1", [&run])?;
+                tx.execute("DELETE FROM models WHERE run_id=?1", [&run])?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .seed_work_items(
+                &run,
+                &[
+                    json!({"id":"top","name":"Ledningssystem","level":"L0","kind":"flow"}),
+                    json!({"id":"a","name":"Alpha","level":"L1","kind":"grouping","parent":"top","band":"core"}),
+                    json!({"id":"b","name":"Beta","level":"L1","kind":"detail","parent":"top","band":"support"}),
+                ],
+                None,
+            )
+            .unwrap();
+        store
+            .tx(|tx| {
+                tx.execute("UPDATE work_items SET status='done', model_id=?2 WHERE run_id=?1 AND item_id='a'", [&run, super::MODEL_A])?;
+                tx.execute("UPDATE work_items SET status='done', model_id=?2 WHERE run_id=?1 AND item_id='b'", [&run, &uuid::Uuid::new_v4().to_string()])?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .change_work_item(&run, epoch, store::WorkAction::Next(Some("top")))
+            .unwrap();
+        let backend = Mock::new(Mode::Answer(map_server));
+        let provider = Provider::new(vec![vec![("ims_block", json!({"reason":"test complete"}))]]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue: Value = [
+            "create_process_model",
+            "create_symbol",
+            "reuse_symbol",
+            "link_breakdown",
+            "review_process_model",
+        ]
+        .iter()
+        .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {"properties": {"repositoryId": {}}}}}))
+        .collect::<Vec<_>>()
+        .into();
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let calls = backend.calls.lock().unwrap();
+        let of = |tool: &str| -> Vec<&Value> {
+            calls
+                .iter()
+                .filter(|(name, _)| name == tool)
+                .map(|(_, args)| args)
+                .collect()
+        };
+        let map = of("create_process_model");
+        assert_eq!(map.len(), 1, "{calls:?}");
+        assert_eq!(map[0]["title"], "Huvudprocesskarta");
+        assert_eq!(map[0]["modelType"], "general");
+        let boxes: Vec<(&str, i64)> = of("create_symbol")
+            .iter()
+            .zip(of("reuse_symbol"))
+            .map(|(symbol, vertex)| {
+                (
+                    symbol["title"].as_str().unwrap(),
+                    vertex["y"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(boxes, [("Alpha", 153), ("Beta", 313)]);
+        assert_eq!(of("link_breakdown").len(), 2);
+        assert_eq!(of("link_breakdown")[0]["detailModelId"], super::MODEL_A);
+        let items = store.work_items(&run).unwrap();
+        assert_eq!(
+            (
+                items[0].name.as_str(),
+                items[0].form.as_str(),
+                items[0].status.as_str()
+            ),
+            ("Huvudprocesskarta", "grouping", "done")
+        );
+    }
+
+    #[test]
+    fn a_tree_that_is_not_the_registers_is_told_apart() {
+        let item = |id: &str, kind: &str, parent: Option<&str>, model: &str| store::WorkItem {
+            id: id.into(),
+            kind: kind.into(),
+            name: id.into(),
+            parent: parent.map(str::to_owned),
+            band: None,
+            form: "grouping".into(),
+            status: "done".into(),
+            model_id: Some(model.into()),
+        };
+        let items = [
+            item("top", "L0", None, "m0"),
+            item("area", "L1", Some("top"), "m1"),
+            item("flow", "L2", Some("area"), "m2"),
+        ];
+        let node = |id: &str, children: Vec<Value>| json!({"modelId": id, "children": children});
+        let tree = |roots: Vec<Value>| json!({"data": {"roots": roots}});
+        let right = tree(vec![node("m0", vec![node("m1", vec![node("m2", vec![])])])]);
+        assert!(super::super::delivery::tree_problems(&items, &right).is_empty());
+        // The flow hangs on the main process map with its area under it.
+        let turned = tree(vec![node(
+            "m0",
+            vec![
+                node("m1", vec![node("m2", vec![])]),
+                node("m2", vec![node("m1", vec![])]),
+            ],
+        )]);
+        let problems = super::super::delivery::tree_problems(&items, &turned);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("belongs further down"));
+        let lost = tree(vec![node("m0", vec![node("m1", vec![])])]);
+        assert!(super::super::delivery::tree_problems(&items, &lost)[0].contains("parent"));
     }
 
     #[tokio::test]
@@ -8388,14 +8541,14 @@ fn build_brief_keeps_shared_sections_before_item_state() {
             "# Work plan",
             "Artifacts (read",
             "Models recorded:",
-            "- Root (map,",
+            "- Huvudprocesskarta (map,",
             "- Sälja (sales,",
             "Active: Sälja",
             "Work on this item only.",
         ] {
             assert_eq!(text.matches(marker).count(), 1, "{marker}");
         }
-        assert!(text.find("- Root (map,") < text.find("- Sälja (sales,"));
+        assert!(text.find("- Huvudprocesskarta (map,") < text.find("- Sälja (sales,"));
     }
 }
 
