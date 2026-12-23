@@ -213,7 +213,7 @@ impl Store {
         }
     }
 
-    fn tx<T>(
+    pub(super) fn tx<T>(
         &self,
         f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
@@ -480,6 +480,24 @@ impl Store {
     pub(crate) fn model_review_current(&self, run_id: &str, model_id: &str) -> bool {
         self.tx(|tx| current_model_review(tx, run_id, model_id))
             .unwrap_or(false)
+    }
+
+    /// The run's models whose review is older than the last write that can have changed them.
+    pub(crate) fn stale_models(&self, run_id: &str) -> Vec<String> {
+        self.tx(|tx| {
+            let models = tx
+                .prepare("SELECT model_id FROM models WHERE run_id=?1 ORDER BY model_id")?
+                .query_map([run_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut stale = Vec::new();
+            for model in models {
+                if !current_model_review(tx, run_id, &model)? {
+                    stale.push(model);
+                }
+            }
+            Ok(stale)
+        })
+        .unwrap_or_default()
     }
 
     /// Whether the latest review of a model found titles missing or identical across languages.
@@ -1195,11 +1213,17 @@ impl Store {
                 .collect::<Result<_, _>>()?;
             rows.into_iter()
                 .map(|(source_id, name, flows, no_flows)| {
+                    let mut flows: Vec<super::inventory::Flow> = serde_json::from_str(&flows)
+                        .map_err(|_| StoreError::Storage("invalid stored inventory".into()))?;
+                    // Also for what was saved before the name of a document decided its kind.
+                    for document in flows.iter_mut().flat_map(|flow| &mut flow.documents) {
+                        document.kind =
+                            super::documents::kind_for(&document.name, &document.kind).to_owned();
+                    }
                     Ok(super::inventory::Inventoried {
                         source_id,
                         name,
-                        flows: serde_json::from_str(&flows)
-                            .map_err(|_| StoreError::Storage("invalid stored inventory".into()))?,
+                        flows,
                         no_flows,
                     })
                 })
@@ -1523,6 +1547,20 @@ impl Store {
     /// Progress, model waits and tool calls: they appear in the event log but do not change
     /// what a client's decision rests on, so they leave the revision alone (a command sent
     /// from a view a few seconds old must not conflict with every tool call).
+    /// How often a work item's names were refused, and whether the rules were released for it.
+    pub(crate) fn name_refusals(&self, run_id: &str, item: &str) -> (i64, bool) {
+        self.tx(|tx| {
+            Ok(tx.query_row(
+                "SELECT COALESCE(SUM(kind='names.refused'),0), COALESCE(SUM(kind='names.released'),0)
+                 FROM events WHERE run_id=?1 AND kind IN ('names.refused','names.released')
+                 AND json_extract(data, '$.item')=?2",
+                [run_id, item],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? > 0)),
+            )?)
+        })
+        .unwrap_or_default()
+    }
+
     pub(crate) fn activity(
         &self,
         run_id: &str,
@@ -1548,6 +1586,14 @@ impl Store {
             "tools.recovery" => "tools.recovery",
             "inventory.saved" => "inventory.saved",
             "reasoning.changed" => "reasoning.changed",
+            "documents.registering" => "documents.registering",
+            "documents.registered" => "documents.registered",
+            "documents.failed" => "documents.failed",
+            "documents.linked" => "documents.linked",
+            "step.progress" => "step.progress",
+            "names.refused" => "names.refused",
+            "names.accepted" => "names.accepted",
+            "names.released" => "names.released",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
         };
         let message = clip(message, MAX_EVENT_MESSAGE);
@@ -1569,6 +1615,10 @@ impl Store {
                 params![row.run_id, row.event_seq, now_ms(), kind, level.as_str(), message, bounded(data).to_string()],
             )?;
             tx.execute("UPDATE runs SET event_seq = ?2 WHERE run_id = ?1", params![row.run_id, row.event_seq])?;
+            // JAIne's own progress is also what the run shows as its current step.
+            if matches!(kind, "step.progress" | "documents.registering") {
+                tx.execute("UPDATE runs SET step = ?2 WHERE run_id = ?1", params![row.run_id, message])?;
+            }
             Ok(())
         })
     }
@@ -1709,6 +1759,10 @@ impl Store {
                 summary = if summary.trim().is_empty() { standard.lead.clone() } else { format!("{}\n\n{}", standard.lead, summary.trim()) };
             }
             if matches!(purpose, Some("pilot_review" | "delivery_review")) {
+                let accepted = accepted_names(tx, &row.run_id)?;
+                if !accepted.is_empty() {
+                    summary.push_str(&format!("\n\nSläpptes igenom trots namnreglerna (namn, kontrollera): {}", clip(&accepted.join(", "), 900)));
+                }
                 let unchanged = unchanged_titles(tx, row)?;
                 if !unchanged.is_empty() {
                     summary.push_str(&format!("\n\nLika på alla språk (namn, kontrollera): {}", clip(&unchanged.join(", "), 900)));
@@ -3139,7 +3193,7 @@ fn validate_write_scope(
         )
         .map_err(|_| "pilot scope is unavailable".to_owned())?;
     match intent.tool.as_str() {
-        "lock_write_repository" | "create_document_root" | "create_document_type" | "create_description_type" => Ok(()),
+        "lock_write_repository" | "create_document_root" | "create_document_type" | "create_document_list" | "create_description_type" => Ok(()),
         "run_ims_document_smoke" if create_op.is_none() && model_id.is_none() => Ok(()),
         "link_document" if ["symbolId", "documentIds", "updateDocumentId", "updateDocumentBody"].iter().all(|key| intent.args.get(*key).is_none_or(Value::is_null)) => Ok(()),
         "create_process_model" if create_op.is_none() && model_id.is_none()
@@ -3544,6 +3598,18 @@ fn require_translations(tx: &Transaction, row: &Row, model_id: &str) -> Result<(
     Err(StoreError::Invalid(format!(
         "model {model_id} has titles that are missing or identical across languages: write every language with update_titles, then run review_process_model again (only real proper names go in its unchangedTitles)"
     )))
+}
+
+/// The names that were let through although they break the naming rules.
+fn accepted_names(tx: &rusqlite::Transaction<'_>, run_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut statement = tx.prepare(
+        "SELECT DISTINCT value FROM events, json_each(events.data, '$.names')
+         WHERE run_id=?1 AND kind='names.accepted' ORDER BY value",
+    )?;
+    let names = statement
+        .query_map([run_id], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(names)
 }
 
 /// The titles the agent kept identical in every language, for the user to judge.

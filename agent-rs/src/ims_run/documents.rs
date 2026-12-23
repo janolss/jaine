@@ -31,6 +31,8 @@ pub(super) struct Plan {
     pub(super) links: Vec<Link>,
     /// What the agent has to decide or add, one line each.
     pub(super) open: Vec<String>,
+    /// References for the whole flow that are deliberately not linked, for the run's record.
+    pub(super) unlinked: Vec<String>,
 }
 
 fn file_name(path: &str) -> &str {
@@ -60,9 +62,45 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_lowercase)
 }
 
+/// Phrases that file names write as an abbreviation.
+const ABBREVIATED: &[(&[&str], &str)] = &[
+    (&["medicinteknisk", "produkt"], "mtp"),
+    (&["medicintekniska", "produkter"], "mtp"),
+    (&["nationella", "medicinska", "informationssystem"], "nmi"),
+];
+
+fn abbreviated(mut all: Vec<String>) -> Vec<String> {
+    for (phrase, short) in ABBREVIATED {
+        while let Some(at) = all
+            .windows(phrase.len())
+            .position(|w| w.iter().zip(*phrase).all(|(word, part)| word == part))
+        {
+            all.splice(at..at + phrase.len(), [short.to_string()]);
+        }
+    }
+    all
+}
+
+/// The kind a document is linked as. Its name decides it where it says what it is; otherwise
+/// what the agent gave holds.
+pub(super) fn kind_for(name: &str, given: &str) -> &'static str {
+    match DocumentType::of(name) {
+        DocumentType::Template | DocumentType::Checklist | DocumentType::Form => "support",
+        DocumentType::Policy | DocumentType::Guideline => "governing",
+        DocumentType::Guidance | DocumentType::Instruction | DocumentType::Procedure => {
+            "instruction"
+        }
+        DocumentType::Other => match given.trim() {
+            "governing" => "governing",
+            "instruction" => "instruction",
+            _ => "support",
+        },
+    }
+}
+
 /// The words that name a document, and the numbers of its version and date.
 fn name_of(text: &str) -> (BTreeSet<String>, Vec<u64>) {
-    let all: Vec<String> = words(text).collect();
+    let all: Vec<String> = abbreviated(words(text).collect());
     let number = |word: &str| word.chars().all(|c| c.is_ascii_digit());
     let marker = all.iter().position(|word| {
         word == "ver"
@@ -85,15 +123,116 @@ fn name_of(text: &str) -> (BTreeSet<String>, Vec<u64>) {
         .filter(|word| {
             !matches!(
                 word.as_str(),
-                "mall" | "mallen" | "mallar" | "template" | "för"
+                "mall"
+                    | "mallen"
+                    | "mallar"
+                    | "template"
+                    | "för"
+                    | "i"
+                    | "av"
+                    | "på"
+                    | "om"
+                    | "och"
+                    | "en"
+                    | "ett"
             )
         })
-        .cloned()
+        // Forms of a word meet: "genomförande" and "genomförandet", "regelverket" and "regelverken".
+        .map(|word| word.chars().take(7).collect())
         .collect();
     (key, version)
 }
 
-fn archived(path: &str) -> bool {
+/// What kind of document a source file is, from its name.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum DocumentType {
+    Template,
+    Checklist,
+    Form,
+    Policy,
+    Guideline,
+    Guidance,
+    Instruction,
+    Procedure,
+    Other,
+}
+
+impl DocumentType {
+    /// The first word of the file name that names a kind, else template by folder or format.
+    pub(super) fn of(path: &str) -> Self {
+        words(split_extension(path).0)
+            .find_map(|word| match word.as_str() {
+                "mall" | "mallen" | "mallar" | "template" => Some(Self::Template),
+                "checklista" | "checklist" => Some(Self::Checklist),
+                "blankett" | "formulär" | "form" => Some(Self::Form),
+                "policy" => Some(Self::Policy),
+                "riktlinje" | "riktlinjer" | "guideline" => Some(Self::Guideline),
+                "anvisning" | "anvisningar" => Some(Self::Guidance),
+                "instruktion" | "instruction" => Some(Self::Instruction),
+                "rutin" | "rutinbeskrivning" | "procedure" => Some(Self::Procedure),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                if super::inventory::deferred(path) {
+                    Self::Template
+                } else {
+                    Self::Other
+                }
+            })
+    }
+
+    fn names(self) -> [&'static str; 4] {
+        match self {
+            Self::Template => ["Mall", "Template", "Mallar", "Templates"],
+            Self::Checklist => ["Checklista", "Checklist", "Checklistor", "Checklists"],
+            Self::Form => ["Blankett", "Form", "Blanketter", "Forms"],
+            Self::Policy => ["Policy", "Policy", "Policys", "Policies"],
+            Self::Guideline => ["Riktlinje", "Guideline", "Riktlinjer", "Guidelines"],
+            Self::Guidance => ["Anvisning", "Guidance", "Anvisningar", "Guidance"],
+            Self::Instruction => [
+                "Instruktion",
+                "Instruction",
+                "Instruktioner",
+                "Instructions",
+            ],
+            Self::Procedure => ["Rutin", "Procedure", "Rutiner", "Procedures"],
+            Self::Other => [
+                "Övrigt dokument",
+                "Other document",
+                "Övriga dokument",
+                "Other documents",
+            ],
+        }
+    }
+
+    /// The name of the document type, in Swedish or English.
+    pub(super) fn name(self, swedish: bool) -> &'static str {
+        self.names()[usize::from(!swedish)]
+    }
+
+    /// The name of the saved list of the documents of the type.
+    pub(super) fn list_name(self, swedish: bool) -> &'static str {
+        self.names()[2 + usize::from(!swedish)]
+    }
+}
+
+/// The title of a file's document: its name, with the format when another file of the
+/// folder has the same name, so that the two are not taken for duplicates.
+pub(super) fn title_among(path: &str, files: &[String]) -> String {
+    let stem = title(path).to_lowercase();
+    let twins = files
+        .iter()
+        .filter(|file| !archived(file) && title(file).to_lowercase() == stem)
+        .count();
+    let extension = split_extension(path).1;
+    if twins > 1 && !extension.is_empty() {
+        format!("{} ({extension})", title(path))
+    } else {
+        title(path).to_owned()
+    }
+}
+
+pub(super) fn archived(path: &str) -> bool {
     path.rsplit(['/', '\\']).skip(1).any(|folder| {
         matches!(
             folder.trim().to_lowercase().as_str(),
@@ -198,18 +337,55 @@ fn placed(written: &Value) -> Vec<Placed<'_>> {
         .collect()
 }
 
+/// The words of a step or a title, cut so that their forms meet: "upprättas" and "Upprätta".
+fn stems(text: &str) -> HashSet<String> {
+    words(text)
+        .filter(|word| {
+            word.chars().count() > 2
+                && !matches!(
+                    word.as_str(),
+                    "och"
+                        | "eller"
+                        | "att"
+                        | "som"
+                        | "med"
+                        | "för"
+                        | "till"
+                        | "den"
+                        | "det"
+                        | "the"
+                        | "and"
+                )
+        })
+        .map(|word| word.chars().take(5).collect())
+        .collect()
+}
+
 /// The activity a step of the inventoried flow became: the one whose title shares the most
-/// words with it, if it shares most of its words and no other does as well.
+/// words with it. Most words of the shorter of the two must be shared, so that the step
+/// "Testa" finds "Testa systemkrav", and no other activity may do as well.
 fn activity_of<'a, 'b>(step: &str, activities: &'b [&'a Placed<'a>]) -> Option<&'b Placed<'a>> {
-    let step: HashSet<String> = words(step).collect();
+    // What a step says in parentheses explains it; the activity is named after the rest.
+    let head = step.split('(').next().unwrap_or(step);
+    let step = stems(head);
     let mut scored: Vec<(f64, &Placed)> = activities
         .iter()
         .map(|activity| {
-            let title: HashSet<String> = words(activity.title).collect();
+            let title = stems(activity.title);
             let shared = title.intersection(&step).count();
-            (shared as f64 / title.len().max(1) as f64, *activity)
+            let shorter = title.len().min(step.len()).max(1);
+            // Between two that share as much, the one with fewer other words is nearer.
+            let nearness = shared as f64 / title.len().max(step.len()).max(1) as f64;
+            (
+                if shared as f64 / shorter as f64 >= 0.6 {
+                    nearness
+                } else {
+                    0.0
+                },
+                *activity,
+            )
         })
-        .filter(|(score, _)| *score >= 0.6)
+        .filter(|(score, _)| *score > 0.0)
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     match scored.as_slice() {
@@ -282,17 +458,24 @@ pub(super) fn plan(written: &Value, flow: Option<&Flow>, files: &[String]) -> Pl
             "governing" => Kind::Governing,
             _ => Kind::Support,
         };
-        let file = find_file(&document.name, kind, files);
+        // Without a step only a policy or guideline is linked, to the process itself. The
+        // rest are mostly lists of related documents, which would bury the model in links.
+        if document.step.is_empty() {
+            if drawn.contains(document.name.as_str()) {
+                continue;
+            }
+            match (kind, find_file(&document.name, kind, files), process) {
+                (Kind::Governing, Some(file), Some(symbol)) => link(&mut plan, symbol, file),
+                _ => plan.unlinked.push(document.name.clone()),
+            }
+            continue;
+        }
         if kind != Kind::Instruction {
             if !drawn.contains(document.name.as_str()) {
                 plan.open.push(format!(
-                    "The source refers to \"{}\"{} but it is not on the model: add it with {} and link_document if it belongs to a step.",
+                    "The source refers to \"{}\" at the step \"{}\" but it is not on the model: add it with {} and link_document if it belongs to a step.",
                     document.name,
-                    if document.step.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" at the step \"{}\"", document.step)
-                    },
+                    document.step,
                     if kind == Kind::Governing {
                         "set_activity_controls"
                     } else {
@@ -302,19 +485,14 @@ pub(super) fn plan(written: &Value, flow: Option<&Flow>, files: &[String]) -> Pl
             }
             continue;
         }
-        let Some(file) = file else {
+        let Some(file) = find_file(&document.name, kind, files) else {
             plan.open.push(format!(
                 "No single source file for the instruction \"{}\".",
                 document.name
             ));
             continue;
         };
-        let target = if document.step.is_empty() {
-            process
-        } else {
-            activity_of(&document.step, &activities)
-        };
-        match target {
+        match activity_of(&document.step, &activities) {
             Some(symbol) => link(&mut plan, symbol, file),
             None => plan.open.push(format!(
                 "Link the instruction with relativePath {} to the activity that does the step \"{}\".",
@@ -378,6 +556,89 @@ mod tests {
     }
 
     #[test]
+    fn a_file_name_gives_the_type_and_twins_keep_their_format_in_the_title() {
+        let of = |name: &str| DocumentType::of(name).name(true);
+        assert_eq!(of("Stöd/Mall GSPR checklista v1.docx"), "Mall");
+        assert_eq!(of("Stöd/Anvisning Krav.pdf"), "Anvisning");
+        assert_eq!(of("Mallar/Intyg.docx"), "Mall");
+        assert_eq!(of("Stöd/Delegationsordning.pdf"), "Övrigt dokument");
+        let files = files();
+        assert_eq!(
+            title_among(
+                "Stöd/Policy Informationssäkerhet v1.0 2025-10-30.pdf",
+                &files
+            ),
+            "Policy Informationssäkerhet v1.0 2025-10-30 (pdf)"
+        );
+        assert_eq!(
+            title_among("Stöd/Instruktion Klassning v1.1.pdf", &files),
+            "Instruktion Klassning v1.1"
+        );
+    }
+
+    #[test]
+    fn the_name_decides_the_kind_and_abbreviations_are_understood() {
+        assert_eq!(kind_for("Anvisning Krav", "governing"), "instruction");
+        assert_eq!(kind_for("Mall Testrapport", "instruction"), "support");
+        assert_eq!(kind_for("Policy Säkerhet", "support"), "governing");
+        assert_eq!(kind_for("Delegationsordningen", "governing"), "governing");
+        let files = ["a/Anvisning Produktframtagning MTP v1.1 2025-11-26.pdf".to_owned()];
+        assert_eq!(
+            find_file(
+                "Anvisning Produktframtagning medicinteknisk produkt",
+                Kind::Instruction,
+                &files
+            ),
+            Some(files[0].as_str())
+        );
+    }
+
+    #[test]
+    fn small_words_and_word_endings_do_not_hide_a_file() {
+        let files = [
+            "m/Instruktion för genomförandet av riskanalys ver 1 91 20240604.pdf".to_owned(),
+            "m/Anvisning Dokumenthantering Ineras ledningssystem v3.2 2026-04-20.pdf".to_owned(),
+            "m/Instruktion Revision enligt medicintekniska regelverken v3.0 2025-11-20.pdf"
+                .to_owned(),
+        ];
+        let found = |name: &str| find_file(name, Kind::Instruction, &files);
+        assert_eq!(
+            found("Instruktion Genomförande av riskanalys"),
+            Some(files[0].as_str())
+        );
+        assert_eq!(
+            found("Anvisning Dokumenthantering i Ineras ledningssystem"),
+            Some(files[1].as_str())
+        );
+        assert_eq!(
+            found("Instruktion Revision enligt medicintekniska regelverket"),
+            Some(files[2].as_str())
+        );
+        assert_eq!(found("Instruktion Revision av ekonomi"), None);
+    }
+
+    #[test]
+    fn a_short_step_finds_its_activity_unless_two_could_be_it() {
+        let activity = |title: &'static str, id: &'static str| Placed {
+            title,
+            symbol_id: id,
+            object_type: "activity",
+            place: "",
+        };
+        let all = [
+            activity("Testa systemkrav", "t"),
+            activity("Analysera behov", "a"),
+            activity("Analysera risker", "r"),
+        ];
+        let activities: Vec<&Placed> = all.iter().collect();
+        let found = |step: &str| activity_of(step, &activities).map(|a| a.symbol_id);
+        assert_eq!(found("Testa (inom systemtest)"), Some("t"));
+        assert_eq!(found("Analysera risker"), Some("r"));
+        assert_eq!(found("Analysera"), None);
+        assert_eq!(found("Frysa"), None);
+    }
+
+    #[test]
     fn nothing_is_linked_when_the_file_cannot_be_told() {
         let files = files();
         assert_eq!(find_file("Avtal", Kind::Support, &files), None);
@@ -416,6 +677,7 @@ mod tests {
                 ),
                 document("Policy Informationssäkerhet", "", "governing"),
                 document("Instruktion Klassning", "Något helt annat", "instruction"),
+                document("Instruktion Klassning", "", "instruction"),
             ],
         };
         let plan = plan(&written, Some(&flow), &files());
@@ -429,10 +691,11 @@ mod tests {
             [
                 ("d1", "Mall GSPR checklista ver 1.1 20240101"),
                 ("a1", "Instruktion Klassning v1.1"),
+                ("p", "Policy Informationssäkerhet v1.0 2025-10-30"),
             ]
         );
-        assert_eq!(plan.open.len(), 2, "{:?}", plan.open);
-        assert!(plan.open[0].contains("set_activity_controls"));
-        assert!(plan.open[1].contains("Något helt annat"));
+        assert_eq!(plan.open.len(), 1, "{:?}", plan.open);
+        assert!(plan.open[0].contains("Något helt annat"));
+        assert_eq!(plan.unlinked, ["Instruktion Klassning"]);
     }
 }

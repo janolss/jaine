@@ -272,7 +272,7 @@ fn run_tool_definitions() -> Vec<Value> {
                        "documents": {"type": "array", "description": "Every other document the source names for this flow, and the source itself where one of its sections says how one step is done.",
                            "items": {"type": "object", "properties": {
                                "name": {"type": "string", "description": "As the source writes it, or the file name."},
-                               "step": {"type": "string", "description": "The step, exactly as in steps; leave out for the whole flow."},
+                               "step": {"type": "string", "description": "The step where the source uses or mentions the document, exactly as in steps. Give it whenever one step does; leave out only for the whole flow."},
                                "kind": {"type": "string", "enum": ["support", "governing", "instruction"], "description": "support: a template, form or checklist. governing: a policy or guideline. instruction: a work instruction for how the step is done."}},
                                "required": ["name", "kind"]}}},
                        "required": ["id", "name", "start", "end", "steps"]}},
@@ -626,6 +626,40 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
         }
     }
+    // Every source file becomes a document before anything links one, so that each gets its
+    // type: a document used again keeps what it was made with. It waits for the pilot model,
+    // since a new document type would ask for the smoke test again before it.
+    if mode != Mode::Reconcile
+        && view.instruction_version == "ims-plan-v3"
+        && offered(&d, "link_document")
+        && let Some(mandate) = view.mandate.as_ref()
+        && matches!(
+            store.pilot_to_set_up(run_id, &mandate.decision_id),
+            Ok(None)
+        )
+    {
+        let handle = RunHandle {
+            store,
+            backend: d.backend,
+            run_id,
+            epoch,
+            call_timeout: d.call_timeout,
+        };
+        let lists = offered(&d, "create_document_list");
+        match super::filing::register(&handle, &view, lists, &d.job.cancel).await {
+            // The run goes on: the model is built, and links make their own documents.
+            Ok(()) | Err(super::filing::Stop::Failed(_)) => {}
+            Err(super::filing::Stop::Unknown(reason)) => {
+                let _ = store.block(
+                    run_id,
+                    epoch,
+                    &format!("Oklart om en ändring blev gjord ({reason}). Inga fler ändringar före kontroll."),
+                    json!({}),
+                );
+                return End::Settled;
+            }
+        }
+    }
     let phase = Phase::of(store, &view);
     let mut own = run_tool_definitions();
     if ctx.sources.is_empty() || view.instruction_version != "ims-plan-v3" {
@@ -726,6 +760,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         std::collections::HashSet::new();
     let mut nudges = 0;
     let mut round = 0;
+    let mut stage_shown = None;
     let mut reconcile_reads = 0;
     let mut warned = false;
     let mut last_reduction = None;
@@ -762,6 +797,14 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     };
     'rounds: while !limit.reached(round, progress_of(store, run_id)) {
         round += 1;
+        // Only when it changes, so that a step the model reports stays until then.
+        let stage = store.stage(run_id);
+        if stage != stage_shown {
+            if let Some(line) = &stage {
+                let _ = store.activity(run_id, epoch, "step.progress", line, json!({}));
+            }
+            stage_shown = stage;
+        }
         if d.job.cancel.is_cancelled() {
             return End::Cancelled;
         }
@@ -1135,16 +1178,38 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if calls.is_empty() {
             nudges += 1;
             if nudges > MAX_NUDGES {
+                let step = store
+                    .view(run_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|view| view.step)
+                    .map(|step| format!(" vid steget ”{}”", clip(&step, 120)))
+                    .unwrap_or_default();
+                let why = if trace.truncated() {
+                    format!(
+                        "AI-modellen nådde gränsen för svarslängd {} gånger i rad utan att anropa något verktyg{step}. Den resonerar för länge i stället för att svara. Välj Fortsätt för ett nytt försök. Hjälper det inte: sänk resonemangsnivån för fasen, eller stoppa och starta om körningen.",
+                        MAX_NUDGES + 1
+                    )
+                } else {
+                    format!(
+                        "AI-modellen svarade {} gånger i rad utan text eller verktygsanrop{step}. Välj Fortsätt för ett nytt försök.",
+                        MAX_NUDGES + 1
+                    )
+                };
                 let _ = store.block(
                     run_id,
                     epoch,
-                    "AI-modellen slutade utan resultat, fråga eller hinder.",
-                    json!({"lastReply": clip(&reply, 500)}),
+                    &why,
+                    json!({"lastReply": clip(&reply, 500), "cutOffAtLengthLimit": trace.truncated(), "repliesInARow": MAX_NUDGES + 1}),
                 );
                 return End::Settled;
             }
+            if trace.truncated() && super::names::release(store, run_id, epoch) {
+                messages.push(Message::new("user", "Your reply was cut off at the length limit before it did anything. The naming rules no longer stop this work item: stop renaming, and apply your latest proposal (apply_model_proposal) or repeat the write as it stands now. The user checks the names at review."));
+                continue;
+            }
             messages.push(Message::new("user", if trace.truncated() {
-                "Your reply was cut off at the length limit before it did anything. Stop weighing alternatives: take the best one you have and call the tool now, its checks will judge it. Note open doubts in work-notes. A large artifact does not fit in one reply: save it in parts of at most 8000 characters, the first without append and the later ones with append=true. The parts are joined exactly as sent, so one JSON object may be split between two entries of a list: the first part opens it, a later part goes on with the comma and the last part closes it."
+                "Your reply was cut off at the length limit before it did anything. Stop weighing alternatives: take the best one you have and call the tool now, its checks will judge it. If a name keeps failing, do not try other forms of the same word: a participle of the activity's verb is a status echo in every form, so name the result as a noun (a plan, report, decision, list or basis) or change the wording of the activity. Note open doubts in work-notes. A large artifact does not fit in one reply: save it in parts of at most 8000 characters, the first without append and the later ones with append=true. The parts are joined exactly as sent, so one JSON object may be split between two entries of a list: the first part opens it, a later part goes on with the comma and the last part closes it."
             } else {
                 "Continue the work with tools, or finish with ims_complete, ims_request_decision or ims_block."
             }));
@@ -1511,6 +1576,21 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         }
                     }
                 }
+                let mut faulty = Vec::new();
+                if name == "ims_request_decision"
+                    && args.get("purpose").and_then(Value::as_str) == Some("delivery_review")
+                {
+                    match review_stale_models(&d, mode).await {
+                        Ok(found) => faulty = found,
+                        Err(why) => {
+                            let _ = store.block(run_id, epoch, why, json!({}));
+                            return End::Settled;
+                        }
+                    }
+                    for (model, errors) in &faulty {
+                        review_errors.insert(model.clone(), *errors);
+                    }
+                }
                 let result = if untranslated {
                     Err("the model is NOT ready for delivery: some titles are missing or identical across languages. Write every language with update_titles, then finish; only real proper names go in unchangedTitles of review_process_model.".to_owned())
                 } else {
@@ -1531,7 +1611,21 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 };
                 match result {
                     Ok(text) => text,
-                    Err(why) => json!({"error": why}).to_string(),
+                    Err(mut why) => {
+                        if !faulty.is_empty() {
+                            let listed: Vec<String> = faulty
+                                .iter()
+                                .take(10)
+                                .map(|(model, errors)| format!("{model} ({errors})"))
+                                .collect();
+                            why.push_str(&format!(
+                                " JAIne reviewed the models again for this and found errors in {}: {}. Run review_process_model on them to see the findings.",
+                                faulty.len(),
+                                listed.join(", ")
+                            ));
+                        }
+                        json!({"error": why}).to_string()
+                    }
                 }
             } else {
                 let has_repo = d.modelm8_tools.as_array().is_some_and(|tools| {
@@ -1610,10 +1704,13 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let unchecked_proposal = (name == "apply_model_proposal")
                     .then(|| args.get("proposalId").and_then(Value::as_str))
                     .flatten()
-                    .filter(|id| unchecked_proposals.contains(*id))
+                    .filter(|id| {
+                        unchecked_proposals.contains(*id) && super::names::enforced(store, run_id)
+                    })
                     .map(str::to_owned);
-                // An overview is a process map. Created as a process model, its name would be
-                // held to the verb form of a process, which a map does not follow.
+                // An overview is a process map. Its model is still made with create_process_model
+                // (create_process_map needs one), and its name is checked as a map's; the map
+                // tool is offered at once.
                 let overview = name == "create_process_model"
                     && store
                         .active_work_item(run_id)
@@ -1627,11 +1724,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     return End::Failed("De valda verktygen kunde inte sparas.".into());
                 }
                 let execute = handle.execute_traced(&name, args, has_repo, Some(tool_trace));
-                let outcome = if overview {
-                    Outcome::Refused {
-                        reason: "the active work item is an overview: create it with create_process_map, not create_process_model. Keep its name from the register; a process map is not held to the verb form of a process.".into(),
-                    }
-                } else if let Some(id) = unchecked_proposal {
+                let outcome = if let Some(id) = unchecked_proposal {
                     Outcome::Refused {
                         reason: format!(
                             "the proposal {id} has names that break modelM8's naming rules. Change them in the text, propose again and apply the new proposalId."
@@ -1661,6 +1754,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             .await;
                     let problem = match checked {
                         Ok(lines) if lines.is_empty() => None,
+                        Ok(lines) if !super::names::judge(store, run_id, epoch, &lines) => None,
                         Ok(lines) => Some(format!(
                             "this proposal is NOT applied as it stands: {} apply_model_proposal with this proposalId is refused. Write the names this way in the text and propose again.",
                             super::names::refusal(&lines)
@@ -1821,15 +1915,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let mut linked_note = String::new();
                 let review = match review {
                     Some((model, written, review))
-                        if name == "apply_model_proposal" && links_offered(&d) =>
+                        if name == "apply_model_proposal" && offered(&d, "link_document") =>
                     {
-                        match link_documents(&handle, &view, written, &review).await {
-                            Linking::Unknown(reason) => {
+                        match super::filing::link(&handle, &view, &model, written).await {
+                            Err(super::filing::Stop::Unknown(reason)) => {
                                 let _ = store.block(run_id, epoch, &format!("Oklart om en ändring blev gjord ({reason}). Inga fler ändringar före kontroll."), json!({}));
                                 return End::Settled;
                             }
-                            Linking::Done { linked, note } => {
-                                linked_note = note;
+                            Err(super::filing::Stop::Failed(_)) => Some((model, written, review)),
+                            Ok((linked, note)) => {
+                                linked_note = clip(&note, MAX_TOOL_TEXT / 4);
                                 // The links are writes, so the model is reviewed after them.
                                 let review = match linked {
                                     0 => review,
@@ -2839,6 +2934,67 @@ async fn review_pilot_again<P: LlmProvider, B: Backend>(
     Ok(())
 }
 
+/// Before the delivery is asked for, reviews every model whose review is older than the last
+/// write. The model decides nothing there, and a round of it for every few models took half
+/// an hour on a large register. Flow maps are left to the agent, which knows their detail
+/// models. Returns the models that have errors, with their counts.
+async fn review_stale_models<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    mode: Mode,
+) -> Result<Vec<(String, i64)>, &'static str> {
+    let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
+    let mut faulty = Vec::new();
+    let (Ok(Some(view)), Ok(items)) = (store.view(run_id), store.work_items(run_id)) else {
+        return Ok(faulty);
+    };
+    if items.is_empty() || items.iter().any(|item| item.status != "done") {
+        return Ok(faulty);
+    }
+    let stale: Vec<(String, Option<&str>)> = store
+        .stale_models(run_id)
+        .into_iter()
+        .filter_map(|model| {
+            let form = items
+                .iter()
+                .find(|item| item.model_id.as_deref() == Some(model.as_str()))
+                .map(|item| item.form.as_str());
+            match form {
+                Some("flow") => None,
+                Some("grouping") => Some((model, Some("grouping"))),
+                _ => Some((model, None)),
+            }
+        })
+        .collect();
+    let handle = RunHandle {
+        store,
+        backend: d.backend,
+        run_id,
+        epoch,
+        call_timeout: d.call_timeout,
+    };
+    for (index, (model, kind)) in stale.iter().enumerate() {
+        if d.job.cancel.is_cancelled() {
+            break;
+        }
+        if index % 10 == 0 {
+            let line = format!(
+                "Granskar modellerna inför leveransen: {index} av {}",
+                stale.len()
+            );
+            let _ = store.activity(run_id, epoch, "step.progress", &line, json!({}));
+        }
+        // A review that fails is left stale, and the refusal of the decision says so.
+        if let Some(review) = review_of(d, &handle, &view, model, *kind).await
+            && let Some(saved) = record_review(store, &view, mode, epoch, &review, Some(model))?
+            && saved.errors > 0
+        {
+            faulty.push((saved.model, saved.errors));
+        }
+    }
+    let _ = register_build_evidence(store, run_id, epoch);
+    Ok(faulty)
+}
+
 /// The model a `finish` call closes when it was written after its last review, with the
 /// overview kind to review it as. Links and titles written after the review JAIne ran on the
 /// written model make it stale. A flow map is left to the agent, which knows its detail models.
@@ -2861,111 +3017,12 @@ fn stale_on_finish(
     (own && !store.model_review_current(run_id, model)).then(|| (model.to_owned(), kind))
 }
 
-fn links_offered<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>) -> bool {
+fn offered<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, tool: &str) -> bool {
     d.modelm8_tools.as_array().is_some_and(|tools| {
         tools
             .iter()
-            .any(|tool| tool["function"]["name"] == "link_document")
+            .any(|offered| offered["function"]["name"] == tool)
     })
-}
-
-enum Linking {
-    /// The number of files linked, and what the agent is told.
-    Done { linked: usize, note: String },
-    /// A link may or may not have been made.
-    Unknown(String),
-}
-
-/// Links the source files to the document symbols and activities of a model just written.
-async fn link_documents<B: Backend>(
-    handle: &RunHandle<'_, B>,
-    view: &RunView,
-    written: &Value,
-    review: &Value,
-) -> Linking {
-    let none = Linking::Done {
-        linked: 0,
-        note: String::new(),
-    };
-    let (store, run_id) = (handle.store, handle.run_id);
-    let (Some(repository), Ok(files)) = (view.repository_id.as_deref(), store.source_names(run_id))
-    else {
-        return none;
-    };
-    let flow = context::current_flow(store, view);
-    let plan = super::documents::plan(written, flow.as_ref(), &files);
-    let languages = review_languages(review);
-    let Some(default) = languages.first() else {
-        return none;
-    };
-    let (mut done, mut open) = (Vec::new(), plan.open);
-    for link in plan.links {
-        let title = super::documents::title(&link.file);
-        let titles: Map<String, Value> = languages
-            .iter()
-            .map(|id| (id.clone(), json!(title)))
-            .collect();
-        let args = json!({"repositoryId": repository, "symbolId": link.symbol_id,
-            "documentRootKey": "ims-sources", "relativePath": link.file, "title": title,
-            "languageId": default, "titles": titles});
-        let Value::Object(args) = args else {
-            continue;
-        };
-        match handle.execute("link_document", args, true).await {
-            Outcome::Done { .. } => done.push(format!("{} → {}", title, link.symbol)),
-            Outcome::Unknown { reason, .. } => return Linking::Unknown(reason),
-            _ => open.push(format!(
-                "Linking {} to \"{}\" (symbolId {}) failed.",
-                json!(link.file),
-                link.symbol,
-                link.symbol_id
-            )),
-        }
-    }
-    let linked = done.len();
-    if done.is_empty() && open.is_empty() {
-        return none;
-    }
-    let _ = store.activity(
-        run_id,
-        handle.epoch,
-        "documents.linked",
-        "Dokument länkade till modellen",
-        json!({"linked": done, "open": open}),
-    );
-    let mut note = String::new();
-    if linked > 0 {
-        note.push_str(&format!(
-            "\nJAIne has linked these files, do not link them again: {}.",
-            done.join("; ")
-        ));
-    }
-    if !open.is_empty() {
-        note.push_str("\nJAIne, documents still open:\n- ");
-        note.push_str(&open.join("\n- "));
-    }
-    Linking::Done {
-        linked,
-        note: clip(&note, MAX_TOOL_TEXT / 4),
-    }
-}
-
-/// The ids of the repository's languages as a review states them, the default one first.
-fn review_languages(review: &Value) -> Vec<String> {
-    let mut languages: Vec<(bool, String)> = review
-        .pointer("/translations/languages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|language| {
-            Some((
-                language["default"] != true,
-                language["id"].as_str()?.to_owned(),
-            ))
-        })
-        .collect();
-    languages.sort_by_key(|(other, _)| *other);
-    languages.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The review of a model just written; `None` leaves the agent to ask for it.

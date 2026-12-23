@@ -280,7 +280,10 @@ impl Engine {
         let factory = self.factory.lock().expect("factory lock").clone();
         let engine = self.clone();
         let run_id = run_id.to_owned();
+        let working = crate::awake::Working::new(&self.data);
         tokio::spawn(async move {
+            // Released when the run stops working: done, stopped, blocked or asking.
+            let _working = working;
             let task = tokio::spawn(factory.start(job));
             let panicked = task.await.is_err();
             engine.worker_ended(&run_id, epoch, panicked);

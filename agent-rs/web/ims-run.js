@@ -469,13 +469,18 @@ function render(snapshot) {
     ? "Stoppad. Gjorda ändringar ligger kvar."
     : "";
   const unresolved = run.unresolvedOperations || [];
+  // While the run works, a write that is under way is not something to check: only one whose
+  // outcome is unknown is, or any that is left when the run has stopped.
+  const toCheck = ["stopped", "blocked"].includes(run.state)
+    ? unresolved
+    : unresolved.filter(operation => operation.state === "unknown");
   // Another target is only an option while the pilot is not approved: after that the target is
   // settled, and a finished run has nothing left to move.
   const phase = Array.isArray(run.phases) ? run.phases.find(item => item.status === "current")?.id : undefined;
   $("fresh-target").hidden = !["stopped", "blocked"].includes(run.state)
     || !["preparation", "pilot_review"].includes(phase)
     || unresolved.length > 0 || !run.sourceManifestId || !run.agent;
-  $("block-detail").hidden = run.state !== "blocked" && !unresolved.length;
+  $("block-detail").hidden = run.state !== "blocked" && !toCheck.length;
   const latestStateEvent = stateEvents.findLast(event => event.seq <= run.eventSeq);
   $("block-reason").textContent = run.state === "blocked"
     ? cursor < run.eventSeq ? "Hämtar orsaken …"
@@ -484,12 +489,12 @@ function render(snapshot) {
       : "Blockerad."
     : "";
   $("unresolved-operations").replaceChildren();
-  for (const operation of unresolved) {
+  for (const operation of toCheck) {
     const item = document.createElement("li");
     item.textContent = `${operation.summary || operation.tool || operation.opId} · ${operation.state === "unknown" ? "oklart utfall" : operation.state}`;
     $("unresolved-operations").append(item);
   }
-  $("resume-guidance").textContent = unresolved.length
+  $("resume-guidance").textContent = toCheck.length
     ? ["stopped", "blocked"].includes(run.state)
       ? "Välj Fortsätt för att kontrollera ändringarna."
       : "Ändringarna måste kontrolleras innan arbetet fortsätter."

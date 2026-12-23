@@ -267,6 +267,10 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
             axum::routing::put(update_codex_settings),
         )
         .route(
+            "/v1/settings/keep-awake",
+            axum::routing::put(update_keep_awake),
+        )
+        .route(
             "/v1/settings/codex/sandbox",
             post(start_codex_sandbox_setup),
         )
@@ -1214,6 +1218,34 @@ async fn update_codex_settings(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepAwake {
+    enabled: bool,
+}
+
+/// Whether the computer is kept awake while an IMS run works.
+async fn update_keep_awake(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(request): Json<KeepAwake>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    match state
+        .data
+        .as_deref()
+        .map(|dir| crate::awake::save(dir, request.enabled))
+    {
+        Some(Ok(())) => reply(StatusCode::OK, json!({"enabled":request.enabled})),
+        _ => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"Inställningen kunde inte sparas"}),
+        ),
+    }
+}
+
 /// Changes the 2c8 settings. They are kept at once; modelM8 is started with them
 /// if it still waits for them, and otherwise they are used from the next start.
 async fn update_settings(
@@ -1374,6 +1406,10 @@ async fn settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> 
                 "sandboxSetup": *CODEX_SANDBOX_SETUP.lock().expect("sandbox setup lock"),
             },
             "savedChats": {"enabled": state.chats.as_ref().is_some_and(|store| store.enabled())},
+            "keepAwake": {
+                "supported": crate::awake::SUPPORTED && state.data.is_some(),
+                "enabled": state.data.as_deref().is_some_and(crate::awake::enabled),
+            },
         }),
     )
 }

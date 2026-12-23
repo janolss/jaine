@@ -256,10 +256,7 @@ pub(crate) fn parse(args: &Value, taken: &HashSet<String>) -> Result<(Vec<Flow>,
             .map(|document| FlowDocument {
                 name: short(&document.name),
                 step: short(&document.step),
-                kind: match document.kind.trim() {
-                    kind @ ("governing" | "instruction") => kind.to_owned(),
-                    _ => "support".to_owned(),
-                },
+                kind: super::documents::kind_for(&document.name, &document.kind).to_owned(),
             })
             .filter(|document| !document.name.is_empty())
             .take(MAX_DOCUMENTS)

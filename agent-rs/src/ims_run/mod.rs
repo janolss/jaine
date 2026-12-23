@@ -13,6 +13,7 @@ mod compact;
 pub(crate) mod context;
 mod documents;
 pub(crate) mod engine;
+mod filing;
 pub(crate) mod gate;
 mod inference;
 #[cfg(test)]

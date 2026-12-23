@@ -158,6 +158,39 @@ impl Store {
         })
     }
 
+    /// Where the run is before the work list takes over, as a line for the user. The model
+    /// reports steps only now and then, so JAIne says this itself.
+    pub(crate) fn stage(&self, run: &str) -> Option<String> {
+        self.tx(|tx| {
+            let listed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_items WHERE run_id=?1)",
+                [run],
+                |r| r.get(0),
+            )?;
+            let pilot_approved: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved'
+                  AND json_extract(request,'$.purpose')='pilot_review')",
+                [run],
+                |r| r.get(0),
+            )?;
+            if listed || pilot_approved {
+                return Ok(None);
+            }
+            if preparation_approved(tx, run)? {
+                return Ok(Some("Bygger piloten".to_owned()));
+            }
+            Ok(report(tx, run)?.map(|c| {
+                if c.pending + c.started > 0 {
+                    format!("Inventerar källor: {} av {}", c.accounted, c.total)
+                } else {
+                    "Gör processregister och förberedelser".to_owned()
+                }
+            }))
+        })
+        .ok()
+        .flatten()
+    }
+
     pub(crate) fn coverage(&self, run: &str) -> Result<Option<Coverage>, StoreError> {
         self.tx(|tx| report(tx, run))
     }
@@ -170,6 +203,19 @@ impl Store {
                 .query_map([run], |r| r.get(0))?
                 .collect::<Result<_, _>>()?)
         })
+    }
+
+    /// Whether the run has put the source files into this repository.
+    pub(crate) fn documents_registered(&self, run: &str, repository: &str) -> bool {
+        self.tx(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND kind='documents.registered'
+                 AND json_extract(data,'$.repositoryId')=?2)",
+                params![run, repository],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .unwrap_or(false)
     }
 
     pub(crate) fn excluded_sources(

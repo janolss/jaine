@@ -521,6 +521,68 @@ fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
 }
 
 /// A run whose pilot write has been approved.
+fn template_source() -> inventory::SourceEntry {
+    inventory::SourceEntry {
+        source_id: "t".into(),
+        name: "Stöd/Mall GSPR checklista v1.0.docx".into(),
+        status: "readable".into(),
+        chars: 80,
+    }
+}
+
+/// A modelM8 that answers each tool as the filing of documents expects.
+#[derive(Default)]
+struct FilingBackend {
+    calls: std::sync::Mutex<Vec<(String, Value)>>,
+    /// The next link_document is refused, as when the connection to 2c8 is lost once.
+    lose_one: std::sync::atomic::AtomicBool,
+}
+
+impl FilingBackend {
+    fn tools(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(tool, _)| tool.clone())
+            .collect()
+    }
+}
+
+impl Backend for FilingBackend {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, BackendError> {
+        if tool == "list_languages" {
+            return Ok(json!({"data": [
+                {"uuid": "en", "name": "English"},
+                {"uuid": "sv", "name": "Svenska", "defaultLanguage": true},
+            ]}));
+        }
+        self.calls.lock().unwrap().push((tool.to_owned(), args));
+        if tool == "link_document"
+            && self
+                .lose_one
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(BackendError::Rejected("the connection was lost".into()));
+        }
+        Ok(match tool {
+            "list_document_types" => {
+                json!({"data": {"documentTypes": [{"uuid": "policy", "title": "Policy"}]}})
+            }
+            "create_document_type" => json!({"data": {"uuid": "template"}}),
+            "link_document" => json!({"data": {"documentId": "doc"}}),
+            "apply_model_proposal" => json!({"data": {"modelId": MODEL_A, "placed": [
+                {"title": "GSPR checklista", "objectType": "core_document", "symbolId": "d1", "kind": "usedBy"},
+                {"title": "Okänd blankett", "objectType": "core_document", "symbolId": "d2", "kind": "usedBy"},
+            ]}}),
+            "review_process_model" => {
+                json!({"modelId": MODEL_A, "summary": {"errorCount": 0, "warningCount": 0}})
+            }
+            _ => json!({"ok": true}),
+        })
+    }
+}
+
 fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
     approved_pilot_in(key, &[])
 }
@@ -1441,6 +1503,34 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     assert!(
         refused.contains("link_documents_to_exclusive_model_symbol"),
         "{refused}"
+    );
+    // JAIne's own filing follows the same scope: the pilot's files are attached that way.
+    store
+        .remember_manifest(&run.run_id, epoch, &[template_source()])
+        .unwrap();
+    let backend = FilingBackend::default();
+    let view = store.view(&run.run_id).unwrap().unwrap();
+    let written = json!({"data": {"placed": [
+        {"title": "GSPR checklista", "objectType": "core_document", "symbolId": "d1", "kind": "usedBy"},
+    ]}});
+    let (linked, note) = super::filing::link(
+        &RunHandle {
+            store: &store,
+            backend: &backend,
+            run_id: &run.run_id,
+            epoch,
+            call_timeout: Duration::from_secs(2),
+        },
+        &view,
+        model,
+        &written,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("linking failed"));
+    assert_eq!(linked, 1, "{note}");
+    assert_eq!(
+        backend.tools().last().unwrap(),
+        "link_documents_to_exclusive_model_symbol"
     );
     store
         .record_model(&run.run_id, epoch, model, "Pilotprocess", true)
@@ -3741,30 +3831,21 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
-    async fn an_applied_model_gets_its_source_files_linked() {
+    async fn source_files_are_filed_before_the_build_and_linked_to_a_written_model() {
         let (store, run, epoch) = super::build_items("link-files");
         store
-            .remember_manifest(
-                &run,
-                epoch,
-                &[inventory::SourceEntry {
-                    source_id: "t".into(),
-                    name: "Stöd/Mall GSPR checklista v1.0.docx".into(),
-                    status: "readable".into(),
-                    chars: 80,
-                }],
-            )
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO run_languages (run_id, languages) VALUES (?1, '[\"sv_SE\",\"en_GB\"]')",
+                    [&run],
+                )?;
+                Ok(())
+            })
             .unwrap();
-        let backend = Mock::new(Mode::Reply(json!({
-            "modelId": super::MODEL_A,
-            "data": {"modelId": super::MODEL_A, "placed": [
-                {"title": "GSPR checklista", "objectType": "core_document", "symbolId": "d1", "kind": "usedBy"},
-                {"title": "Okänd blankett", "objectType": "core_document", "symbolId": "d2", "kind": "usedBy"},
-            ]},
-            "summary": {"errorCount": 0, "warningCount": 0},
-            "translations": {"passed": true, "languages": [
-                {"id": "en"}, {"id": "sv", "default": true}]},
-        })));
+        store
+            .remember_manifest(&run, epoch, &[super::template_source()])
+            .unwrap();
+        let backend = super::FilingBackend::default();
         let provider = Provider::new(vec![
             vec![(
                 "apply_model_proposal",
@@ -3773,7 +3854,7 @@ pub(crate) mod agent_loop {
             vec![("ims_block", json!({"reason":"test complete"}))],
         ]);
         let sources: Arc<dyn Sources> = Arc::new(FakeSources);
-        let catalogue = json!(["apply_model_proposal", "link_document", "review_process_model"]
+        let catalogue = json!(["apply_model_proposal", "link_document", "create_document_list", "review_process_model"]
             .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]})));
         drive(Drive {
             provider: &provider,
@@ -3788,26 +3869,100 @@ pub(crate) mod agent_loop {
             inference_policy: Default::default(),
         })
         .await;
-        let calls = backend.calls.lock().unwrap();
-        let tools: Vec<&str> = calls.iter().map(|(tool, _)| tool.as_str()).collect();
-        // Reviewed again after the link, which is a write.
+        assert!(
+            store.documents_registered(&run, REPO),
+            "the registration must be recorded so that it is not repeated"
+        );
         assert_eq!(
-            tools[..4],
+            backend.tools()[..11],
             [
+                // Filed with its type and a list, before anything is written.
+                "list_document_types",
+                "create_document_type",
+                "link_document",
+                "create_document_list",
                 "apply_model_proposal",
                 "review_process_model",
+                // Linked: the document again (it is reused), then attached to the symbol.
+                "list_document_types",
+                "create_document_type",
                 "link_document",
-                "review_process_model"
+                "link_document",
+                // Reviewed again, since a link is a write.
+                "review_process_model",
             ]
         );
-        let link = &calls[2].1;
-        assert_eq!(link["symbolId"], "d1");
-        assert_eq!(link["relativePath"], "Stöd/Mall GSPR checklista v1.0.docx");
-        assert_eq!(link["languageId"], "sv");
-        assert_eq!(link["titles"]["en"], "Mall GSPR checklista v1.0");
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(calls[2].1["documentTypeIds"], json!(["template"]));
+        assert_eq!(
+            calls[2].1["relativePath"],
+            "Stöd/Mall GSPR checklista v1.0.docx"
+        );
+        assert_eq!(calls[2].1["languageId"], "sv");
+        assert_eq!(calls[2].1["titles"]["en"], "Mall GSPR checklista v1.0");
+        assert_eq!(
+            calls[3].1["titles"],
+            json!({"sv": "Mallar", "en": "Templates"})
+        );
+        assert_eq!(calls[9].1["symbolId"], "d1");
+        assert_eq!(calls[9].1["documentIds"], json!(["doc"]));
         let answer = provider.requests.lock().unwrap()[1].join("\n");
         assert!(answer.contains("do not link them again"), "{answer}");
         assert!(answer.contains("Okänd blankett"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_could_not_be_filed_is_tried_again() {
+        let (store, run, epoch) = super::build_items("link-files-retry");
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO run_languages (run_id, languages) VALUES (?1, '[\"sv_SE\",\"en_GB\"]')",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .remember_manifest(&run, epoch, &[super::template_source()])
+            .unwrap();
+        let backend = super::FilingBackend::default();
+        backend
+            .lose_one
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let provider = Provider::new(vec![
+            vec![(
+                "apply_model_proposal",
+                json!({"repositoryId": REPO, "modelId": super::MODEL_A, "proposalId": "p"}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!(["apply_model_proposal", "link_document", "create_document_list", "review_process_model"]
+            .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]})));
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &job(&store, &run, epoch, RunMode::Continue),
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let filed = backend
+            .tools()
+            .iter()
+            .filter(|tool| *tool == "link_document")
+            .count();
+        assert!(filed >= 2, "the lost file is sent again");
+        assert!(
+            store.documents_registered(&run, REPO),
+            "a file that was filed on the second try completes the registration"
+        );
     }
 
     #[tokio::test]
@@ -3905,6 +4060,74 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn asking_for_the_delivery_reviews_the_stale_models_first() {
+        let (store, run, epoch) = super::build_items("delivery-sweep");
+        let link = store::OpIntent {
+            tool: "link_document".into(),
+            class: gate::classify("link_document").unwrap(),
+            repository_id: REPO.into(),
+            target: None,
+            args_digest: "digest".into(),
+            summary: "link_document".into(),
+            args: json!({"modelId": super::MODEL_A}),
+        };
+        let op = store.begin_operation(&run, epoch, &link).unwrap();
+        store
+            .finish_operation(&run, &op, store::OpResult::Succeeded, json!({}))
+            .unwrap();
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE work_items SET status='done' WHERE run_id=?1",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store
+                .stale_models(&run)
+                .contains(&super::MODEL_A.to_owned())
+        );
+        let backend = Mock::new(Mode::Reply(json!({
+            "modelId": super::MODEL_A,
+            "summary": {"errorCount": 0, "warningCount": 0},
+        })));
+        let provider = Provider::new(vec![
+            vec![(
+                "ims_request_decision",
+                json!({"purpose":"delivery_review","title":"Leverans","summary":"Klart"}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([{"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}}]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        assert!(
+            backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, _)| tool == "review_process_model")
+        );
+        assert!(store.model_review_current(&run, super::MODEL_A));
+    }
+
+    #[tokio::test]
     async fn finish_reviews_a_model_written_after_its_review() {
         let (store, run, backend, provider) = finish_after_a_link("finish-reviews", 0).await;
         assert!(
@@ -3932,7 +4155,7 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
-    async fn an_overview_is_not_created_as_a_process_model() {
+    async fn the_model_of_an_overview_is_made_so_that_the_map_tool_can_fill_it() {
         let (store, run, epoch) = super::build_items_of("overview-as-map", "grouping");
         let backend = Mock::new(Mode::Ok);
         let provider = Provider::new(vec![
@@ -3949,18 +4172,16 @@ pub(crate) mod agent_loop {
             &job(&store, &run, epoch, RunMode::Continue),
         )
         .await;
+        // create_process_map needs a tracked model, so the model is made first; the name is
+        // checked as a map's, which is not held to the verb form.
         assert!(
-            !backend
+            backend
                 .calls
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(tool, _)| tool == "create_process_model")
-        );
-        let answer = provider.requests.lock().unwrap()[1].join("\n");
-        assert!(
-            answer.contains("create it with create_process_map"),
-            "{answer}"
+                .any(|(tool, args)| tool == "create_process_model"
+                    && args["title"] == "Huvudprocesskarta")
         );
     }
 
@@ -4277,6 +4498,71 @@ pub(crate) mod agent_loop {
                 _ => json!({"data":[]}),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn a_name_refused_twice_is_let_through_and_noted() {
+        let (store, run, epoch) = super::approved_pilot_in("released-names", &["sv_SE"]);
+        let backend = EnglishRole(Default::default());
+        let propose = || {
+            vec![(
+                "propose_model_from_text",
+                json!({"text":"Kvalificera affär"}),
+            )]
+        };
+        let provider = Provider::new(vec![
+            propose(),
+            propose(),
+            propose(),
+            vec![(
+                "apply_model_proposal",
+                json!({"repositoryId": REPO, "modelId": OTHER, "proposalId": "p"}),
+            )],
+            vec![("ims_block", json!({"reason": "slut"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([
+            {"type": "function", "function": {"name": "propose_model_from_text", "parameters": {}}, "baseFor": ["model"]},
+            {"type": "function", "function": {"name": "apply_model_proposal", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
+        ]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert_eq!(
+            heard.matches("this proposal is NOT applied").count(),
+            2,
+            "{heard}"
+        );
+        assert!(!heard.contains("has names that break"), "{heard}");
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+        assert_eq!(count("names.refused"), 2);
+        // JAIne says where the run is without waiting for the model to.
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "step.progress" && e.message == "Bygger piloten"),
+            "{:?}",
+            events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+        let accepted = events.iter().find(|e| e.kind == "names.accepted").unwrap();
+        assert!(
+            accepted.message.contains("Account Manager"),
+            "{}",
+            accepted.message
+        );
     }
 
     #[tokio::test]

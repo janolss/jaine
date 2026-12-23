@@ -3,11 +3,80 @@
 //! write that creates or renames something. A name of a product, system or document keeps
 //! the form its source gives it, so only the language rule leaves those alone.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use super::gate::Backend;
+use super::store::Store;
+
+/// How often a work item's names are refused before they are let through.
+const REFUSALS: i64 = 2;
+
+/// Whether names that break the rules still stop the work item being built. A rule the model
+/// cannot satisfy must not stop the run: after [`REFUSALS`] refusals, or when [`release`]
+/// has been called, the names are accepted and noted for the user's review.
+pub(super) fn enforced(store: &Store, run_id: &str) -> bool {
+    let (refused, released) = store.name_refusals(run_id, &item(store, run_id));
+    !released && refused < REFUSALS
+}
+
+/// Records what happens to names that break the rules; true when they are refused.
+pub(super) fn judge(store: &Arc<Store>, run_id: &str, epoch: i64, lines: &[String]) -> bool {
+    let refuse = enforced(store, run_id);
+    let (kind, message, data) = if refuse {
+        (
+            "names.refused",
+            "Namn avvisade mot namnreglerna.".to_owned(),
+            json!({"item": item(store, run_id)}),
+        )
+    } else {
+        let titles: Vec<&str> = lines.iter().filter_map(|line| titled(line)).collect();
+        (
+            "names.accepted",
+            format!(
+                "Namn släpptes igenom trots namnreglerna, kontrollera dem: {}",
+                titles.join(", ")
+            ),
+            json!({"item": item(store, run_id), "names": titles}),
+        )
+    };
+    let _ = store.activity(run_id, epoch, kind, &message, data);
+    refuse
+}
+
+/// Stops enforcing the rules for the work item, if its names have been refused: called when
+/// the model used up its reply without calling anything. True when it did so.
+pub(super) fn release(store: &Arc<Store>, run_id: &str, epoch: i64) -> bool {
+    let item = item(store, run_id);
+    let (refused, released) = store.name_refusals(run_id, &item);
+    refused > 0
+        && !released
+        && store
+            .activity(
+                run_id,
+                epoch,
+                "names.released",
+                "Namnreglerna spärrar inte längre det här objektet: modellen kom inte vidare.",
+                json!({"item": item}),
+            )
+            .is_ok()
+}
+
+fn item(store: &Store, run_id: &str) -> String {
+    store
+        .active_work_item(run_id)
+        .ok()
+        .flatten()
+        .map(|item| item.id)
+        .unwrap_or_default()
+}
+
+/// The name a line of [`listed`] is about.
+fn titled(line: &str) -> Option<&str> {
+    line.strip_prefix("- \"")?.split("\": ").next()
+}
 
 /// A name a call would write, with what it names and the language it is written in.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +127,15 @@ pub(super) fn proposed(proposal: &Value, language_id: Option<&str>) -> Vec<Name>
             .unwrap_or("activity");
         push(&mut out, node["title"].as_str(), kind, language_id);
     }
+    // A proposal lists an activity twice, and only one of the lists gives the types of what it
+    // uses: a document must not be checked as a system because the other list leaves it out.
+    let types: Map<String, Value> = ["activities", "steps"]
+        .iter()
+        .flat_map(|key| proposal[*key].as_array().into_iter().flatten())
+        .filter_map(|item| item["usedByTypes"].as_object())
+        .flatten()
+        .map(|(name, kind)| (name.clone(), kind.clone()))
+        .collect();
     let parts = |out: &mut Vec<Name>, item: &Value| {
         for role in texts(&item["performers"]).chain(item["performerTitle"].as_str()) {
             push(out, Some(role), "role", language_id);
@@ -68,6 +146,7 @@ pub(super) fn proposed(proposal: &Value, language_id: Option<&str>) -> Vec<Name>
         for system in texts(&item["usedBy"]) {
             let kind = item["usedByTypes"][system]
                 .as_str()
+                .or_else(|| types.get(system).and_then(Value::as_str))
                 .unwrap_or("application");
             push(out, Some(system), kind, language_id);
         }
@@ -182,12 +261,27 @@ pub(super) fn written(tool: &str, args: &Map<String, Value>) -> Vec<Name> {
     out
 }
 
-/// A product, system or document keeps its own name in every language.
+fn document(object_type: &str) -> bool {
+    object_type.to_ascii_lowercase().contains("document")
+}
+
 fn proper_name(object_type: &str) -> bool {
     let kind = object_type.to_ascii_lowercase();
-    ["application", "system", "document"]
+    ["application", "system"]
         .iter()
         .any(|word| kind.contains(word))
+}
+
+/// The issues that stop a write. A document is called what it is called, so no rule stops
+/// its name; a product or system keeps its own name in every language.
+fn stopping(issues: Vec<Value>) -> Vec<Value> {
+    issues
+        .into_iter()
+        .filter(|issue| {
+            let kind = issue["objectType"].as_str().unwrap_or_default();
+            !document(kind) && (issue["rule"] != "title-language" || !proper_name(kind))
+        })
+        .collect()
 }
 
 /// What modelM8 finds wrong with the titles, in one language. An answer without its list
@@ -285,13 +379,7 @@ pub(super) async fn problems<B: Backend>(
         let issues = check(backend, titles, &language, timeout)
             .await
             .map_err(|()| UNCHECKED.to_owned())?;
-        let kept: Vec<Value> = issues
-            .into_iter()
-            .filter(|issue| {
-                issue["rule"] != "title-language"
-                    || !proper_name(issue["objectType"].as_str().unwrap_or_default())
-            })
-            .collect();
+        let kept = stopping(issues);
         lines.extend(
             listed(&kept)
                 .into_iter()
@@ -316,6 +404,45 @@ mod tests {
 
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn no_rule_stops_the_name_of_a_document() {
+        let issue = |kind: &str, rule: &str| json!({"objectType": kind, "rule": rule});
+        let kept = stopping(vec![
+            issue("core_document", "joint-name"),
+            issue("mt_document", "title-length"),
+            issue("core_document", "title-language"),
+            issue("application", "joint-name"),
+            issue("application", "title-language"),
+            issue("role", "title-language"),
+        ]);
+        assert_eq!(
+            kept,
+            [
+                issue("application", "joint-name"),
+                issue("role", "title-language")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_document_typed_in_one_list_is_not_a_system_in_the_other() {
+        let names = proposed(
+            &json!({
+                "title": "Genomföra revision",
+                "activities": [{"title": "Skriva rapport", "usedBy": ["Mall Revisionsrapport"],
+                    "usedByTypes": {"Mall Revisionsrapport": "core_document"}}],
+                "steps": [{"title": "Skriva rapport", "usedBy": ["Mall Revisionsrapport"]}],
+            }),
+            None,
+        );
+        let kinds: Vec<&str> = names
+            .iter()
+            .filter(|n| n.title == "Mall Revisionsrapport")
+            .map(|n| n.object_type.as_str())
+            .collect();
+        assert_eq!(kinds, ["core_document"]);
     }
 
     #[test]

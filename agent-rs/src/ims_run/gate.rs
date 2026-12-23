@@ -34,6 +34,7 @@ const CREATE: &[&str] = &[
     // Repository set-up the assignment can call for; additive and inside the approved repository.
     "create_document_root",
     "create_document_type",
+    "create_document_list",
     "create_description_type",
 ];
 
@@ -423,7 +424,19 @@ impl<B: Backend> RunHandle<'_, B> {
             if view.instruction_version == "ims-plan-v3"
                 && let Some(default) = decided.first()
             {
-                let names = super::names::written(tool, &args);
+                let mut names = super::names::written(tool, &args);
+                // The model of an overview is made with create_process_model, to be filled by
+                // create_process_map; its name is a map's, not a process's.
+                if tool == "create_process_model"
+                    && self
+                        .store
+                        .active_work_item(self.run_id)
+                        .is_ok_and(|item| item.is_some_and(|item| item.is_overview()))
+                {
+                    for name in &mut names {
+                        "processMap".clone_into(&mut name.object_type);
+                    }
+                }
                 if !names.is_empty() {
                     match super::names::problems(
                         self.backend,
@@ -436,9 +449,11 @@ impl<B: Backend> RunHandle<'_, B> {
                     {
                         Ok(lines) if lines.is_empty() => {}
                         Ok(lines) => {
-                            return Outcome::Refused {
-                                reason: super::names::refusal(&lines),
-                            };
+                            if super::names::judge(self.store, self.run_id, self.epoch, &lines) {
+                                return Outcome::Refused {
+                                    reason: super::names::refusal(&lines),
+                                };
+                            }
                         }
                         Err(reason) => return Outcome::Refused { reason },
                     }
