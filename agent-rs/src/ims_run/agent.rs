@@ -1576,6 +1576,21 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         }
                     }
                 }
+                let mut faulty = Vec::new();
+                if name == "ims_request_decision"
+                    && args.get("purpose").and_then(Value::as_str) == Some("delivery_review")
+                {
+                    match review_stale_models(&d, mode).await {
+                        Ok(found) => faulty = found,
+                        Err(why) => {
+                            let _ = store.block(run_id, epoch, why, json!({}));
+                            return End::Settled;
+                        }
+                    }
+                    for (model, errors) in &faulty {
+                        review_errors.insert(model.clone(), *errors);
+                    }
+                }
                 let result = if untranslated {
                     Err("the model is NOT ready for delivery: some titles are missing or identical across languages. Write every language with update_titles, then finish; only real proper names go in unchangedTitles of review_process_model.".to_owned())
                 } else {
@@ -1596,7 +1611,21 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 };
                 match result {
                     Ok(text) => text,
-                    Err(why) => json!({"error": why}).to_string(),
+                    Err(mut why) => {
+                        if !faulty.is_empty() {
+                            let listed: Vec<String> = faulty
+                                .iter()
+                                .take(10)
+                                .map(|(model, errors)| format!("{model} ({errors})"))
+                                .collect();
+                            why.push_str(&format!(
+                                " JAIne reviewed the models again for this and found errors in {}: {}. Run review_process_model on them to see the findings.",
+                                faulty.len(),
+                                listed.join(", ")
+                            ));
+                        }
+                        json!({"error": why}).to_string()
+                    }
                 }
             } else {
                 let has_repo = d.modelm8_tools.as_array().is_some_and(|tools| {
@@ -2903,6 +2932,67 @@ async fn review_pilot_again<P: LlmProvider, B: Backend>(
         record_review(store, &view, mode, epoch, &review, Some(&pilot.model))?;
     }
     Ok(())
+}
+
+/// Before the delivery is asked for, reviews every model whose review is older than the last
+/// write. The model decides nothing there, and a round of it for every few models took half
+/// an hour on a large register. Flow maps are left to the agent, which knows their detail
+/// models. Returns the models that have errors, with their counts.
+async fn review_stale_models<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    mode: Mode,
+) -> Result<Vec<(String, i64)>, &'static str> {
+    let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
+    let mut faulty = Vec::new();
+    let (Ok(Some(view)), Ok(items)) = (store.view(run_id), store.work_items(run_id)) else {
+        return Ok(faulty);
+    };
+    if items.is_empty() || items.iter().any(|item| item.status != "done") {
+        return Ok(faulty);
+    }
+    let stale: Vec<(String, Option<&str>)> = store
+        .stale_models(run_id)
+        .into_iter()
+        .filter_map(|model| {
+            let form = items
+                .iter()
+                .find(|item| item.model_id.as_deref() == Some(model.as_str()))
+                .map(|item| item.form.as_str());
+            match form {
+                Some("flow") => None,
+                Some("grouping") => Some((model, Some("grouping"))),
+                _ => Some((model, None)),
+            }
+        })
+        .collect();
+    let handle = RunHandle {
+        store,
+        backend: d.backend,
+        run_id,
+        epoch,
+        call_timeout: d.call_timeout,
+    };
+    for (index, (model, kind)) in stale.iter().enumerate() {
+        if d.job.cancel.is_cancelled() {
+            break;
+        }
+        if index % 10 == 0 {
+            let line = format!(
+                "Granskar modellerna inför leveransen: {index} av {}",
+                stale.len()
+            );
+            let _ = store.activity(run_id, epoch, "step.progress", &line, json!({}));
+        }
+        // A review that fails is left stale, and the refusal of the decision says so.
+        if let Some(review) = review_of(d, &handle, &view, model, *kind).await
+            && let Some(saved) = record_review(store, &view, mode, epoch, &review, Some(model))?
+            && saved.errors > 0
+        {
+            faulty.push((saved.model, saved.errors));
+        }
+    }
+    let _ = register_build_evidence(store, run_id, epoch);
+    Ok(faulty)
 }
 
 /// The model a `finish` call closes when it was written after its last review, with the

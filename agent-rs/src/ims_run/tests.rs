@@ -4060,6 +4060,74 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn asking_for_the_delivery_reviews_the_stale_models_first() {
+        let (store, run, epoch) = super::build_items("delivery-sweep");
+        let link = store::OpIntent {
+            tool: "link_document".into(),
+            class: gate::classify("link_document").unwrap(),
+            repository_id: REPO.into(),
+            target: None,
+            args_digest: "digest".into(),
+            summary: "link_document".into(),
+            args: json!({"modelId": super::MODEL_A}),
+        };
+        let op = store.begin_operation(&run, epoch, &link).unwrap();
+        store
+            .finish_operation(&run, &op, store::OpResult::Succeeded, json!({}))
+            .unwrap();
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE work_items SET status='done' WHERE run_id=?1",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store
+                .stale_models(&run)
+                .contains(&super::MODEL_A.to_owned())
+        );
+        let backend = Mock::new(Mode::Reply(json!({
+            "modelId": super::MODEL_A,
+            "summary": {"errorCount": 0, "warningCount": 0},
+        })));
+        let provider = Provider::new(vec![
+            vec![(
+                "ims_request_decision",
+                json!({"purpose":"delivery_review","title":"Leverans","summary":"Klart"}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([{"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}}]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        assert!(
+            backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, _)| tool == "review_process_model")
+        );
+        assert!(store.model_review_current(&run, super::MODEL_A));
+    }
+
+    #[tokio::test]
     async fn finish_reviews_a_model_written_after_its_review() {
         let (store, run, backend, provider) = finish_after_a_link("finish-reviews", 0).await;
         assert!(

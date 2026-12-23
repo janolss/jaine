@@ -482,6 +482,24 @@ impl Store {
             .unwrap_or(false)
     }
 
+    /// The run's models whose review is older than the last write that can have changed them.
+    pub(crate) fn stale_models(&self, run_id: &str) -> Vec<String> {
+        self.tx(|tx| {
+            let models = tx
+                .prepare("SELECT model_id FROM models WHERE run_id=?1 ORDER BY model_id")?
+                .query_map([run_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut stale = Vec::new();
+            for model in models {
+                if !current_model_review(tx, run_id, &model)? {
+                    stale.push(model);
+                }
+            }
+            Ok(stale)
+        })
+        .unwrap_or_default()
+    }
+
     /// Whether the latest review of a model found titles missing or identical across languages.
     pub(crate) fn translations_open(&self, run_id: &str, model_id: &str) -> bool {
         self.tx(|tx| Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM translation_reviews WHERE run_id=?1 AND model_id=?2 AND passed=0)", params![run_id, model_id], |r| r.get(0))?)).unwrap_or(false)
