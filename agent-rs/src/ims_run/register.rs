@@ -44,6 +44,65 @@ pub(crate) fn with_approved_changes(mut processes: Vec<Value>, history: &[Value]
 /// before the kinds existed is still read (`structure_error`), with the kind its level implies.
 pub(crate) fn new_register_error(processes: &[Value]) -> Option<String> {
     check(processes, true)
+        .or_else(|| support_area_error(processes))
+        .or_else(|| core_flow_error(processes))
+}
+
+/// The business objects of a core flow on the main process map: what starts it, what each core
+/// process hands to the next and what comes out of the last one.
+pub(crate) fn core_objects(entry: &Value) -> Vec<&str> {
+    entry
+        .get("objects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|object| !object.is_empty())
+        .collect()
+}
+
+/// A main process map that is a flow names its business objects, one more than it has core
+/// processes.
+fn core_flow_error(processes: &[Value]) -> Option<String> {
+    let start = processes
+        .iter()
+        .find(|p| text(p, "level") == Some("L0") && text(p, "kind") == Some("flow"))?;
+    let id = text(start, "id")?;
+    let core = processes
+        .iter()
+        .filter(|p| text(p, "parent") == Some(id) && text(p, "band") == Some("core"))
+        .count();
+    let objects = core_objects(start).len();
+    (core == 0 || objects != core + 1).then(|| {
+        format!(
+            "process {id} is the main process map as a flow: give it \"objects\", the business objects of the core flow in order ({} for {core} core processes: what starts the flow, what each core process hands to the next, and what comes out of the last), with the core processes listed in flow order. It has {objects}. When the sources give no clear business objects, do not invent them: give it kind grouping instead, with the core processes still listed in flow order.",
+            core + 1
+        )
+    })
+}
+
+/// The most processes one support area may hold.
+const SUPPORT_AREA: usize = 15;
+
+/// The support processes are grouped into areas, each with a box of its own in the third band
+/// of the main process map. One area that takes them all in says nothing to its reader.
+fn support_area_error(processes: &[Value]) -> Option<String> {
+    processes
+        .iter()
+        .filter(|p| text(p, "level") == Some("L1") && text(p, "band") == Some("support"))
+        .find_map(|area| {
+            let id = text(area, "id")?;
+            let held = processes
+                .iter()
+                .filter(|p| text(p, "parent") == Some(id))
+                .count();
+            (held > SUPPORT_AREA).then(|| {
+                format!(
+                    "support area {id} holds {held} processes, at most {SUPPORT_AREA}. Do not gather the support processes under one overview: make each support area (what it supports, for example purchasing or work environment) its own L1 grouping with parent L0 and band support, and give its processes that parent. A support process that belongs to no area is itself L1 with band support and kind detail."
+                )
+            })
+        })
 }
 
 fn check(processes: &[Value], kind_required: bool) -> Option<String> {
@@ -304,5 +363,52 @@ mod change_tests {
         let held = with_approved_changes(register, &decided("approved"));
         assert_eq!(held.len(), 4);
         assert_eq!(structure_error(&held), None);
+    }
+
+    #[test]
+    fn support_processes_are_not_gathered_under_one_area() {
+        use serde_json::json;
+        let register = |band: &str, held: usize| {
+            let mut processes = vec![
+                json!({"id":"top","level":"L0","kind":"grouping"}),
+                json!({"id":"area","level":"L1","kind":"grouping","parent":"top","band":band}),
+                json!({"id":"alone","level":"L1","kind":"detail","parent":"top","band":"support"}),
+            ];
+            processes.extend((0..held).map(
+                |n| json!({"id":format!("p{n}"),"level":"L2","kind":"detail","parent":"area"}),
+            ));
+            processes
+        };
+        assert_eq!(super::new_register_error(&register("support", 15)), None);
+        assert!(
+            super::new_register_error(&register("support", 16))
+                .is_some_and(|why| why.contains("support area area holds 16"))
+        );
+        assert_eq!(super::new_register_error(&register("core", 16)), None);
+        // A register saved before is still read.
+        assert_eq!(super::structure_error(&register("support", 16)), None);
+    }
+
+    #[test]
+    fn a_core_flow_names_what_is_handed_over() {
+        use serde_json::json;
+        let register = |kind: &str, objects: serde_json::Value| {
+            vec![
+                json!({"id":"top","level":"L0","kind":kind,"objects":objects}),
+                json!({"id":"a","level":"L1","kind":"detail","parent":"top","band":"core"}),
+                json!({"id":"b","level":"L1","kind":"detail","parent":"top","band":"core"}),
+                json!({"id":"c","level":"L1","kind":"detail","parent":"top","band":"support"}),
+            ]
+        };
+        let three = json!(["Behov", "Lösning", "Tjänst"]);
+        assert_eq!(super::new_register_error(&register("flow", three)), None);
+        assert!(
+            super::new_register_error(&register("flow", json!(["Behov"])))
+                .is_some_and(|why| why.contains("3 for 2 core processes"))
+        );
+        assert_eq!(
+            super::new_register_error(&register("grouping", json!(null))),
+            None
+        );
     }
 }

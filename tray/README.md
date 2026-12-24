@@ -22,6 +22,10 @@ before; the tray only replaces `jaine-agent web`.
   (sets `JAINE_DEBUG_LOG=1` and restarts the agent; *Öppna loggfil* and *Nollställ loggen*). Codex is hidden until activated;
   its own tools cannot be completely disabled, as the settings window explains.
   A saved change that needs a new start of modelM8 restarts the agent.
+  Every setting is in both this window and the web view (⚙). Keeping the computer
+  awake, saved chats and Codex are the agent's; start at login, notifications,
+  update check and debug logging are the tray's, which reports them to the agent
+  (`/v1/settings/desktop`) and takes over a change made in the web view.
 - *Aktivera plugin* copies the Modeling Tool plugin (`plugin/jaine.jar` in the
   package, checked against its checksum) to the `ext` folder of the newest
   Modeling Tool version under `~/.2conciliate/local/<version>/ext` (on Windows

@@ -2,7 +2,13 @@
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
 const COPILOT_LOGIN = { not_started: "Inte inloggad", pending: "Väntar på inloggning …", ready: "Inloggad", failed: "Inloggningen misslyckades" };
-let filled = false;
+const seen = {};
+
+function follow(id, property, value) {
+  if (seen[id] === value) return;
+  seen[id] = value;
+  $(id)[property] = value;
+}
 let busy = false;
 
 function say(message) { $("message").textContent = String(message || ""); }
@@ -14,16 +20,19 @@ function show(view) {
   $("problem").textContent = view.problem || "";
   $("settings-warning").hidden = !view.settingsWarning;
   const two = (view.settings || {}).twoC8 || {};
-  // Fields are filled once, so that typing is never overwritten by a refresh.
-  if (!filled && view.settings) {
-    filled = true;
-    $("base-url").value = two.baseUrl || "";
-    $("allow-writes").checked = !!two.allowWrites;
-    $("autostart").checked = view.autostart;
-    $("notify").checked = view.notify;
-    $("check-updates").checked = view.checkUpdates;
-    $("debug-log").checked = view.debugLog;
-    $("codex-enabled").checked = !!(view.settings.codex || {}).enabled;
+  // A field is written only when its saved value has changed, here or in the web view, so
+  // that typing and a click under way are never overwritten by a refresh.
+  if (view.settings) {
+    follow("base-url", "value", two.baseUrl || "");
+    follow("allow-writes", "checked", !!two.allowWrites);
+    follow("autostart", "checked", view.autostart);
+    follow("notify", "checked", view.notify);
+    follow("check-updates", "checked", view.checkUpdates);
+    follow("debug-log", "checked", view.debugLog);
+    follow("codex-enabled", "checked", !!(view.settings.codex || {}).enabled);
+    follow("keep-awake", "checked", !!(view.settings.keepAwake || {}).enabled);
+    follow("save-chats", "checked", !!(view.settings.savedChats || {}).enabled);
+    $("keep-awake-section").hidden = !(view.settings.keepAwake || {}).supported;
   }
   $("key-hint").textContent = two.hasKey
     ? "Nyckel sparad. Lämna tomt för att behålla."
@@ -76,6 +85,12 @@ $("codex-enabled").addEventListener("change", () => {
   const enabled = $("codex-enabled").checked;
   invoke("save_codex", { enabled }).catch((error) => { $("codex-enabled").checked = !enabled; say(error); });
 });
+for (const [id, command, name] of [["keep-awake", "save_keep_awake", "enabled"], ["save-chats", "save_chat_saving", "saving"]]) {
+  $(id).addEventListener("change", () => {
+    const value = $(id).checked;
+    invoke(command, { [name]: value }).catch((error) => { $(id).checked = !value; say(error); });
+  });
+}
 $("restart").addEventListener("click", () => run($("restart"), () => invoke("restart").catch((e) => say(e))));
 for (const id of ["autostart", "notify", "check-updates", "debug-log"]) {
   $(id).addEventListener("change", () =>

@@ -39,6 +39,8 @@ struct SimpleState {
     chats: Option<saved_chats::Store>,
     /// Where the 2c8 settings are kept between starts.
     data: Option<PathBuf>,
+    /// The tray app's own settings, once it has reported them.
+    desktop: Mutex<Option<Desktop>>,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +260,7 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         chats: data.as_deref().map(saved_chats::Store::new),
         choices: Mutex::new(data.as_ref().map(|data| data.join(CHOICES_FILE))),
         data,
+        desktop: Mutex::new(None),
     });
     Router::new()
         .route("/v1/settings", get(settings).delete(forget_settings))
@@ -265,6 +268,10 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         .route(
             "/v1/settings/codex",
             axum::routing::put(update_codex_settings),
+        )
+        .route(
+            "/v1/settings/desktop",
+            axum::routing::put(change_desktop).post(report_desktop),
         )
         .route(
             "/v1/settings/keep-awake",
@@ -1218,6 +1225,67 @@ async fn update_codex_settings(
     }
 }
 
+/// The settings the tray app owns. They are here so that the web view shows and changes the
+/// same ones: the tray reports them, and picks up a change made in the web view.
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DesktopValues {
+    autostart: bool,
+    notify: bool,
+    check_updates: bool,
+    debug_log: bool,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct Desktop {
+    values: DesktopValues,
+    /// Changed in the web view and not yet taken over by the tray.
+    pending: bool,
+}
+
+/// A change made in the web view. There is nothing to change without a tray app.
+async fn change_desktop(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(values): Json<DesktopValues>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    match state.desktop.lock().expect("desktop lock").as_mut() {
+        Some(desktop) => {
+            *desktop = Desktop {
+                values,
+                pending: true,
+            };
+            reply(StatusCode::OK, json!({"status":"pending"}))
+        }
+        None => reply(
+            StatusCode::CONFLICT,
+            json!({"error":"Inställningen finns bara när JAIne körs från tray-appen"}),
+        ),
+    }
+}
+
+/// What the tray app has now. A change still waiting for it is not overwritten.
+async fn report_desktop(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(values): Json<DesktopValues>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let mut desktop = state.desktop.lock().expect("desktop lock");
+    if desktop.is_none_or(|held| !held.pending || held.values == values) {
+        *desktop = Some(Desktop {
+            values,
+            pending: false,
+        });
+    }
+    reply(StatusCode::OK, json!({"status":"reported"}))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeepAwake {
@@ -1406,6 +1474,7 @@ async fn settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> 
                 "sandboxSetup": *CODEX_SANDBOX_SETUP.lock().expect("sandbox setup lock"),
             },
             "savedChats": {"enabled": state.chats.as_ref().is_some_and(|store| store.enabled())},
+            "desktop": *state.desktop.lock().expect("desktop lock"),
             "keepAwake": {
                 "supported": crate::awake::SUPPORTED && state.data.is_some(),
                 "enabled": state.data.as_deref().is_some_and(crate::awake::enabled),
@@ -1696,6 +1765,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let start = || {
             Arc::new(SimpleState {
+                desktop: Mutex::new(None),
                 config: test_config(String::new()),
                 choices: Mutex::new(Some(data.join(CHOICES_FILE))),
                 chats: None,
@@ -1775,6 +1845,7 @@ mod tests {
         let file = data.join(CHOICES_FILE);
         let start = |path: Option<PathBuf>| {
             Arc::new(SimpleState {
+                desktop: Mutex::new(None),
                 config: test_config(String::new()),
                 choices: Mutex::new(path),
                 chats: None,
@@ -1965,6 +2036,7 @@ mod tests {
         config.ollama_timeout_ms = 5000;
         config.modelm8_process = Some(manager.clone());
         let state = Arc::new(SimpleState {
+            desktop: Mutex::new(None),
             config,
             choices: Mutex::new(None),
             chats: Some(saved_chats::Store::new(&data)),
@@ -2244,6 +2316,7 @@ mod tests {
         });
         let config = test_config(format!("http://{address}/mcp"));
         let state = Arc::new(SimpleState {
+            desktop: Mutex::new(None),
             config,
             choices: Mutex::new(None),
             chats: None,
@@ -2285,6 +2358,7 @@ mod tests {
     #[tokio::test]
     async fn settings_update_checks_address_and_key_and_needs_the_token() {
         let state = Arc::new(SimpleState {
+            desktop: Mutex::new(None),
             config: test_config(String::new()),
             choices: Mutex::new(None),
             chats: None,
@@ -2361,6 +2435,7 @@ mod tests {
         )
         .unwrap();
         let state = Arc::new(SimpleState {
+            desktop: Mutex::new(None),
             config: test_config(String::new()),
             choices: Mutex::new(None),
             chats: None,
@@ -2401,6 +2476,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jaine-codex-{}", uuid::Uuid::new_v4()));
         crate::platform::private_fs::private_dir(&dir).unwrap();
         let state = Arc::new(SimpleState {
+            desktop: Mutex::new(None),
             config: test_config(String::new()),
             choices: Mutex::new(None),
             chats: None,
@@ -2430,6 +2506,7 @@ mod tests {
     #[tokio::test]
     async fn codex_sandbox_setup_requires_authentication() {
         let state = Arc::new(SimpleState {
+            desktop: Mutex::new(None),
             config: test_config(String::new()),
             choices: Mutex::new(None),
             chats: None,
@@ -2442,6 +2519,7 @@ mod tests {
     #[tokio::test]
     async fn settings_report_providers_and_logins_without_a_key() {
         let state = Arc::new(SimpleState {
+            desktop: Mutex::new(None),
             config: test_config(String::new()),
             choices: Mutex::new(None),
             chats: None,
@@ -2588,5 +2666,54 @@ mod tests {
         );
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_tray_settings_are_shown_and_changed_in_the_web_view() {
+        let state = Arc::new(SimpleState {
+            desktop: Mutex::new(None),
+            config: test_config(String::new()),
+            chats: None,
+            choices: Mutex::new(None),
+            data: None,
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", state.config.agent_token)
+                .parse()
+                .unwrap(),
+        );
+        let values = |notify: bool| DesktopValues {
+            autostart: false,
+            notify,
+            check_updates: true,
+            debug_log: false,
+        };
+        let change =
+            |notify| change_desktop(State(state.clone()), headers.clone(), Json(values(notify)));
+        let report =
+            |notify| report_desktop(State(state.clone()), headers.clone(), Json(values(notify)));
+        let held = || {
+            state
+                .desktop
+                .lock()
+                .unwrap()
+                .map(|desktop| (desktop.values.notify, desktop.pending))
+        };
+        assert_eq!(
+            change(false).await.status(),
+            StatusCode::CONFLICT,
+            "no tray"
+        );
+        report(true).await;
+        assert_eq!(held(), Some((true, false)));
+        assert_eq!(change(false).await.status(), StatusCode::OK);
+        report(true).await;
+        assert_eq!(held(), Some((false, true)), "the change waits for the tray");
+        report(false).await;
+        assert_eq!(held(), Some((false, false)), "taken over");
+        report(true).await;
+        assert_eq!(held(), Some((true, false)), "changed in the tray");
     }
 }

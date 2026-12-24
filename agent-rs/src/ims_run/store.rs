@@ -1833,6 +1833,9 @@ impl Store {
             )?;
             row.pending_decision = Some(decision.clone());
             row.state = RunState::WaitingForDecision;
+            if decision.purpose.as_deref() == Some("delivery_review") {
+                row.step = Some("Leveransen väntar på ditt godkännande".to_owned());
+            }
             let mut data = json!({"decisionId": decision.decision_id, "repositoryId": decision.repository_id, "classes": decision.classes});
             if let Some(trace) = trace { trace.attach(&mut data); }
             Ok((
@@ -2290,6 +2293,7 @@ impl Store {
                 None=>summary.clone(),
             };
             row.state = RunState::Completed;
+            row.step = Some("Leveransen är klar".to_owned());
             row.pending_decision = None;
             release(tx, &row.run_id)?;
             Ok(((), vec![ev("run.completed", Level::Success, summary.clone(), json!({}))]))
@@ -4882,6 +4886,7 @@ fn approve(
     {
         let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
         tx.execute("INSERT INTO delivery_approvals(run_id,decision_id,write_seq) VALUES (?1,?2,?3) ON CONFLICT(run_id) DO UPDATE SET decision_id=excluded.decision_id,write_seq=excluded.write_seq", params![row.run_id, decision.decision_id, seq])?;
+        row.step = Some("Avslutar körningen".to_owned());
     }
     row.pending_decision = None;
     row.state = RunState::Running;

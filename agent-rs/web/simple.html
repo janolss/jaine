@@ -163,6 +163,22 @@
       <p class="hint">Skärmen får slockna. Stängs locket på en bärbar dator somnar den ändå.</p>
       <p id="keep-awake-status" role="status"></p>
     </section>
+    <section id="codex-section" hidden>
+      <h3>Codex</h3>
+      <label class="checkbox"><input id="codex-enabled" type="checkbox"> Aktivera Codex</label>
+      <p class="hint">Codex kan vara osäkert med IMS: dess egna verktyg går inte att stänga av.</p>
+      <p id="codex-settings-status" role="status"></p>
+    </section>
+    <section id="desktop-section" hidden>
+      <h3>Program</h3>
+      <label class="checkbox"><input id="autostart" type="checkbox"> Starta JAIne vid inloggning</label>
+      <label class="checkbox"><input id="notify" type="checkbox"> Notis när JAIne slutar fungera</label>
+      <label class="checkbox"><input id="check-updates" type="checkbox"> Sök efter uppdateringar</label>
+      <p class="hint">Frågar github.com var sjätte timme.</p>
+      <label class="checkbox"><input id="debug-log" type="checkbox"> Debugloggning</label>
+      <p class="hint">Agenten startas om när den ändras. En pågående körning stoppas då och får fortsättas.</p>
+      <p id="desktop-status" role="status"></p>
+    </section>
     <section>
       <h3>Sparade chattar</h3>
       <label class="checkbox"><input id="save-chats" type="checkbox" disabled> Spara chattar på den här datorn</label>
@@ -170,7 +186,7 @@
     </section>
     <section>
       <h3>Felsökning</h3>
-      <p class="hint">Loggar tekniska uppgifter om anrop. Äldre loggar kan innehålla dokumenttext. Slås på i tray-appen.</p>
+      <p class="hint">Loggar tekniska uppgifter om anrop. Äldre loggar kan innehålla dokumenttext. Slås på med Debugloggning under Program.</p>
       <p id="debug-log-state" class="hint"></p>
       <button id="debug-log-open" type="button" class="quiet">Visa debugloggen</button>
       <button id="debug-log-clear" type="button" class="quiet">Töm loggen</button>
