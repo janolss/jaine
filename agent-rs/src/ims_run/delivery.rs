@@ -17,6 +17,9 @@ use crate::LlmProvider;
 /// The name of the main process map (L0), whatever the register calls its overview.
 pub(crate) const START_MAP: &str = "Huvudprocesskarta";
 
+/// A core flow alternates business objects and core processes, this far apart.
+const FLOW_STEP: i64 = 208;
+
 /// Where the boxes of each band stand on the main process map.
 const BANDS: [(&str, i64); 3] = [("management", 8), ("core", 153), ("support", 313)];
 
@@ -148,6 +151,20 @@ pub(super) async fn build_start_map<P: LlmProvider, B: Backend>(
     .await
     .map_err(|why| failed(&why))?
     .to_string();
+    // The core flow, when the register names what is handed over.
+    let objects: Vec<String> = super::context::register_entries(store, &view)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["level"] == "L0" && item.form == "flow")
+        .flat_map(|entry| {
+            super::register::core_objects(&entry)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // The core boxes placed now, in flow order.
+    let mut core = Vec::new();
     for (band, y) in BANDS {
         let in_band = areas
             .iter()
@@ -179,10 +196,13 @@ pub(super) async fn build_start_map<P: LlmProvider, B: Backend>(
             call(
                 &handle,
                 "reuse_symbol",
-                json!({"repositoryId": repository, "modelId": model, "symbolId": symbol, "languageId": language, "objectType": "process", "x": 80 + 130 * column, "y": y}),
+                json!({"repositoryId": repository, "modelId": model, "symbolId": symbol, "languageId": language, "objectType": "process", "x": if band == "core" && !objects.is_empty() { 148 + FLOW_STEP * column } else { 80 + 130 * column }, "y": y}),
             )
             .await
             .map_err(|why| failed(&why))?;
+            if band == "core" {
+                core.push(symbol.clone());
+            }
             call(
                 &handle,
                 "link_breakdown",
@@ -192,7 +212,17 @@ pub(super) async fn build_start_map<P: LlmProvider, B: Backend>(
             .map_err(|why| failed(&why))?;
         }
     }
-    let Some(review) = review_of(d, &handle, &view, &model, Some("grouping")).await else {
+    // A flow that was only partly drawn before is left to the review.
+    let core_areas = areas
+        .iter()
+        .filter(|area| area.band.as_deref().unwrap_or("core") == "core")
+        .count();
+    if core_areas > 0 && core.len() == core_areas && objects.len() == core_areas + 1 {
+        draw_flow(&handle, &repository, &model, &language, &objects, &core)
+            .await
+            .map_err(|why| failed(&why))?;
+    }
+    let Some(review) = review_of(d, &handle, &view, &model, Some(&item.form)).await else {
         return Ok(false);
     };
     record_review(store, &view, mode, epoch, &review, Some(&model)).map_err(str::to_owned)?;
@@ -213,6 +243,65 @@ pub(super) async fn build_start_map<P: LlmProvider, B: Backend>(
         let _ = register_build_evidence(store, run_id, epoch);
     }
     Ok(finished.is_ok())
+}
+
+/// The business objects of the core flow and the FLOW through the core boxes.
+pub(super) async fn draw_flow<B: Backend>(
+    handle: &RunHandle<'_, B>,
+    repository: &str,
+    model: &str,
+    language: &str,
+    objects: &[String],
+    core: &[String],
+) -> Result<(), String> {
+    let mut placed = Vec::new();
+    for (column, title) in (0i64..).zip(objects) {
+        let made = call(
+            handle,
+            "create_symbol",
+            json!({"repositoryId": repository, "title": title, "languageId": language, "objectType": "businessObject"}),
+        )
+        .await?;
+        let symbol = created_id(&made).ok_or("Affärsobjektets id saknas i svaret.")?;
+        call(
+            handle,
+            "reuse_symbol",
+            json!({"repositoryId": repository, "modelId": model, "symbolId": symbol, "languageId": language, "objectType": "businessObject", "x": 80 + FLOW_STEP * column, "y": 169}),
+        )
+        .await?;
+        placed.push(symbol);
+    }
+    let canvas = call(
+        handle,
+        "list_canvas_vertices",
+        json!({"repositoryId": repository, "modelId": model, "fields": "uuid,symbol", "maxResults": "500"}),
+    )
+    .await?;
+    let vertex = |symbol: &str| {
+        canvas["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["symbol"]["uuid"] == symbol)
+            .and_then(|row| row["uuid"].as_str())
+            .map(str::to_owned)
+            .ok_or("En ruta i flödet hittades inte på kartan.")
+    };
+    for (step, process) in core.iter().enumerate() {
+        let at = vertex(process)?;
+        for (from, to) in [
+            (vertex(&placed[step])?, at.clone()),
+            (at.clone(), vertex(&placed[step + 1])?),
+        ] {
+            call(
+                handle,
+                "create_canvas_edge",
+                json!({"repositoryId": repository, "modelId": model, "fromVertexId": from, "toVertexId": to, "languageId": language, "edgeType": "flow"}),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Where the tree differs from the register: a model that does not lie under its own parent,
@@ -299,11 +388,14 @@ pub(super) async fn prepare<P: LlmProvider, B: Backend>(
         .stale_models(run_id)
         .into_iter()
         .filter_map(|model| {
-            let form = items
+            let item = items
                 .iter()
-                .find(|item| item.model_id.as_deref() == Some(model.as_str()))
-                .map(|item| item.form.as_str());
-            match form {
+                .find(|item| item.model_id.as_deref() == Some(model.as_str()));
+            // The main process map is JAIne's own, whatever its form.
+            if let Some(item) = item.filter(|item| item.kind == "L0") {
+                return Some((model, Some(item.form.as_str())));
+            }
+            match item.map(|item| item.form.as_str()) {
                 Some("flow") => None,
                 Some("grouping") => Some((model, Some("grouping"))),
                 _ => Some((model, None)),

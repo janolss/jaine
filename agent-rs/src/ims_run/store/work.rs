@@ -569,10 +569,12 @@ impl Store {
                 let text = |key: &str| process.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
                 let (Some(id), Some(kind)) = (text("id"), text("level")) else { continue };
                 let pilot = built.filter(|(process, _)| *process == id).map(|(_, model)| model);
-                // The main process map has one name and is a grouped overview, whatever the
-                // register says about its overview.
+                // The main process map has one name. It is a flow when the register names what
+                // its core processes hand over, and a grouped overview otherwise.
                 let (name, form) = if kind == "L0" {
-                    (super::super::delivery::START_MAP, "grouping")
+                    let flow = text("kind") == Some("flow")
+                        && !super::super::register::core_objects(process).is_empty();
+                    (super::super::delivery::START_MAP, if flow { "flow" } else { "grouping" })
                 } else {
                     (text("name").unwrap_or(id), text("kind").unwrap_or_else(|| super::super::register::default_kind(kind)))
                 };

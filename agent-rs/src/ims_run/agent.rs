@@ -3180,6 +3180,13 @@ async fn register_name_problems<B: Backend>(
             };
             Some(json!({"title": name, "objectType": kind}))
         })
+        // What a core flow hands over becomes business objects on the main process map.
+        .chain(
+            processes
+                .iter()
+                .flat_map(super::register::core_objects)
+                .map(|name| json!({"title": name, "objectType": "businessObject"})),
+        )
         .collect();
     let issues = super::names::check(backend, titles, language, timeout)
         .await

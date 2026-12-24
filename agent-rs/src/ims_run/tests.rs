@@ -2238,6 +2238,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         .unwrap();
     let completed = store.complete(&run.run_id, epoch, "klar").unwrap();
     assert_eq!(completed.state, RunState::Completed);
+    assert_eq!(completed.step.as_deref(), Some("Leveransen är klar"));
     let mut fork = cmd(
         "fork-plan",
         completed.revision,
@@ -4173,6 +4174,61 @@ pub(crate) mod agent_loop {
                 items[0].status.as_str()
             ),
             ("Huvudprocesskarta", "grouping", "done")
+        );
+    }
+
+    /// The canvas lists each symbol as the vertex of the same name.
+    fn flow_server(tool: &str, args: &Value) -> Value {
+        match tool {
+            "check_titles" => json!({"issues": []}),
+            "create_symbol" => {
+                json!({"data": {"symbolId": format!("s-{}", args["title"].as_str().unwrap())}})
+            }
+            "list_canvas_vertices" => {
+                let rows: Vec<Value> = ["P1", "P2", "s-Behov", "s-Lösning", "s-Tjänst"]
+                    .iter()
+                    .map(|name| json!({"uuid": format!("v-{name}"), "symbol": {"uuid": name}}))
+                    .collect();
+                json!({"data": rows})
+            }
+            _ => json!({"data": []}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_core_flow_is_drawn_through_the_core_boxes_in_order() {
+        let (store, run, epoch) = super::build_items("core-flow");
+        let backend = Mock::new(Mode::Answer(flow_server));
+        let handle = super::handle(&store, &backend, &run, epoch);
+        super::super::delivery::draw_flow(
+            &handle,
+            super::REPO,
+            super::MODEL_A,
+            super::OTHER,
+            &["Behov".into(), "Lösning".into(), "Tjänst".into()],
+            &["P1".into(), "P2".into()],
+        )
+        .await
+        .unwrap();
+        let calls = backend.calls.lock().unwrap();
+        let edges: Vec<(&str, &str)> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "create_canvas_edge")
+            .map(|(_, args)| {
+                (
+                    args["fromVertexId"].as_str().unwrap(),
+                    args["toVertexId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                ("v-s-Behov", "v-P1"),
+                ("v-P1", "v-s-Lösning"),
+                ("v-s-Lösning", "v-P2"),
+                ("v-P2", "v-s-Tjänst"),
+            ]
         );
     }
 
