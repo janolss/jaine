@@ -390,6 +390,17 @@ pub(super) async fn problems<B: Backend>(
 }
 
 /// What the agent is told when names stop a write or a proposal.
+/// The names a proposal would give once these are renamed in it.
+pub(super) fn renamed(proposal: &Value, renames: &Map<String, Value>) -> Vec<Name> {
+    let mut names = proposed(proposal, None);
+    for name in &mut names {
+        if let Some(new) = renames.get(&name.title).and_then(Value::as_str) {
+            new.clone_into(&mut name.title);
+        }
+    }
+    names
+}
+
 pub(super) fn refusal(lines: &[String]) -> String {
     format!(
         "{} name(s) break modelM8's naming rules or are not in the language they are written in. Processes and activities are named with an infinitive verb and a noun; roles, business objects and every other name are written in the language of the write (translate a role such as Account Manager); only a product, system or document keeps its own name. Rename these and call again:\n{}",

@@ -313,6 +313,108 @@ function showWork() {
     ? TOOL_WORK[working] || working
     : "";
 }
+let shownPhases = null;
+let openedPhase = null;
+const WORKING = ["queued", "running", "stopping", "reconciling"];
+function phasePath(phase) {
+  return `/v1/ims/runs/${encodeURIComponent(runId)}/phases/${phase}`;
+}
+function closePhase() {
+  openedPhase = null;
+  $("phase-record").hidden = true;
+}
+// What a step was approved on, shown when its circle is clicked.
+async function openPhase(phase) {
+  openedPhase = phase;
+  const number = Object.keys(PHASES_INFO).indexOf(phase) + 1;
+  $("phase-record").hidden = false;
+  $("phase-record-title").textContent = `Steg ${number}: ${PHASES_INFO[phase][0]}`;
+  $("phase-record-decisions").replaceChildren();
+  $("redo-confirm").hidden = true;
+  $("redo-yes").hidden = true;
+  $("redo").hidden = false;
+  $("redo").disabled = true;
+  $("redo-problem").textContent = "";
+  try {
+    const record = await request(phasePath(phase));
+    if (openedPhase !== phase) return;
+    const shown = record.decisions.map(decision => {
+      const entry = document.createElement("article");
+      const title = document.createElement("strong");
+      title.textContent = decision.title || "Beslut";
+      const when = document.createElement("p");
+      when.className = "ims-muted";
+      const answer = decision.status === "approved" ? "Godkänt" : "Nej";
+      when.textContent = [answer, clock(decision.at), decision.note].filter(Boolean).join(" · ");
+      const summary = document.createElement("div");
+      renderText(summary, decision.summary || "");
+      entry.append(title, when, summary);
+      return entry;
+    });
+    if (!shown.length) {
+      const none = document.createElement("p");
+      none.textContent = "Inget har beslutats i det här steget än.";
+      shown.push(none);
+    }
+    $("phase-record-decisions").replaceChildren(...shown);
+    // A working run can still be run again: it is stopped first.
+    const stoppable = WORKING.includes(run.state) || run.state === "waitingForDecision";
+    const blocked = WORKING.includes(run.state) ? null : record.blocked;
+    $("redo-problem").textContent = blocked || "";
+    $("redo").disabled = Boolean(blocked);
+    $("redo").onclick = () => confirmRedo(phase, record, stoppable && WORKING.includes(run.state));
+  } catch (error) {
+    $("redo-problem").textContent = error.message;
+  }
+}
+function confirmRedo(phase, record, mustStop) {
+  $("redo").hidden = true;
+  $("redo-confirm").hidden = false;
+  $("redo-yes").hidden = false;
+  $("redo-yes").disabled = false;
+  $("redo-new-run").hidden = !record.newRun;
+  $("redo-name").value = record.name || "";
+  $("redo-keep-read").checked = false;
+  const effect = record.newRun
+    ? "En ny körning startar från början. Det gamla repot rörs inte."
+    : record.models.length
+      ? `Besluten från det här steget upphör att gälla, och ${record.models.length} modeller tas bort ur repot:`
+      : "Besluten från det här steget upphör att gälla. Inga modeller tas bort.";
+  $("redo-effect").textContent = mustStop ? `Körningen avbryts först. ${effect}` : effect;
+  $("redo-models").replaceChildren(...record.models.map(([, title]) => {
+    const item = document.createElement("li");
+    item.textContent = title;
+    return item;
+  }));
+  $("redo-yes").onclick = () => runAgain(phase, record);
+}
+async function runAgain(phase, record) {
+  $("redo-yes").disabled = true;
+  $("redo-problem").textContent = "";
+  try {
+    if (WORKING.includes(run.state)) {
+      await command("stop");
+      for (let i = 0; i < 120 && WORKING.includes(run.state); i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      // Stopping may have changed what there is to remove: it is shown again before the yes.
+      await openPhase(phase);
+      return;
+    }
+    const done = await request(phasePath(phase), {
+      method: "POST",
+      body: JSON.stringify({ confirm: true, keepRead: $("redo-keep-read").checked,
+        name: record.newRun ? $("redo-name").value : null }),
+    });
+    params.set("runId", done.runId);
+    location.replace(`${location.pathname}?${params}#${encodeURIComponent(token)}`);
+  } catch (error) {
+    $("redo-problem").textContent = error.message;
+    $("redo-yes").disabled = false;
+  }
+}
+$("phase-record-close").onclick = closePhase;
+
 function showPhases() {
   const phases = Array.isArray(run.phases) ? run.phases.filter(phase => PHASES_INFO[phase.id]) : [];
   $("phases").hidden = !phases.length;
@@ -330,10 +432,27 @@ function showPhases() {
       : phase.status === "current" ? (waitingForUser ? "väntar på ditt beslut" : time ? `pågår sedan ${time}` : "pågår")
       : "väntar";
     item.append(label, note);
+    // A step that has not started has nothing to show or to run again.
+    if (phase.status !== "waiting") {
+      item.tabIndex = 0;
+      item.setAttribute?.("role", "button");
+      item.setAttribute?.("title", "Visa vad som godkändes, eller kör om steget");
+      item.onclick = () => openPhase(phase.id);
+      item.onkeydown = event => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        openPhase(phase.id);
+      };
+    }
     if (phase.status === "current") item.setAttribute?.("aria-current", "step");
     return item;
   });
-  $("phase-list").replaceChildren(...items);
+  // The same steps are not replaced at every poll, so that the one in focus stays.
+  const key = JSON.stringify([run.runId, waitingForUser, phases]);
+  if (shownPhases !== key) {
+    shownPhases = key;
+    $("phase-list").replaceChildren(...items);
+  }
   const index = phases.findIndex(phase => phase.status === "current");
   const shown = index < 0 ? phases.length - 1 : index;
   const [, title, text] = PHASES_INFO[phases[shown].id];

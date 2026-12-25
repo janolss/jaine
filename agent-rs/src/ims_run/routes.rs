@@ -337,6 +337,78 @@ pub(crate) async fn get(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Redo {
+    /// The user has seen what is removed and wants it.
+    confirm: bool,
+    #[serde(default)]
+    keep_read: bool,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// What a step was approved on, and what running it again would remove.
+pub(crate) async fn phase(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((run_id, phase)): ApiPath<(String, String)>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = visible_run(&state, &engine, &run_id).await {
+        return response;
+    }
+    match engine.store.phase_record(&run_id, &phase) {
+        Ok(record) => respond(StatusCode::OK, json!(record)),
+        Err(error) => error_response(error, None),
+    }
+}
+
+/// Runs a step, and the steps after it, again.
+pub(crate) async fn redo(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((run_id, phase)): ApiPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Ok(redo) = serde_json::from_slice::<Redo>(&body) else {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid request"}));
+    };
+    if !redo.confirm {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Not confirmed"}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = visible_run(&state, &engine, &run_id).await {
+        return response;
+    }
+    let started = if phase == "preparation" {
+        engine
+            .store
+            .redo_from_start(&run_id, redo.name.as_deref(), redo.keep_read)
+    } else {
+        engine.store.redo(&run_id, &phase).map(|()| run_id.clone())
+    };
+    match started {
+        Ok(started) => {
+            engine.dispatch(&started);
+            respond(StatusCode::OK, json!({"runId": started}))
+        }
+        Err(error) => error_response(error, None),
+    }
+}
+
 /// Totals and times for a run.
 pub(crate) async fn statistics(
     State(state): State<Arc<AppState>>,

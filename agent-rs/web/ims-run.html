@@ -77,6 +77,25 @@
     </section>
     <section id="run" hidden>
       <nav id="phases" aria-label="Faser i IMS-körningen" hidden><ol id="phase-list" class="stepper"></ol></nav>
+      <section id="phase-record" class="phase-record" aria-labelledby="phase-record-title" hidden>
+        <h2 id="phase-record-title"></h2>
+        <div id="phase-record-decisions"></div>
+        <div id="redo-confirm" hidden>
+          <p id="redo-effect"></p>
+          <ul id="redo-models"></ul>
+          <div id="redo-new-run" hidden>
+            <label for="redo-name">Namn på nytt tomt repo</label>
+            <input id="redo-name" type="text" maxlength="160">
+            <label class="redo-keep"><input id="redo-keep-read" type="checkbox"> Behåll det som redan lästs ur dokumenten</label>
+          </div>
+        </div>
+        <p id="redo-problem" class="ims-error" role="alert"></p>
+        <div class="ims-actions">
+          <button id="redo" type="button" class="quiet">Kör om det här steget och de efter</button>
+          <button id="redo-yes" type="button" class="primary" hidden>Ja, kör om</button>
+          <button id="phase-record-close" type="button" class="quiet">Stäng</button>
+        </div>
+      </section>
       <div class="ims-grid">
         <article class="step-card" aria-live="polite">
           <div id="phase-card" hidden>

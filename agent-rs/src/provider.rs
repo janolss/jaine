@@ -158,6 +158,25 @@ pub trait LlmProvider {
         false
     }
 
+    /// Whether `ask_structured` holds the answer to the schema it is given.
+    fn answers_by_schema(&self) -> bool {
+        false
+    }
+
+    /// One question of its own, without tools or reasoning, with a limit on the answer. A
+    /// provider that can holds the answer to the schema.
+    fn ask_structured(
+        &self,
+        messages: &[Message],
+        schema: &Value,
+        max_output: u64,
+        temperature: Option<f64>,
+    ) -> impl Future<Output = Result<Message, Self::Error>> + Send {
+        static NO_TOOLS: Value = Value::Array(Vec::new());
+        let _ = (schema, max_output, temperature);
+        self.send(messages, &NO_TOOLS)
+    }
+
     fn send_observed(
         &self,
         messages: &[Message],
@@ -293,6 +312,29 @@ impl LlmProvider for ModelClient {
     }
 
     type Error = ModelError;
+
+    fn answers_by_schema(&self) -> bool {
+        matches!(self, Self::Ollama(_))
+    }
+
+    async fn ask_structured(
+        &self,
+        messages: &[Message],
+        schema: &Value,
+        max_output: u64,
+        temperature: Option<f64>,
+    ) -> Result<Message, Self::Error> {
+        match self {
+            Self::Ollama(client) => client
+                .ask_structured(messages, schema, max_output, temperature)
+                .await
+                .map_err(Into::into),
+            _ => {
+                static NO_TOOLS: Value = Value::Array(Vec::new());
+                self.send(messages, &NO_TOOLS).await
+            }
+        }
+    }
 
     fn inference_timeout(&self) -> Duration {
         match self {

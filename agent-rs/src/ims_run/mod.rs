@@ -9,6 +9,7 @@
 
 pub(crate) mod agent;
 mod budget;
+mod chains;
 mod compact;
 pub(crate) mod context;
 mod delivery;

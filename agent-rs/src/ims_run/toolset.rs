@@ -20,7 +20,10 @@ pub(super) const MANAGED: [&str; 2] = ["lock_write_repository", "get_write_scope
 // Loading a tool in the middle of a conversation makes the model server read the whole
 // history again. These are what a build is known to need late, so they are loaded from the
 // start: the tools that correct review findings and, after the pilot, the overview maps.
-const CORRECTIONS: [&str; 8] = [
+const CORRECTIONS: [&str; 11] = [
+    "describe_model",
+    "resolve_branching_object_type",
+    "retarget_vertex_symbol",
     "set_activity_performer",
     "set_activity_controls",
     "set_activity_used_by",
@@ -30,7 +33,10 @@ const CORRECTIONS: [&str; 8] = [
     "update_canvas_edges",
     "move_canvas_vertices",
 ];
-const OVERVIEW: [&str; 12] = [
+const OVERVIEW: [&str; 15] = [
+    "find_duplicate_objects",
+    "merge_duplicate_objects",
+    "merge_duplicate_documents",
     "create_process_map",
     "create_symbol",
     "reuse_symbol",
@@ -234,6 +240,33 @@ mod tests {
             assert!(!tools.activate("lock_write_repository"));
             assert_eq!(names(&tools.schemas()), vec!["find_models"]);
         }
+    }
+
+    #[test]
+    fn tools_that_runs_needed_late_do_not_change_the_list_later() {
+        let late = [
+            "describe_model",
+            "resolve_branching_object_type",
+            "retarget_vertex_symbol",
+            "find_duplicate_objects",
+            "merge_duplicate_objects",
+            "merge_duplicate_documents",
+        ];
+        let allowed = late.map(|name| marked(name, &[])).to_vec();
+        let mut tools = Toolset::new(
+            allowed,
+            vec![],
+            Phase::Write { pilot: false },
+            Mode::Fresh,
+            &[],
+            false,
+        );
+        let before = tools.schemas();
+        for name in late {
+            assert!(loaded_ahead(name));
+            assert!(!tools.activate(name), "{name} is already loaded");
+        }
+        assert_eq!(tools.schemas(), before);
     }
 
     #[test]

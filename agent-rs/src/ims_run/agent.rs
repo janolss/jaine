@@ -237,7 +237,8 @@ fn run_tool_definitions() -> Vec<Value> {
         f(
             "ims_record_plan_item",
             "Register the current artifact containing the evidence for a completed IMS plan item. Each item needs its own artifact. A newer artifact version makes the registration stale.",
-            json!({"itemId": {"type": "string"}, "artifactId": {"type": "string"}}),
+            json!({"itemId": {"type": "string"}, "artifactId": {"type": "string"},
+                   "changes": {"type": "array", "items": {"type": "object"}, "description": "Register only: corrections applied to the artifact before it is checked, {id, fields to replace}. Send only what is wrong instead of saving the register again."}}),
             &["itemId", "artifactId"],
         ),
         f(
@@ -490,6 +491,40 @@ fn drop_unanswered(messages: &mut Vec<Message>) {
     }
 }
 
+/// Removes the models of steps that are being run again, after the user confirmed the list.
+async fn remove_undone_models<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    view: &RunView,
+) -> Result<(), String> {
+    let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
+    let models = store.pending_deletes(run_id).map_err(|e| e.to_string())?;
+    let Some(repository) = view.repository_id.as_deref().filter(|_| !models.is_empty()) else {
+        return Ok(());
+    };
+    let call = |tool: &'static str, args: Value| async move {
+        match tokio::time::timeout(d.call_timeout, d.backend.call(tool, args)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(why)) => Err(format!("{why:?}")),
+            Err(_) => Err("inget svar".to_owned()),
+        }
+    };
+    // Without a lock modelM8 refuses the removal; with one already held this changes nothing.
+    let _ = call("lock_write_repository", json!({"repositoryId": repository})).await;
+    let total = models.len();
+    for (at, (model, title)) in models.into_iter().enumerate() {
+        let line = format!("Tar bort modeller som ska göras om ({} av {total})", at + 1);
+        let _ = store.activity(run_id, epoch, "step.progress", &line, json!({}));
+        let args = json!({"repositoryId": repository, "modelId": model});
+        if let Err(why) = call("delete_model", args).await
+            && !why.contains("404")
+        {
+            return Err(format!("Modellen \"{title}\" kunde inte tas bort: {why}"));
+        }
+        store.deleted(run_id, &model).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End {
     let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
     let Ok(Some(view)) = store.view(run_id) else {
@@ -516,6 +551,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         () = d.job.cancel.cancelled() => return End::Cancelled,
         result = tokio::time::timeout(d.call_timeout, load_context) => result,
     };
+    if let Err(why) = remove_undone_models(&d, &view).await {
+        let _ = store.block(run_id, epoch, &why, json!({}));
+        return End::Settled;
+    }
     let ctx = match context {
         Ok(Ok(Ok(ctx))) => ctx,
         Ok(Ok(Err(why))) => {
@@ -771,6 +810,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     // Proposals whose names broke the naming rules: they are not applied.
     let mut unchecked_proposals: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    // What each proposal holds, so that renamed names can be checked without proposing again.
+    let mut proposals: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     let mut nudges = 0;
     let mut round = 0;
     let mut stage_shown = None;
@@ -1684,6 +1725,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     let _ = store.block(run_id, epoch, &why, json!({}));
                     return End::Settled;
                 }
+                super::context::draw_handovers(store, &view, &name, &mut args);
                 if name == "review_process_model" {
                     with_proper_names(store, run_id, &mut args);
                 }
@@ -1702,6 +1744,28 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     && args.get("language").is_none_or(Value::is_null)
                 {
                     args.insert("language".into(), json!(language));
+                }
+                // Names corrected on apply are checked as the proposal will then have them.
+                let mut renamed_wrong = None;
+                if name == "apply_model_proposal"
+                    && let Some(language) = &default_language
+                    && let Some(id) = args.get("proposalId").and_then(Value::as_str)
+                    && let Some(renames) = args.get("renames").and_then(Value::as_object)
+                    && let Some(proposal) = proposals.get(id)
+                {
+                    let names = super::names::renamed(proposal, renames);
+                    match super::names::problems(d.backend, &names, &[], language, d.call_timeout)
+                        .await
+                    {
+                        Ok(lines)
+                            if lines.is_empty()
+                                || !super::names::judge(store, run_id, epoch, &lines) =>
+                        {
+                            unchecked_proposals.remove(id);
+                        }
+                        Ok(lines) => renamed_wrong = Some(super::names::refusal(&lines)),
+                        Err(why) => renamed_wrong = Some(why),
+                    }
                 }
                 let unchecked_proposal = (name == "apply_model_proposal")
                     .then(|| args.get("proposalId").and_then(Value::as_str))
@@ -1726,10 +1790,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     return End::Failed("De valda verktygen kunde inte sparas.".into());
                 }
                 let execute = handle.execute_traced(&name, args, has_repo, Some(tool_trace));
-                let outcome = if let Some(id) = unchecked_proposal {
+                let outcome = if let Some(why) = renamed_wrong {
                     Outcome::Refused {
                         reason: format!(
-                            "the proposal {id} has names that break modelM8's naming rules. Change them in the text, propose again and apply the new proposalId."
+                            "{why}\nSend apply_model_proposal with the same proposalId and all your renames, these corrected. Do not propose again."
+                        ),
+                    }
+                } else if let Some(id) = unchecked_proposal {
+                    Outcome::Refused {
+                        reason: format!(
+                            "the proposal {id} has names that break modelM8's naming rules. Do not propose again: call apply_model_proposal with proposalId {id} and renames {{\"name as the proposal has it\": \"corrected name\"}} for only those names."
                         ),
                     }
                 } else if class == Some(ToolClass::Read) {
@@ -1750,6 +1820,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         .get("data")
                         .filter(|data| data.get("proposalId").is_some())
                         .unwrap_or(result);
+                    if let Some(id) = proposal["proposalId"].as_str() {
+                        proposals.insert(id.to_owned(), proposal.clone());
+                    }
                     let names = super::names::proposed(proposal, None);
                     let checked =
                         super::names::problems(d.backend, &names, &[], language, d.call_timeout)
@@ -1758,7 +1831,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         Ok(lines) if lines.is_empty() => None,
                         Ok(lines) if !super::names::judge(store, run_id, epoch, &lines) => None,
                         Ok(lines) => Some(format!(
-                            "this proposal is NOT applied as it stands: {} apply_model_proposal with this proposalId is refused. Write the names this way in the text and propose again.",
+                            "this proposal is NOT applied as it stands: {} Do not propose again: call apply_model_proposal with this proposalId and renames {{\"name as the proposal has it\": \"corrected name\"}} for only these names.",
                             super::names::refusal(&lines)
                         )),
                         Err(why) => Some(why),
@@ -2968,6 +3041,94 @@ fn stale_on_finish(
     (own && !store.model_review_current(run_id, model)).then(|| (model.to_owned(), kind))
 }
 
+/// How often a flow is refused for a missing handover before it is let through.
+const HANDOVER_REFUSALS: i64 = 3;
+
+/// Why a detail flow cannot be closed yet: the area's flow map is drawn from the business
+/// objects its flows take in and give out, so each settled one has to be in the model.
+async fn handovers_missing<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    view: &RunView,
+    model: &str,
+) -> Option<String> {
+    if !offered(d, "get_detail_process_scope") {
+        return None;
+    }
+    let item = d.store.active_work_item(&view.run_id).ok().flatten()?;
+    let register = context::register_value(d.store, view)?;
+    let (taken, given) = super::chains::ends(&register, &item.id);
+    if taken.is_empty() && given.is_empty() {
+        return None;
+    }
+    let args = json!({"repositoryId": view.repository_id.as_deref()?, "modelId": model});
+    let read = d.backend.call("get_detail_process_scope", args);
+    let scope = super::delivery::parsed(
+        tokio::time::timeout(d.call_timeout, read)
+            .await
+            .ok()?
+            .ok()?,
+    );
+    let why = missing_objects(&scope, &taken, &given)?;
+    // What the model cannot satisfy must not stop the run: after a few refusals the flow is
+    // closed as it is, and the run says what is missing from it.
+    let refused = d.store.handover_refusals(&view.run_id, &item.id);
+    let (kind, message) = if refused < HANDOVER_REFUSALS {
+        ("handovers.refused", why.clone())
+    } else {
+        (
+            "handovers.released",
+            format!(
+                "Arbetsobjektet avslutades trots att överlämningen saknas, kontrollera den: {why}"
+            ),
+        )
+    };
+    let _ = d.store.activity(
+        &view.run_id,
+        d.job.epoch,
+        kind,
+        &message,
+        json!({"item": item.id}),
+    );
+    (refused < HANDOVER_REFUSALS).then_some(why)
+}
+
+/// What the model of a flow still lacks of its settled handovers. The register names them in
+/// the run's default language; the scope may answer in another, so every name of an object counts.
+fn missing_objects(scope: &Value, taken: &[&str], given: &[&str]) -> Option<String> {
+    let titles = |keys: &[&str]| -> Vec<String> {
+        keys.iter()
+            .flat_map(|key| scope[*key].as_array().into_iter().flatten())
+            .flat_map(|object| {
+                object["titles"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(std::iter::once(&object["title"]))
+            })
+            .filter_map(|title| Some(title.as_str()?.trim().to_lowercase()))
+            .collect()
+    };
+    let inputs = titles(&["inputs"]);
+    let outputs = titles(&["outputs", "secondaryOutputs"]);
+    let missing: Vec<String> = taken
+        .iter()
+        .filter(|object| !inputs.contains(&object.trim().to_lowercase()))
+        .map(|object| format!("\"{object}\" as a business object the flow takes in"))
+        .chain(
+            given
+                .iter()
+                .filter(|object| !outputs.contains(&object.trim().to_lowercase()))
+                .map(|object| format!("\"{object}\" as a business object the flow gives out")),
+        )
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "Add {} to the model, with a FLOW into or out of an activity, then finish again.",
+            missing.join(" and ")
+        )
+    })
+}
+
 pub(super) fn offered<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, tool: &str) -> bool {
     d.modelm8_tools.as_array().is_some_and(|tools| {
         tools
@@ -3160,6 +3321,32 @@ fn register_language(register: &Value, decided: &[String]) -> Result<String, Str
     }
 }
 
+/// The ids of the register entries whose names were refused.
+fn entries_named(processes: &[Value], issues: &[Value]) -> String {
+    let refused: std::collections::HashSet<&str> = issues
+        .iter()
+        .filter_map(|issue| issue["title"].as_str())
+        .collect();
+    processes
+        .iter()
+        .filter(|p| {
+            let name = p.get("name").and_then(Value::as_str).unwrap_or_default();
+            refused.contains(name.trim())
+                || super::register::business_objects(p)
+                    .iter()
+                    .any(|object| refused.contains(object))
+        })
+        .filter_map(|p| {
+            Some(format!(
+                "{} = \"{}\"",
+                p.get("id").and_then(Value::as_str)?,
+                p.get("name").and_then(Value::as_str)?
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The register's names that break modelM8's naming rules for processes, all in one message.
 /// The main map (L0) is the management system's name and is checked only for its language.
 async fn register_name_problems<B: Backend>(
@@ -3184,7 +3371,7 @@ async fn register_name_problems<B: Backend>(
         .chain(
             processes
                 .iter()
-                .flat_map(super::register::core_objects)
+                .flat_map(super::register::business_objects)
                 .map(|name| json!({"title": name, "objectType": "businessObject"})),
         )
         .collect();
@@ -3196,9 +3383,10 @@ async fn register_name_problems<B: Backend>(
     }
     let lines = super::names::listed(&issues);
     Ok(Some(format!(
-        "the register is not recorded: {} process name(s) break modelM8's naming rules. A process is named with an infinitive verb and a noun, 2-4 words, in {language}, never the heading of a source as it stands and never two names joined with '/' or '&'. Rename each of these in the register, keep the ids, and save and record it again:\n{}",
+        "the register is not recorded: {} name(s) break modelM8's naming rules. A process is named with an infinitive verb and a noun, 2-4 words, in {language}, never the heading of a source as it stands and never two names joined with '/' or '&'. Rename only these, keeping the ids:\n{}\nThe entries with these names: {}",
         lines.len(),
-        lines.join("\n")
+        lines.join("\n"),
+        entries_named(processes, &issues)
     )))
 }
 
@@ -3240,6 +3428,190 @@ fn evidence_shape(item: &str) -> Option<(&'static str, &'static str)> {
         ),
         _ => return None,
     })
+}
+
+/// Writes the changes into the register saved as this artifact, as a new version of it.
+fn correct_register<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    artifact_id: &str,
+    changes: &[Value],
+) -> Result<String, String> {
+    let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
+    let err = |error: crate::ims_run::StoreError| error.to_string();
+    if context::pilot_approved(store, run_id) {
+        return Err(REGISTER_LOCKED.into());
+    }
+    let (found, content, refs) = store
+        .artifact(run_id, artifact_id)
+        .map_err(err)?
+        .ok_or("no such artifact")?;
+    let content = store
+        .artifact_by_name(run_id, &found.name)
+        .map_err(err)?
+        .map_or(content, |(_, newest)| newest);
+    let mut value: Value = serde_json::from_str(&content)
+        .map_err(|_| "the register is not JSON yet: save it whole first")?;
+    super::register::apply_changes(&mut value, changes)?;
+    let saved = store
+        .save_artifact(
+            run_id,
+            epoch,
+            &found.name,
+            &found.kind,
+            &value.to_string(),
+            &refs,
+        )
+        .map_err(err)?;
+    Ok(saved.artifact_id)
+}
+
+/// Settles how the processes of the areas hang together and writes it
+/// into the register as a new version of its artifact.
+pub(super) async fn link_areas<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    artifact_id: &str,
+) -> Result<Option<String>, String> {
+    let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
+    let err = |error: crate::ims_run::StoreError| error.to_string();
+    let (found, content, refs) = store
+        .artifact(run_id, artifact_id)
+        .map_err(err)?
+        .ok_or("no such artifact")?;
+    let mut value: Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    if !super::chains::has_open(&value) || !d.provider.answers_by_schema() {
+        return Ok(None);
+    }
+    let inventory = store.inventory(run_id).map_err(err)?;
+    let progress = |at: usize, of: usize| {
+        let _ = store.activity(
+            run_id,
+            epoch,
+            "step.progress",
+            &format!("Tar reda på hur processerna hänger ihop (del {at} av {of})"),
+            json!({}),
+        );
+    };
+    let (settled, left) = tokio::select! {
+        biased;
+        () = d.job.cancel.cancelled() => return Err("the run was stopped".into()),
+        done = super::chains::link(d.provider, &mut value, &inventory, &progress) => done,
+    };
+    if left > 0 {
+        let _ = store.activity(
+            run_id,
+            epoch,
+            "context.warning",
+            &format!(
+                "Inget svar om hur processerna hänger ihop i {left} delar: de översikterna byggs som registret säger."
+            ),
+            json!({}),
+        );
+    }
+    if settled == 0 {
+        return Ok(None);
+    }
+    let saved = store
+        .save_artifact(
+            run_id,
+            epoch,
+            &found.name,
+            &found.kind,
+            &value.to_string(),
+            &refs,
+        )
+        .map_err(err)?;
+    Ok(Some(saved.artifact_id))
+}
+
+/// Everything a register must hold before it is recorded.
+async fn check_register<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    artifact_id: &str,
+) -> Result<(), String> {
+    let (store, run_id) = (d.store, d.job.run_id.as_str());
+    let err = |error: crate::ims_run::StoreError| error.to_string();
+    let (_, content, _) = store
+        .artifact(run_id, artifact_id)
+        .map_err(err)?
+        .ok_or("no such artifact")?;
+    let value: Value = serde_json::from_str(&content).map_err(|_| {
+        let problem = json_problem(&content).unwrap_or_else(|| "not a JSON object".into());
+        format!(
+            "register must be JSON, but it is {problem}. Save it again as one JSON object (a large one in parts with append, which are joined as sent) with every process, whatever its level, in \"processes\" and no headings, lists or other text before or after the object."
+        )
+    })?;
+    let processes = value
+        .get("processes")
+        .and_then(Value::as_array)
+        .filter(|v| !v.is_empty())
+        .ok_or("register needs a nonempty processes list")?;
+    if let Some(problem) = super::register::new_register_error(processes) {
+        return Err(problem);
+    }
+    // The structure rests on the flows found in the sources. The user's approved
+    // register is not judged again.
+    if !context::pilot_approved(store, run_id) {
+        let inventory = store.inventory(run_id).map_err(err)?;
+        if let Some(problem) = super::inventory::register_error(&value, &inventory) {
+            return Err(format!(
+                "the register does not rest on the flow inventory: {problem}"
+            ));
+        }
+    }
+    let current = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+    // A newer version of the artifact makes the recorded one stale, not open to replacement.
+    let recorded = current
+        .plan_items
+        .iter()
+        .find(|i| i.id == "register")
+        .and_then(|i| i.artifact_id.as_deref());
+    if recorded.is_some_and(|id| id != artifact_id) && context::pilot_approved(store, run_id) {
+        return Err(REGISTER_LOCKED.into());
+    }
+    let mut refs = Vec::new();
+    let mut process_ids = std::collections::HashSet::new();
+    for process in processes {
+        let id = process
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("each process needs an id")?;
+        if !process_ids.insert(id)
+            || process
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|name| name.trim().is_empty())
+        {
+            return Err("each process needs a unique id and a name".into());
+        }
+        let ids = process
+            .get("sourceIds")
+            .and_then(Value::as_array)
+            .filter(|v| !v.is_empty())
+            .ok_or("each process needs sourceIds")?;
+        for id in ids {
+            refs.push(
+                id.as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("invalid source id")?
+                    .to_owned(),
+            );
+        }
+    }
+    let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+    d.sources
+        .validate_refs(d.data, &view.project_id, &view.source_manifest_id, &refs)?;
+    // The names go into every model, so they are checked here, before any is used.
+    if !context::pilot_approved(store, run_id) {
+        let decided = store.decided_languages(run_id).map_err(err)?;
+        let language = register_language(&value, &decided)?;
+        if let Some(problem) =
+            register_name_problems(d.backend, processes, &language, d.call_timeout).await?
+        {
+            return Err(problem);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // the loop state one tool call reads and updates
@@ -3489,6 +3861,11 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 "finish" => WorkAction::Finish{model:need("modelId")?,explanation:text("warningsExplanation"),advance:single_call && mode != Mode::Reconcile},
                 other => return Err(format!("\"{other}\" is not an action; use next, finish or list")),
             };
+            if let WorkAction::Finish { model, .. } = &action
+                && let Some(why) = handovers_missing(d, &view, model).await
+            {
+                return Err(why);
+            }
             let mut change = store.change_work_item(run_id, epoch, action).map_err(err)?;
             // The main process map is JAIne's to build: the model decides nothing in it.
             let mut built = false;
@@ -3640,6 +4017,14 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 }
                 return Err(PILOT_LOCKED.into());
             }
+            // Only what is wrong is sent: JAIne writes it into the register.
+            let corrected = match args.get("changes").and_then(Value::as_array) {
+                Some(changes) if item == "register" && !changes.is_empty() => {
+                    Some(correct_register(d, artifact_id, changes)?)
+                }
+                _ => None,
+            };
+            let artifact_id = corrected.as_deref().unwrap_or(artifact_id);
             if item == "register"
                 && store
                     .view(run_id)
@@ -3647,96 +4032,29 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     .ok_or("run not found")?
                     .instruction_version
                     == "ims-plan-v3"
+                && let Err(problem) = check_register(d, artifact_id).await
             {
-                let (_, content, _) = store
-                    .artifact(run_id, artifact_id)
-                    .map_err(err)?
-                    .ok_or("no such artifact")?;
-                let value: Value = serde_json::from_str(&content).map_err(|_| {
-                    let problem = json_problem(&content).unwrap_or_else(|| "not a JSON object".into());
-                    format!(
-                        "register must be JSON, but it is {problem}. Save it again as one JSON object (a large one in parts with append, which are joined as sent) with every process, whatever its level, in \"processes\" and no headings, lists or other text before or after the object."
-                    )
-                })?;
-                let processes = value
-                    .get("processes")
-                    .and_then(Value::as_array)
-                    .filter(|v| !v.is_empty())
-                    .ok_or("register needs a nonempty processes list")?;
-                if let Some(problem) = super::register::new_register_error(processes) {
+                if context::pilot_approved(store, run_id) {
                     return Err(problem);
                 }
-                // The structure rests on the flows found in the sources. The user's approved
-                // register is not judged again.
-                if !context::pilot_approved(store, run_id) {
-                    let inventory = store.inventory(run_id).map_err(err)?;
-                    if let Some(problem) = super::inventory::register_error(&value, &inventory) {
-                        return Err(format!(
-                            "the register does not rest on the flow inventory: {problem}"
-                        ));
-                    }
-                }
-                let current = store.view(run_id).map_err(err)?.ok_or("run not found")?;
-                // A newer version of the artifact makes the recorded one stale, not open to replacement.
-                let recorded = current
-                    .plan_items
-                    .iter()
-                    .find(|i| i.id == "register")
-                    .and_then(|i| i.artifact_id.as_deref());
-                if recorded.is_some_and(|id| id != artifact_id)
-                    && context::pilot_approved(store, run_id)
-                {
-                    return Err(REGISTER_LOCKED.into());
-                }
-                let mut refs = Vec::new();
-                let mut process_ids = std::collections::HashSet::new();
-                for process in processes {
-                    let id = process
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or("each process needs an id")?;
-                    if !process_ids.insert(id)
-                        || process
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .is_none_or(|name| name.trim().is_empty())
-                    {
-                        return Err("each process needs a unique id and a name".into());
-                    }
-                    let ids = process
-                        .get("sourceIds")
-                        .and_then(Value::as_array)
-                        .filter(|v| !v.is_empty())
-                        .ok_or("each process needs sourceIds")?;
-                    for id in ids {
-                        refs.push(
-                            id.as_str()
-                                .filter(|s| !s.is_empty())
-                                .ok_or("invalid source id")?
-                                .to_owned(),
-                        );
-                    }
-                }
-                let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
-                d.sources.validate_refs(
-                    d.data,
-                    &view.project_id,
-                    &view.source_manifest_id,
-                    &refs,
-                )?;
-                // The names go into every model, so they are checked here, before any is used.
-                if !context::pilot_approved(store, run_id) {
-                    let decided = store.decided_languages(run_id).map_err(err)?;
-                    let language = register_language(&value, &decided)?;
-                    if let Some(problem) =
-                        register_name_problems(d.backend, processes, &language, d.call_timeout)
-                            .await?
-                    {
-                        return Err(problem);
-                    }
-                }
+                return Err(format!(
+                    "{problem}\nCorrect only what is wrong: call ims_record_plan_item with itemId \"register\", artifactId \"{artifact_id}\" and changes [{{\"id\": \"the entry\", the fields to replace}}]. {{\"id\": …, \"remove\": true}} takes an entry away, a new id with all its fields adds one, and a change without id sets excludedFlows. Do not save the whole register again."
+                ));
             }
+            let linked = if item == "register"
+                && !context::pilot_approved(store, run_id)
+                && store
+                    .view(run_id)
+                    .map_err(err)?
+                    .ok_or("run not found")?
+                    .instruction_version
+                    == "ims-plan-v3"
+            {
+                link_areas(d, artifact_id).await?
+            } else {
+                None
+            };
+            let artifact_id = linked.as_deref().unwrap_or(artifact_id);
             let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
             if item == "pilot_scope" && view.instruction_version == "ims-plan-v3" {
                 let (_, content, _) = store
@@ -4014,6 +4332,13 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                         }
                     ));
                 }
+            }
+            // The chains JAIne settled are part of what the user approves.
+            if purpose == Some("preparation_review")
+                && let Some(chains) = context::register_value(store, &view)
+                    .and_then(|register| super::chains::summary(&register))
+            {
+                request.summary = format!("{}\n\n{chains}", request.summary);
             }
             // The target named here, or the one the run already has, is checked before the user is asked.
             if !creates
@@ -4686,7 +5011,11 @@ mod register_name_tests {
                 .await
                 .unwrap()
                 .unwrap();
-        assert!(problem.contains("2 process name(s)"), "{problem}");
+        assert!(problem.contains("2 name(s)"), "{problem}");
+        assert!(
+            problem.contains("S = \"Sales\", LG = \"Lead Generation\""),
+            "{problem}"
+        );
         assert!(
             problem.contains("- \"Sales\": title-verb-form: Börja med ett verb i infinitiv. title-length: Verb i infinitiv och substantiv."),
             "{problem}"
@@ -4763,5 +5092,23 @@ mod register_name_tests {
             context::pilot_process(&json!({"pilotTitle": "Lead Generation"}), &twice),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod handover_tests {
+    use super::*;
+
+    #[test]
+    fn a_handover_counts_in_any_language_of_the_object() {
+        let scope = json!({
+            "inputs": [{"title": "Leads"}],
+            "outputs": [{"title": "Qualified Opportunity Record",
+                "titles": ["Qualified Opportunity Record", "Kvalificerad möjlighetspost"]}],
+        });
+        let given = ["Kvalificerad möjlighetspost"];
+        assert_eq!(missing_objects(&scope, &["leads"], &given), None);
+        let why = missing_objects(&scope, &["Offert"], &given).unwrap();
+        assert!(why.contains("\"Offert\"") && !why.contains("möjlighetspost"));
     }
 }

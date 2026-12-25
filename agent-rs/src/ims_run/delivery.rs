@@ -33,7 +33,7 @@ fn handle<'a, P: LlmProvider, B: Backend>(d: &'a Drive<'_, P, B>) -> RunHandle<'
     }
 }
 
-fn parsed(value: Value) -> Value {
+pub(super) fn parsed(value: Value) -> Value {
     match value {
         Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
         value => value,

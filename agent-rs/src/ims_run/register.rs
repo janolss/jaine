@@ -40,12 +40,86 @@ pub(crate) fn with_approved_changes(mut processes: Vec<Value>, history: &[Value]
     processes
 }
 
+/// Corrects a register entry by entry, so that nobody has to write it all out again: the fields
+/// given replace those of the entry with that id, `null` takes a field away, `remove` takes
+/// the entry away and a new id adds one. A change without id sets a field of the register.
+pub(crate) fn apply_changes(register: &mut Value, changes: &[Value]) -> Result<(), String> {
+    let whole = register
+        .as_object_mut()
+        .ok_or("the register is not a JSON object")?;
+    for change in changes {
+        let fields = change
+            .as_object()
+            .ok_or_else(|| format!("each change is an object: {change}"))?;
+        let Some(id) = text(change, "id") else {
+            for (key, value) in fields {
+                if key == "processes" {
+                    return Err("change the processes one by one, each with its id".into());
+                }
+                whole.insert(key.clone(), value.clone());
+            }
+            continue;
+        };
+        let processes = whole
+            .entry("processes")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or("the register has no processes list")?;
+        let at = processes.iter().position(|p| text(p, "id") == Some(id));
+        if fields.get("remove") == Some(&Value::Bool(true)) {
+            let at = at.ok_or_else(|| format!("no entry has the id {id}"))?;
+            processes.remove(at);
+            continue;
+        }
+        let Some(at) = at else {
+            if text(change, "name").is_none() {
+                return Err(format!(
+                    "no entry has the id {id}; a new entry needs all its fields"
+                ));
+            }
+            processes.push(change.clone());
+            continue;
+        };
+        let entry = processes[at]
+            .as_object_mut()
+            .ok_or("a register entry is not an object")?;
+        for (key, value) in fields {
+            if value.is_null() {
+                entry.remove(key);
+            } else {
+                entry.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The same check for a register being saved: every entry must say its kind. A register saved
 /// before the kinds existed is still read (`structure_error`), with the kind its level implies.
 pub(crate) fn new_register_error(processes: &[Value]) -> Option<String> {
     check(processes, true)
         .or_else(|| support_area_error(processes))
         .or_else(|| core_flow_error(processes))
+}
+
+/// The business objects an entry names: the core flow of the main process map, or what a
+/// detail flow takes in and gives out.
+pub(crate) fn business_objects(entry: &Value) -> Vec<&str> {
+    let ends = ["input", "output"]
+        .into_iter()
+        .filter_map(|key| text(entry, key).map(str::trim))
+        .filter(|object| !object.is_empty());
+    let handed = entry
+        .get("handovers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|handover| text(handover, "object"));
+    core_objects(entry)
+        .into_iter()
+        .chain(ends)
+        .chain(handed)
+        .collect()
 }
 
 /// The business objects of a core flow on the main process map: what starts it, what each core
@@ -410,5 +484,30 @@ mod change_tests {
             super::new_register_error(&register("grouping", json!(null))),
             None
         );
+    }
+
+    #[test]
+    fn a_register_is_corrected_entry_by_entry() {
+        use serde_json::json;
+        let mut register = json!({"language":"sv_SE","processes":[
+            {"id":"a","name":"Fel namn","kind":"flow","flowId":"x"},
+            {"id":"b","name":"Behålls"}]});
+        super::apply_changes(
+            &mut register,
+            &[
+                json!({"id":"a","name":"Köpa in varor","flowId":null}),
+                json!({"id":"c","name":"Ny post"}),
+                json!({"id":"b","remove":true}),
+                json!({"excludedFlows":[]}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            register,
+            json!({"language":"sv_SE","excludedFlows":[],"processes":[
+                {"id":"a","name":"Köpa in varor","kind":"flow"},
+                {"id":"c","name":"Ny post"}]})
+        );
+        assert!(super::apply_changes(&mut register, &[json!({"id":"z","kind":"detail"})]).is_err());
     }
 }

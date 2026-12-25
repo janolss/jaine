@@ -16,6 +16,7 @@ mod approval;
 mod coverage;
 mod decision_text;
 mod reads;
+mod redo;
 mod reviews;
 mod schema;
 use reads::{load, view};
@@ -1547,6 +1548,19 @@ impl Store {
     /// Progress, model waits and tool calls: they appear in the event log but do not change
     /// what a client's decision rests on, so they leave the revision alone (a command sent
     /// from a view a few seconds old must not conflict with every tool call).
+    /// How often a work item was refused for a handover its model lacks.
+    pub(crate) fn handover_refusals(&self, run_id: &str, item: &str) -> i64 {
+        self.tx(|tx| {
+            Ok(tx.query_row(
+                "SELECT COUNT(*) FROM events WHERE run_id=?1 AND kind='handovers.refused'
+                 AND json_extract(data, '$.item')=?2",
+                [run_id, item],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap_or_default()
+    }
+
     /// How often a work item's names were refused, and whether the rules were released for it.
     pub(crate) fn name_refusals(&self, run_id: &str, item: &str) -> (i64, bool) {
         self.tx(|tx| {
@@ -1594,6 +1608,8 @@ impl Store {
             "names.refused" => "names.refused",
             "names.accepted" => "names.accepted",
             "names.released" => "names.released",
+            "handovers.refused" => "handovers.refused",
+            "handovers.released" => "handovers.released",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
         };
         let message = clip(message, MAX_EVENT_MESSAGE);

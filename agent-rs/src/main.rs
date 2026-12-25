@@ -1879,6 +1879,10 @@ fn router_with_project_data(
             post(ims_run::routes::reasoning),
         )
         .route(
+            "/v1/ims/runs/{run_id}/phases/{phase}",
+            get(ims_run::routes::phase).post(ims_run::routes::redo),
+        )
+        .route(
             "/v1/ims/runs/{run_id}/statistics",
             get(ims_run::routes::statistics),
         )

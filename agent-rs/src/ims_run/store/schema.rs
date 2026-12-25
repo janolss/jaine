@@ -278,6 +278,12 @@ CREATE TABLE IF NOT EXISTS run_messages (
   PRIMARY KEY (run_id, seq),
   UNIQUE (run_id, idem_key)
 );
+CREATE TABLE IF NOT EXISTS redo_deletes (
+  run_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  PRIMARY KEY (run_id, model_id)
+);
 CREATE TABLE IF NOT EXISTS reservations (
   repository_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,

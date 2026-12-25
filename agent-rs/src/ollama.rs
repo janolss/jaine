@@ -514,6 +514,35 @@ impl LlmProvider for OllamaClient {
         self.timeout
     }
 
+    fn answers_by_schema(&self) -> bool {
+        true
+    }
+
+    async fn ask_structured(
+        &self,
+        messages: &[Message],
+        schema: &Value,
+        max_output: u64,
+        temperature: Option<f64>,
+    ) -> Result<Message, OllamaError> {
+        let mut request = self.request(messages, &json!([]));
+        let limit = self
+            .max_output
+            .map_or(max_output, |own| own.min(max_output));
+        request["options"] = json!({"num_predict": limit});
+        if let Some(temperature) = temperature {
+            request["options"]["temperature"] = temperature.into();
+        }
+        request["format"] = schema.clone();
+        // Reasoning makes these answers slower and no better.
+        request["think"] = false.into();
+        let sent = Instant::now();
+        let result = self.post_chat(&request).await;
+        self.chat_stats(&result, sent.elapsed()).await;
+        self.log_call(&result, None);
+        result.map(ChatResponse::into_message)
+    }
+
     async fn describe_context(&self) -> Option<ContextDescription> {
         Some(self.context_description().await)
     }

@@ -6,7 +6,7 @@
 //! tool. Sources and method texts are never replaced by summaries.
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::RunView;
 use super::agent::AgentContext;
@@ -526,6 +526,91 @@ pub(super) fn current_flow(store: &Store, view: &RunView) -> Option<super::inven
     serde_json::from_str(flow).ok()
 }
 
+/// What an entry takes in and gives out: its handovers, or else what the register itself names.
+pub(super) fn ends_of(register: &Value, entry: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let (taken, given) = super::chains::ends(register, entry["id"].as_str()?);
+    let or_named = |found: Vec<&str>, key: &str| -> Vec<String> {
+        if found.is_empty() {
+            entry[key].as_str().map(str::to_owned).into_iter().collect()
+        } else {
+            found.into_iter().map(str::to_owned).collect()
+        }
+    };
+    let ends = (or_named(taken, "input"), or_named(given, "output"));
+    (!ends.0.is_empty() || !ends.1.is_empty()).then_some(ends)
+}
+
+/// Puts the settled handovers into the call that draws or reviews an area's flow map, so that
+/// the model does not have to copy them.
+pub(super) fn draw_handovers(
+    store: &Store,
+    view: &RunView,
+    tool: &str,
+    args: &mut Map<String, Value>,
+) {
+    if !matches!(tool, "create_process_map" | "review_process_model") {
+        return;
+    }
+    let (Some(register), Ok(items)) = (register_value(store, view), store.work_items(&view.run_id))
+    else {
+        return;
+    };
+    draw_into(&register, &items, tool, args);
+}
+
+fn draw_into(
+    register: &Value,
+    items: &[super::store::WorkItem],
+    tool: &str,
+    args: &mut Map<String, Value>,
+) {
+    let reviewed = args.get("modelId").and_then(Value::as_str);
+    let area = items.iter().find(|item| {
+        item.form == "flow"
+            && match (tool, &item.model_id) {
+                ("review_process_model", Some(own)) if reviewed == Some(own) => true,
+                _ => item.status == "active",
+            }
+    });
+    // A review of another model while the area is at hand is that model's own.
+    let Some(area) = area.filter(|area| {
+        tool == "create_process_map"
+            || area.model_id.is_none()
+            || area.model_id.as_deref() == reviewed
+    }) else {
+        return;
+    };
+    let model = |id: &str| {
+        items
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.model_id.clone())
+    };
+    let Some((models, handovers)) = super::chains::drawing(register, &area.id, &model) else {
+        return;
+    };
+    if tool == "review_process_model" {
+        if reviewed.is_some_and(|reviewed| models.iter().any(|m| m == reviewed)) {
+            return;
+        }
+        args.insert("overviewKind".into(), "flow".into());
+        args.insert("layoutMode".into(), "handovers".into());
+    } else {
+        for key in [
+            "chain",
+            "layout",
+            "sideLoops",
+            "parallelTracks",
+            "lockBosToDetailScope",
+            "modelId",
+        ] {
+            args.remove(key);
+        }
+        args.insert("handovers".into(), handovers.into());
+    }
+    args.insert("detailModelIds".into(), models.into());
+}
+
 /// A register entry with the inventoried flow it is, when it is a detail flow.
 fn with_flow(store: &Store, view: &RunView, entry: &Value) -> String {
     let flow = entry["flowId"].as_str().and_then(|id| {
@@ -536,12 +621,43 @@ fn with_flow(store: &Store, view: &RunView, entry: &Value) -> String {
             .flat_map(|source| source.flows)
             .find(|flow| flow.id == id)
     });
+    let register = register_value(store, view);
+    let ends = register
+        .as_ref()
+        .and_then(|register| ends_of(register, entry))
+        .map(|(taken, given)| {
+            let quoted = |objects: &[String]| {
+                objects
+                    .iter()
+                    .map(|object| format!("\"{object}\""))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            };
+            let mut out = String::new();
+            if !taken.is_empty() {
+                out.push_str(&format!("\nThe flow takes in the business object {}.", quoted(&taken)));
+            }
+            if !given.is_empty() {
+                out.push_str(&format!("\nThe flow gives out the business object {}.", quoted(&given)));
+            }
+            out.push_str(" Name each exactly so, with a FLOW into or out of an activity: the flows before and after use the same objects, whatever the document calls them.");
+            out
+        })
+        .unwrap_or_default();
+    // An overview: the handovers are settled, and JAIne puts them into the call that draws them.
+    let chain = register
+        .and_then(|register| super::chains::line(&register, entry))
+        .map(|line| {
+            format!("\nSettled for this area: {line} For a flow map, call create_process_map with repositoryId, languageId and title only: JAIne adds the models and these handovers. Do not build the chain yourself.")
+        })
+        .unwrap_or_default();
+    let entry = format!("{entry}{ends}{chain}");
     match flow.and_then(|flow| serde_json::to_string(&flow).ok()) {
         Some(flow) if flow.contains("\"documents\":[") => format!(
             "{entry}\nInventoried flow to build: {flow}\nIts documents: write a 'Mall:' line before the activity for each support document of a step and 'Styrdokument:' for each governing one. Write nothing for instructions. JAIne links the files itself."
         ),
         Some(flow) => format!("{entry}\nInventoried flow to build: {flow}"),
-        None => entry.to_string(),
+        None => entry,
     }
 }
 
@@ -1289,5 +1405,61 @@ impl State {
                 lines.join("\n")
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod drawing_tests {
+    use super::*;
+    use crate::ims_run::store::WorkItem;
+
+    fn item(id: &str, form: &str, status: &str, model: Option<&str>) -> WorkItem {
+        WorkItem {
+            id: id.into(),
+            kind: "L1".into(),
+            name: id.into(),
+            parent: None,
+            band: None,
+            form: form.into(),
+            status: status.into(),
+            model_id: model.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn the_settled_handovers_go_into_the_drawing_and_its_review() {
+        let flow = |id: &str| serde_json::json!({"id": id, "parent": "area", "kind": "detail", "flowId": id});
+        let register = serde_json::json!({"processes": [
+            {"id": "area", "kind": "flow",
+             "handovers": [{"from": "a", "to": "b", "object": "Order"}]},
+            flow("a"), flow("b"), flow("c"),
+        ]});
+        let mut items = vec![
+            item("a", "detail", "done", Some("m-a")),
+            item("b", "detail", "done", Some("m-b")),
+            item("c", "detail", "done", Some("m-c")),
+            item("area", "flow", "active", None),
+        ];
+        let mut args = Map::new();
+        args.insert("chain".into(), serde_json::json!([]));
+        draw_into(&register, &items, "create_process_map", &mut args);
+        assert!(!args.contains_key("chain"));
+        assert_eq!(
+            args["detailModelIds"],
+            serde_json::json!(["m-a", "m-b", "m-c"])
+        );
+        assert_eq!(args["handovers"][0]["toDetailModelId"], "m-b");
+
+        let review = |items: &[WorkItem], model: &str| {
+            let mut args = Map::new();
+            args.insert("modelId".into(), model.into());
+            draw_into(&register, items, "review_process_model", &mut args);
+            args
+        };
+        assert_eq!(review(&items, "m-area")["layoutMode"], "handovers");
+        // A review of one of its flows is left as the model asked for it.
+        assert!(!review(&items, "m-a").contains_key("layoutMode"));
+        items[3] = item("area", "flow", "done", Some("m-area"));
+        assert_eq!(review(&items, "m-area")["overviewKind"], "flow");
     }
 }

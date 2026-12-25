@@ -3692,6 +3692,9 @@ pub(crate) mod agent_loop {
         pub(crate) efforts: Mutex<Vec<Option<String>>>,
         /// The models the run moved to, in order.
         pub(crate) models: Mutex<Vec<String>>,
+        /// The answers to the questions about one area at a time, and what was asked.
+        pub(crate) briefs: Mutex<VecDeque<&'static str>>,
+        pub(crate) asked: Mutex<Vec<String>>,
         /// Done during the first request, as the user would between two rounds.
         pub(crate) during_first: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -3702,6 +3705,8 @@ pub(crate) mod agent_loop {
                 script: Mutex::new(rounds.into()),
                 seen: Mutex::new(vec![]),
                 requests: Mutex::new(vec![]),
+                briefs: Mutex::default(),
+                asked: Mutex::default(),
                 schemas: Mutex::new(vec![]),
                 efforts: Mutex::new(vec![]),
                 models: Mutex::new(vec![]),
@@ -3711,6 +3716,37 @@ pub(crate) mod agent_loop {
     }
 
     impl LlmProvider for Provider {
+        fn answers_by_schema(&self) -> bool {
+            !self.briefs.lock().unwrap().is_empty()
+        }
+
+        /// The next scripted answer, with every {name} replaced by the short id the question
+        /// lists that flow under.
+        async fn ask_structured(
+            &self,
+            messages: &[Message],
+            _schema: &Value,
+            _max_output: u64,
+            _temperature: Option<f64>,
+        ) -> Result<Message, Self::Error> {
+            let question = &messages[0].content;
+            self.asked.lock().unwrap().push(question.clone());
+            let mut answer = self
+                .briefs
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or("-")
+                .to_owned();
+            for line in question.lines() {
+                if let Some((id, name)) = line.strip_prefix("### ").and_then(|l| l.split_once(": "))
+                {
+                    answer = answer.replace(&format!("{{{name}}}"), id);
+                }
+            }
+            Ok(Message::new("assistant", answer))
+        }
+
         type Error = Scripted404;
         async fn reasoning_metadata(&self, _: &str) -> Value {
             json!({"supportedReasoningEfforts":["minimal","low","medium","high"]})
@@ -4229,6 +4265,165 @@ pub(crate) mod agent_loop {
                 ("v-s-Lösning", "v-P2"),
                 ("v-P2", "v-s-Tjänst"),
             ]
+        );
+    }
+
+    /// A proposal with one name in English, and name rules that only refuse that one.
+    fn proposal_server(tool: &str, args: &Value) -> Value {
+        match tool {
+            "propose_model_from_text" => json!({
+                "proposalId": super::MODEL_B, "title": "Sälja varor",
+                "chain": [{"kind": "activity", "title": "Sales"}],
+            }),
+            "check_titles" => {
+                let english = args["titles"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|title| title["title"] == "Sales");
+                if english {
+                    json!({"issues": [{"title": "Sales", "objectType": "activity", "rule": "title-language", "hint": "Skriv på svenska."}]})
+                } else {
+                    json!({"issues": []})
+                }
+            }
+            _ => json!({"data": {}}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_name_is_corrected_on_apply_without_proposing_again() {
+        let (store, run, epoch) = super::build_items("proposal-renames");
+        store
+            .tx(|tx| {
+                tx.execute("DELETE FROM run_languages WHERE run_id=?1", [&run])?;
+                tx.execute(
+                    "INSERT INTO run_languages (run_id, languages) VALUES (?1, '[\"sv_SE\"]')",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let backend = Mock::new(Mode::Answer(proposal_server));
+        let apply = |renames: Value| {
+            (
+                "apply_model_proposal",
+                json!({"proposalId": super::MODEL_B, "modelId": super::MODEL_A, "renames": renames}),
+            )
+        };
+        let provider = Provider::new(vec![
+            vec![("propose_model_from_text", json!({"text": "Sales"}))],
+            vec![apply(json!({}))],
+            vec![apply(json!({"Sales": "Sälja en vara"}))],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue: Value = ["propose_model_from_text", "apply_model_proposal"]
+            .iter()
+            .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {"properties": {"repositoryId": {}}}}}))
+            .collect::<Vec<_>>()
+            .into();
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let calls = backend.calls.lock().unwrap();
+        let applied: Vec<&Value> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "apply_model_proposal")
+            .map(|(_, args)| args)
+            .collect();
+        // The first is refused for the name; the renamed one reaches modelM8.
+        assert_eq!(applied.len(), 1, "{calls:?}");
+        assert_eq!(applied[0]["renames"]["Sales"], "Sälja en vara");
+    }
+
+    #[tokio::test]
+    async fn what_each_area_hands_over_is_written_into_the_register() {
+        let (store, run, epoch) = super::build_items("linked-areas");
+        let register = json!({"processes": [
+            {"id": "area", "name": "Drifta", "level": "L1", "kind": "grouping"},
+            {"id": "a", "name": "Hantera incidenter", "level": "L2", "kind": "detail", "parent": "area", "flowId": "f-a"},
+            {"id": "b", "name": "Hantera problem", "level": "L2", "kind": "detail", "parent": "area", "flowId": "f-b"},
+        ]});
+        let saved = store
+            .save_artifact(
+                &run,
+                epoch,
+                "register",
+                "register",
+                &register.to_string(),
+                &json!([]),
+            )
+            .unwrap();
+        let provider = Provider::new(vec![]);
+        // Five answers about the chain, one of them cut off and one the other way round, and
+        // then the name of what is handed over.
+        let chain = "{\"chains\":[[\"{f-a}\",\"{f-b}\"]]}";
+        provider.briefs.lock().unwrap().extend([
+            chain,
+            "",
+            chain,
+            "{\"chains\":[[\"{f-b}\",\"{f-a}\"]]}",
+            chain,
+            "{\"k1\":\"incident\"}",
+        ]);
+        for id in ["f-a", "f-b"] {
+            let flow = json!({"id": id, "name": id, "start": "s", "end": "e", "steps": ["a"]});
+            store
+                .save_inventory(
+                    &run,
+                    &crate::ims_run::inventory::Inventoried {
+                        source_id: id.into(),
+                        name: id.into(),
+                        flows: vec![serde_json::from_value(flow).unwrap()],
+                        no_flows: String::new(),
+                    },
+                )
+                .unwrap();
+        }
+        let backend = Mock::new(Mode::Answer(proposal_server));
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        let drive = Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        };
+        let linked = crate::ims_run::agent::link_areas(&drive, &saved.artifact_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, content, _) = store.artifact(&run, &linked).unwrap().unwrap();
+        let register: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(register["processes"][0]["kind"], "flow");
+        assert_eq!(
+            register["processes"][0]["handovers"][0]["object"],
+            "Incident"
+        );
+        assert_eq!(provider.asked.lock().unwrap().len(), 6);
+        // An area that has its answer is not asked about again.
+        assert_eq!(
+            crate::ims_run::agent::link_areas(&drive, &linked).await,
+            Ok(None)
         );
     }
 
@@ -8904,4 +9099,88 @@ async fn a_name_that_breaks_the_rules_is_not_written() {
             .len(),
         0
     );
+}
+
+fn created_in_2c8(store: &Store, run: &str, epoch: i64, model: &str, title: &str) {
+    let intent = store::OpIntent {
+        tool: "create_process_model".into(),
+        class: ToolClass::Create,
+        repository_id: REPO.into(),
+        target: None,
+        args_digest: title.into(),
+        summary: title.into(),
+        args: json!({"title": title}),
+    };
+    let op = store.begin_operation(run, epoch, &intent).unwrap();
+    store
+        .finish_operation(
+            run,
+            &op,
+            store::OpResult::Succeeded,
+            json!({"createdModelId": model}),
+        )
+        .unwrap();
+}
+
+#[test]
+fn running_the_build_again_keeps_the_pilot_and_removes_what_was_built_after_it() {
+    let (store, run, epoch) = build_items("redo-build");
+    created_in_2c8(&store, &run, epoch, MODEL_B, "Beta");
+    assert!(
+        store.redo(&run, "build").is_err(),
+        "a working run is stopped first"
+    );
+    store.block(&run, epoch, "stopp", json!({})).unwrap();
+    let record = store.phase_record(&run, "build").unwrap();
+    assert!(record.blocked.is_none(), "{:?}", record.blocked);
+    assert!(record.models.iter().any(|(id, _)| id == MODEL_B));
+    store.redo(&run, "build").unwrap();
+    let view = store.view(&run).unwrap().unwrap();
+    assert_eq!(view.state, RunState::Queued);
+    assert!(view.mandate.is_some());
+    assert!(store.work_items(&run).unwrap().is_empty());
+    assert!(
+        store
+            .pending_deletes(&run)
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == MODEL_B)
+    );
+    let phases = view.phases.iter().map(|p| p.status.as_str());
+    assert_eq!(
+        phases.collect::<Vec<_>>(),
+        ["done", "done", "current", "waiting"]
+    );
+    store.deleted(&run, MODEL_B).unwrap();
+    assert!(store.pending_deletes(&run).unwrap().is_empty());
+}
+
+#[test]
+fn running_the_pilot_again_keeps_the_preparation_and_grants_the_pilot_anew() {
+    let (store, run, epoch) = approved_pilot("redo-pilot");
+    store.block(&run, epoch, "stopp", json!({})).unwrap();
+    let shown = store.phase_record(&run, "preparation").unwrap();
+    assert!(!shown.decisions.is_empty() && shown.new_run);
+    store.redo(&run, "pilot_review").unwrap();
+    let view = store.view(&run).unwrap().unwrap();
+    assert_eq!(view.state, RunState::Queued);
+    assert!(pilot_mandate(&store, &run).is_some());
+    assert!(store.pending_deletes(&run).unwrap().is_empty());
+}
+
+#[test]
+fn running_the_first_step_again_starts_a_new_run_and_leaves_the_old_one() {
+    let (store, run, epoch) = approved_pilot("redo-start");
+    store.block(&run, epoch, "stopp", json!({})).unwrap();
+    let before = store.view(&run).unwrap().unwrap();
+    let fresh = store
+        .redo_from_start(&run, Some("Nytt försök"), false)
+        .unwrap();
+    assert_ne!(fresh, run);
+    let view = store.view(&fresh).unwrap().unwrap();
+    assert_eq!(view.state, RunState::Queued);
+    assert_eq!(view.source_manifest_id, before.source_manifest_id);
+    assert!(view.pending_decision.is_none() && view.repository_id.is_none());
+    assert_eq!(store.view(&run).unwrap().unwrap().state, before.state);
+    assert!(store.pending_deletes(&run).unwrap().is_empty());
 }
