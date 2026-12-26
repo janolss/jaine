@@ -153,3 +153,35 @@ effort a provider actually used. Durations are milliseconds across observed
 events, with tools timed by matching starts and completions. A decision wait
 ends on approval or a request for changes. These intervals may overlap.
 Missing separate structured-call and manual-intervention counts are null.
+
+## Structured proposals v1 (internal interface)
+
+The existing plan and legacy artifact readers are unchanged. The structured
+path is staged for the later generation and publication steps. Its contract
+and shared test cases are in `tests/fixtures/ims_run/ims-v1.*.json`.
+
+* Call `Store::save_proposal` with the run's data root and current worker epoch.
+  The first revision is 1. The source hash is SHA-256 of the extracted UTF-8
+  snapshot. Character offsets count Unicode scalar values in a half-open range.
+  Every quote must match both the manifest and the indicated range.
+* Read `active_proposal` after restart. The result and immutable artifact are
+  read together. Send the original JSON to modelM8 again, without a session ID.
+  Use `proposal::correct` against the observed revision and save the result.
+  On conflict re-read before attempting a new edit. The store retains previous
+  versions under `ims-v1/<process>` for `artifact_version`.
+* Fetch current fingerprints with `ims_result` before computing derived results.
+  Pass the original input map and previous result version (0 for a new node)
+  to `save_result`. Stale inputs, cycles and obsolete workers are rejected.
+  Only use results with `current=true`. Each result records its own dependencies.
+  The caller must supply all inputs that affected the result.
+* Use `activities/<process>/<id>` for activity reviews, `objects/<process>/<id>`
+  for catalog and handover inputs, and `ims-v1/<process>` for complete proposals.
+  Link receiver reviews to handovers. Link models to their proposal, catalog
+  and applicable handovers, layout to model, L1 to its children, L0 to L1
+  and delivery to the verified outputs. Bind decisions to reviewed results.
+  Store local `catalog/<id>` separately from `binding/<repository>/<id>`.
+  A saved binding or decision never authorizes an external update. Check live
+  state and use the run write gate before publishing.
+
+Run `cargo test --locked --bin jaine-agent proposal` for contract, persistence,
+race, rollback and frozen-source tests. The integration test uses localhost.

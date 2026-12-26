@@ -199,6 +199,19 @@ CREATE TABLE IF NOT EXISTS artifacts (
   at INTEGER NOT NULL,
   UNIQUE (run_id, name, version)
 );
+-- Structured proposals are immutable artifacts. A result points to its exact
+-- inputs. Superseding a result never removes its previous evidence or decision.
+CREATE TABLE IF NOT EXISTS ims_results (
+ run_id TEXT NOT NULL, node TEXT NOT NULL, version INTEGER NOT NULL,
+ fingerprint TEXT NOT NULL, payload TEXT NOT NULL, inputs TEXT NOT NULL,
+ current INTEGER NOT NULL, PRIMARY KEY(run_id,node,version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ims_current ON ims_results(run_id,node) WHERE current=1;
+CREATE TABLE IF NOT EXISTS ims_links (
+ run_id TEXT NOT NULL, parent TEXT NOT NULL, child TEXT NOT NULL,
+ PRIMARY KEY(run_id,parent,child)
+);
+CREATE INDEX IF NOT EXISTS ims_child ON ims_links(run_id,child);
 CREATE TABLE IF NOT EXISTS models (
   run_id TEXT NOT NULL,
   model_id TEXT NOT NULL,

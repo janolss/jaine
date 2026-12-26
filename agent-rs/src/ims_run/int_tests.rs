@@ -464,3 +464,61 @@ async fn live_prepare_phase_with_ollama_and_modelm8() {
     }
     process.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn structured_proposal_checks_the_frozen_source_text() {
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("ims-proposal-{}", Uuid::new_v4()));
+    let data = root.join("Data");
+    let folder = root.join("documents");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut p = super::proposal::cases()["valid"].clone();
+    let quote = p["sources"][0]["quote"].as_str().unwrap().to_owned();
+    std::fs::write(folder.join("policy.txt"), format!("Hej! {quote}")).unwrap();
+    let router = crate::router_with_project_data(
+        crate::integration_tests::test_config("http://127.0.0.1:1", 5000, true, 1),
+        Some(data.clone()),
+    );
+    let server = crate::integration_tests::serve(router).await;
+    let project: Value = reqwest::Client::new()
+        .post(format!("{}/v1/projects", server.url))
+        .bearer_auth("test-token")
+        .json(&json!({"name":"IMS"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let manifest = crate::simple_web::ims_sources::create_manifest(
+        &data,
+        Uuid::parse_str(id).unwrap(),
+        "Test".into(),
+        folder.to_str().unwrap(),
+    )
+    .unwrap();
+    let source = &manifest.sources[0];
+    let db = super::store::Store::open_memory();
+    let agent = super::AgentChoice {
+        provider: "ollama".into(),
+        model: "test".into(),
+        reasoning_effort: None,
+        reasoning_by_phase: Default::default(),
+    };
+    let (view, _) = db
+        .create_run(id, "test", &manifest.manifest_id.to_string(), "i1", &agent)
+        .unwrap();
+    let run = &view.run_id;
+    let epoch = db.claim(run).unwrap();
+    p["sources"][0]["sourceId"] = source.source_id.to_string().into();
+    p["sources"][0]["textVersion"] = source.sha256.clone().unwrap().into();
+    // A real matching hash alone does not establish that the quoted range is correct.
+    assert!(db.save_proposal(&data, run, epoch, &p).is_err());
+    p["sources"][0]["startChar"] = 5.into();
+    p["sources"][0]["endChar"] = (5 + quote.chars().count()).into();
+    db.save_proposal(&data, run, epoch, &p).unwrap();
+    assert_eq!(db.active_proposal(run, "p1").unwrap().unwrap().1, p);
+    std::fs::remove_dir_all(root).unwrap();
+}

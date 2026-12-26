@@ -15,6 +15,7 @@ use super::*;
 mod approval;
 mod coverage;
 mod decision_text;
+pub(crate) mod proposals;
 mod reads;
 mod redo;
 pub(crate) use redo::UNRESOLVED;
@@ -1915,7 +1916,12 @@ impl Store {
         content: &str,
         source_refs: &Value,
     ) -> Result<ArtifactRef, StoreError> {
-        if name.trim().is_empty() || name.len() > 200 || kind.trim().is_empty() || kind.len() > 64 {
+        if name.starts_with("ims-v1/")
+            || name.trim().is_empty()
+            || name.len() > 200
+            || kind.trim().is_empty()
+            || kind.len() > 64
+        {
             return Err(StoreError::Invalid("invalid artifact name or kind".into()));
         }
         if content.len() > MAX_ARTIFACT_BYTES {

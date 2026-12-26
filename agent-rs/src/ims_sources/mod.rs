@@ -182,7 +182,11 @@ pub(crate) fn load_manifest(
     Ok(manifest)
 }
 
-fn source_text(data: &Path, manifest: &Manifest, source_id: Uuid) -> Result<String, String> {
+pub(crate) fn source_text(
+    data: &Path,
+    manifest: &Manifest,
+    source_id: Uuid,
+) -> Result<String, String> {
     let source = manifest
         .sources
         .iter()
