@@ -23,6 +23,7 @@ mod int_tests;
 mod inventory;
 mod languages;
 mod names;
+mod proposal;
 mod provision;
 mod register;
 pub(crate) mod routes;

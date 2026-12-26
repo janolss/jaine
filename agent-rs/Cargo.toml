@@ -33,6 +33,7 @@ quick-xml = "0.42"
 calamine = "0.40"
 lopdf = "0.48"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+jsonschema = { version = "0.67.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

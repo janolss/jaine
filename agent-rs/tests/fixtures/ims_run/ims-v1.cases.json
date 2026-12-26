@@ -1,0 +1,291 @@
+{
+  "valid": {
+    "schemaVersion": 1,
+    "processId": "p1",
+    "revision": 1,
+    "title": "Registrera ärende",
+    "language": "sv_SE",
+    "sources": [
+      {
+        "id": "s1",
+        "sourceId": "11111111-1111-4111-8111-111111111111",
+        "textVersion": "85fd264059f6d77cf9c15d1f453b372d5bcbece3c110e1e4983436928f7224f8",
+        "section": "Registrering",
+        "startChar": 0,
+        "endChar": 65,
+        "quote": "📋 Anmälan ska registreras inom två arbetsdagar efter mottagandet."
+      }
+    ],
+    "activities": [
+      {
+        "id": "a1",
+        "title": "Registrera anmälan",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "a2",
+        "title": "Registrera anmälan",
+        "evidence": [
+          "s1"
+        ]
+      }
+    ],
+    "objects": [
+      {
+        "id": "b1",
+        "type": "businessObject",
+        "title": "Anmälan",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "b2",
+        "type": "businessObject",
+        "title": "Registrerat ärende",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "r1",
+        "type": "role",
+        "title": "Handläggare",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "app1",
+        "type": "application",
+        "title": "Ärendeportalen",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "d1",
+        "type": "core_document",
+        "title": "Registreringsföreskrift",
+        "evidence": [
+          "s1"
+        ],
+        "documentRef": "ref1",
+        "catalogId": "policy"
+      },
+      {
+        "id": "d2",
+        "type": "core_document",
+        "title": "Lathund för registrering",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "k1",
+        "type": "requirement",
+        "title": "Registrera inom två arbetsdagar",
+        "statement": "Anmälan ska registreras inom två arbetsdagar efter mottagandet.",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "b3",
+        "type": "businessObject",
+        "title": "Ofullständig anmälan",
+        "evidence": [
+          "s1"
+        ]
+      }
+    ],
+    "relations": [
+      {
+        "id": "e1",
+        "from": "b1",
+        "to": "g1",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e2",
+        "from": "a1",
+        "to": "b2",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e3",
+        "from": "r1",
+        "to": "a1",
+        "type": "RACI_RESPONSIBLE",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e4",
+        "from": "app1",
+        "to": "a1",
+        "type": "IS_USED_BY",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e5",
+        "from": "k1",
+        "to": "a1",
+        "type": "CONTROLS",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e6",
+        "from": "d1",
+        "to": "a1",
+        "type": "CONTROLS",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e7",
+        "from": "d2",
+        "to": "a1",
+        "type": "IS_USED_BY",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e8",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ],
+        "to": "a1",
+        "from": "g1",
+        "condition": "Ja"
+      },
+      {
+        "id": "e9",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ],
+        "to": "a2",
+        "from": "g1",
+        "condition": "Nej"
+      },
+      {
+        "id": "e10",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ],
+        "to": "b3",
+        "from": "a2"
+      },
+      {
+        "id": "e11",
+        "type": "IS_USED_BY",
+        "evidence": [
+          "s1"
+        ],
+        "to": "a2",
+        "from": "d1"
+      }
+    ],
+    "openQuestions": [],
+    "scope": "Anmälningar",
+    "titles": {
+      "sv_SE": "Registrera ärende",
+      "en_GB": "Register notification"
+    },
+    "gateways": [
+      {
+        "id": "g1",
+        "title": "Fullständig?",
+        "type": "or",
+        "evidence": [
+          "s1"
+        ]
+      }
+    ]
+  },
+  "invalid": [
+    [
+      "schemaVersion",
+      2,
+      "unknown-version"
+    ],
+    [
+      "objects/0/type",
+      "unknown",
+      "unknown-type"
+    ],
+    [
+      "activities/1/id",
+      "a1",
+      "duplicate-id"
+    ],
+    [
+      "relations/2/from",
+      "x",
+      "unknown-reference"
+    ],
+    [
+      "objects/0/evidence/0",
+      "x",
+      "unknown-reference"
+    ],
+    [
+      "relations/4/type",
+      "IS_USED_BY",
+      "wrong-relation"
+    ],
+    [
+      "relations/4/type",
+      "BROKEN",
+      "wrong-relation"
+    ],
+    [
+      "relations/4",
+      {
+        "id": "e5",
+        "from": "a1",
+        "to": "k1",
+        "type": "CONTROLS",
+        "evidence": [
+          "s1"
+        ]
+      },
+      "reversed"
+    ],
+    [
+      "sources/0/endChar",
+      1,
+      "invalid-range"
+    ],
+    [
+      "openQuestions",
+      [
+        {
+          "id": "q",
+          "target": "unknown",
+          "field": "title",
+          "question": "Vilken?"
+        }
+      ],
+      "unknown-reference"
+    ]
+  ]
+}
