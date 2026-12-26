@@ -799,6 +799,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     }
     let phase = Phase::of(store, &view);
     let mut own = run_tool_definitions();
+    if mode != Mode::Reconcile && store.detail_enabled(run_id).unwrap_or(false) {
+        own.push(super::detail::tool());
+    }
     if ctx.sources.is_empty() || view.instruction_version != "ims-plan-v3" {
         own.retain(|t| t["function"]["name"] != "ims_source_coverage");
     }
@@ -4124,6 +4127,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
     if matches!(
         name,
         "ims_save_artifact"
+            | "ims_generate_detail"
             | "ims_record_plan_item"
             | "ims_request_decision"
             | "ims_record_model"
@@ -4141,6 +4145,22 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .report_step(run_id, epoch, need("step")?)
                 .map_err(err)?;
             Ok(json!({"ok": true}).to_string())
+        }
+        "ims_generate_detail" if mode != Mode::Reconcile => {
+            let process = need("processId")?;
+            let base = args
+                .get("baseRevision")
+                .and_then(Value::as_i64)
+                .ok_or("baseRevision required")?;
+            let refs: Vec<String> = serde_json::from_value(
+                args.get("additionalSourceIds")
+                    .cloned()
+                    .unwrap_or(json!([])),
+            )
+            .map_err(|_| "invalid source list")?;
+            super::detail::generate(d.job, d.provider, process, base, &refs)
+                .await
+                .map(|result| result.to_string())
         }
         "ims_save_artifact" => {
             let refs = args.get("sourceRefs").cloned().unwrap_or(json!([]));

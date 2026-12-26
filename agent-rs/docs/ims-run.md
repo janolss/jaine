@@ -205,3 +205,43 @@ time, so do not sum these durations to estimate elapsed time.
 Run `cargo test --locked --bin jaine-agent structured::tests` for HTTP capture.
 For a local comparison set JAINE_IMS_TEST_MODEL to an Ollama tag supporting
 low and medium and run `cargo test --locked --bin jaine-agent live_effort_comparison -- --ignored --nocapture`.
+
+## Structured detail trial (K05)
+
+Set `"structuredDetails": true` in a **new** Ollama run's authenticated
+`POST /v1/ims/runs` request. The default is false. Selection is durable and
+part of the create key check. Existing runs keep their original tools.
+No new web control is required for this API trial.
+
+After inventory coverage and the preliminary register have been recorded,
+the agent can call the local tool `ims_generate_detail` with
+`{"processId":"p1","baseRevision":0,"additionalSourceIds":[]}`.
+Use the detail register ID, not its flow ID. Provide up to six additional
+inventoried source IDs for relevant role tables, application lists or policies.
+The first revision is 1. Read the resulting `ims-v1/p1` with `ims_read_artifact`.
+For regeneration supply the current revision. A stale base is rejected.
+The generator receives no MCP tools. The normal publication path is unchanged.
+
+K05 ranks passages from the frozen source text using the inventoried section,
+steps and process name. Table rows retain distinct offsets. PDF windows can
+span broken lines. Only passage IDs supplied in the current request can be
+cited. The server supplies offsets, quotes, hashes, process ID, revision,
+object types and arrow directions. One supplemental lookup may add text
+to answer open questions. Repeated content errors can use one higher effort
+if available. An unresolved claim can remain a question. Passing this check
+proves local structure and provenance, not semantic correctness.
+
+### Test commands
+
+Run `cargo test --locked --bin jaine-agent detail` for local tests. For live
+tests set JAINE_IMS_TEST_MODEL to the exact Ollama model tag.
+Run `cargo test --locked --bin jaine-agent live_detail_example -- --ignored --nocapture`
+for the synthetic example. For a registered development sample set JAINE_IMS_DATA
+to the data root, JAINE_IMS_RUN to its full run ID and JAINE_IMS_PROCESS to a
+single detail ID. Run `cargo test --locked --bin jaine-agent live_detail_replay -- --ignored --nocapture`.
+The replay attaches the sample database read-only, copies the inventory and
+register into memory and reads the frozen source files. It sends selected
+excerpts to local Ollama. Only counts and timings are printed for this replay.
+For a separate replay experiment JAINE_IMS_TEST_DESIGN overrides the design
+level in the in-memory copy only. Omit it for an unchanged replay. When
+measuring time, run one local inference at a time to avoid including queue time.

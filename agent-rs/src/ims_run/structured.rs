@@ -27,8 +27,7 @@ pub(super) fn supported<'a>(configured: Option<&'a str>, meta: &'a Value) -> Opt
         return configured;
     };
     let valid = |s: &&str| levels.iter().any(|v| v == *s);
-    configured?;
-    configured
+    Some(configured?)
         .filter(valid)
         .or_else(|| meta["defaultReasoningEffort"].as_str().filter(valid))
 }
@@ -47,12 +46,19 @@ impl<P: LlmProvider> Questions<'_, P> {
         let Some(level) = super::agent::next_effort(base, metadata) else {
             return Ok(None);
         };
-        let reserved=self.job.store.tx(|tx|{
-            let count=tx.execute("INSERT OR IGNORE INTO ims_effort_retry(run_id,process,revision,code)
-                SELECT run_id,?2,?3,?4 FROM runs WHERE run_id=?1 AND worker_epoch=?5 AND state='running'",
-                rusqlite::params![self.job.run_id,process,revision,code,self.job.epoch])?;
-            Ok(count==1)
-        }).map_err(|e|e.to_string())?;
+        let reserved = self
+            .job
+            .store
+            .tx(|tx| {
+                let count = tx.execute(
+                    "INSERT OR IGNORE INTO ims_effort_retry(run_id,process,revision,code)
+                 SELECT run_id,?2,?3,?4 FROM runs
+                 WHERE run_id=?1 AND worker_epoch=?5 AND state='running'",
+                    rusqlite::params![self.job.run_id, process, revision, code, self.job.epoch],
+                )?;
+                Ok(count == 1)
+            })
+            .map_err(|e| e.to_string())?;
         Ok(reserved.then_some(level))
     }
     pub async fn ask(&self, r: Request<'_>) -> Result<Message, String> {
@@ -72,13 +78,22 @@ impl<P: LlmProvider> Questions<'_, P> {
             r.effort,
         );
         let result = tokio::select! {
-        biased;
-        ()=job.cancel.cancelled()=>Err(("cancelled",None)),
-        reply=tokio::time::timeout(r.timeout,call)=> match reply{
-        Err(_)=>Err(("timedOut",None)),
-        Ok(Err(e))=>Err(("providerError",Some(format!("{:?}",e.kind())))),
-        Ok(Ok(reply))=>Ok(reply),
-        }};
+            biased;
+            () = job.cancel.cancelled() => Err(("cancelled", None)),
+            reply = tokio::time::timeout(r.timeout, call) => match reply {
+                Err(_) => Err(("timedOut", None)),
+                Ok(Err(e)) => {
+                    let kind = e.kind();
+                    let outcome = if kind == crate::provider::ProviderErrorKind::Timeout {
+                        "timedOut"
+                    } else {
+                        "providerError"
+                    };
+                    Err((outcome, Some(format!("{kind:?}"))))
+                }
+                Ok(Ok(reply)) => Ok(reply),
+            }
+        };
         let usage = result.as_ref().ok().and_then(|(_, u)| u.as_ref());
         let truncated = result.as_ref().is_ok_and(|(m, _)| m.cut_off);
         let (outcome, error) = result
@@ -91,12 +106,15 @@ impl<P: LlmProvider> Questions<'_, P> {
             "wrapup" => "build",
             role => role,
         };
-        let data = json!({"requestId":uuid::Uuid::new_v4(),"task":r.task,"attempt":r.attempt,
- "model":self.agent.model,"provider":self.agent.provider,"scope":r.scope,
- "context":{"phase":phase,"reasoningRole":self.role,"configuredEffort":self.agent.effort_for(self.role)},
- "requestedEffort":r.effort,"reportedEffort":usage.and_then(|u|u.reported_effort.as_deref()),
- "measured":{"wallMs":start.elapsed().as_millis() as u64},"providerReported":usage,
- "outputTruncated":truncated,"outcome":outcome,"errorKind":error});
+        let data = json!({
+            "requestId":uuid::Uuid::new_v4(),"task":r.task,"attempt":r.attempt,
+            "model":self.agent.model,"provider":self.agent.provider,"scope":r.scope,
+            "context":{"phase":phase,"reasoningRole":self.role,
+                "configuredEffort":self.agent.effort_for(self.role)},
+            "requestedEffort":r.effort,"reportedEffort":usage.and_then(|u|u.reported_effort.as_deref()),
+            "measured":{"wallMs":start.elapsed().as_millis() as u64},"providerReported":usage,
+            "outputTruncated":truncated,"outcome":outcome,"errorKind":error
+        });
         job.store
             .activity(
                 &job.run_id,

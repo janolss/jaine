@@ -135,6 +135,8 @@ async fn visible_run(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
+    #[serde(default)]
+    structured_details: bool,
     new_repository_name: Option<String>,
     project_id: String,
     idempotency_key: String,
@@ -225,6 +227,12 @@ pub(crate) async fn create(
             json!({"error": "Unknown IMS instruction version"}),
         );
     }
+    if body.structured_details && body.provider != "ollama" {
+        return respond(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"structuredDetails requires schema support from Ollama"}),
+        );
+    }
     let created = tokio::task::spawn_blocking(move || {
         let agent = super::AgentChoice {
             provider: body.provider,
@@ -232,13 +240,14 @@ pub(crate) async fn create(
             reasoning_effort: body.reasoning_effort,
             reasoning_by_phase: body.reasoning_by_phase,
         };
-        store.create_run_with_target(
+        store.create_configured(
             &body.project_id,
             &body.idempotency_key,
             &body.source_manifest_id,
             &instruction,
             &agent,
             body.new_repository_name.as_deref(),
+            body.structured_details,
         )
     })
     .await;

@@ -201,6 +201,9 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 -- Structured proposals are immutable artifacts. A result points to its exact
 -- inputs. Superseding a result never removes its previous evidence or decision.
+CREATE TABLE IF NOT EXISTS ims_detail_runs (
+ run_id TEXT PRIMARY KEY, version INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ims_effort_retry (
  run_id TEXT NOT NULL, process TEXT NOT NULL, revision INTEGER NOT NULL, code TEXT NOT NULL,
  PRIMARY KEY(run_id,process,revision,code)

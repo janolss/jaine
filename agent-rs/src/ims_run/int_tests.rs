@@ -522,3 +522,218 @@ async fn structured_proposal_checks_the_frozen_source_text() {
     assert_eq!(db.active_proposal(run, "p1").unwrap().unwrap().1, p);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process() {
+    use super::{
+        detail,
+        engine::{Cancel, Mode as JobMode},
+        inventory,
+        store::Store,
+    };
+    use axum::{Json, Router, routing::post};
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("ims-replay-{}", Uuid::new_v4()));
+    let data = root.join("Data");
+    let folder = root.join("source");
+    std::fs::create_dir_all(&folder).unwrap();
+    let sentence =
+        "Handläggaren registrerar anmälan i Ärendeportalen inom två arbetsdagar efter mottagandet.";
+    std::fs::write(folder.join("policy.txt"),format!("{sentence}\nFölj registreringsföreskriften. Vid behov finns en lathund för registrering.")).unwrap();
+    let router = crate::router_with_project_data(
+        crate::integration_tests::test_config("http://127.0.0.1:1", 5000, true, 1),
+        Some(data.clone()),
+    );
+    let server = crate::integration_tests::serve(router).await;
+    let project: Value = reqwest::Client::new()
+        .post(format!("{}/v1/projects", server.url))
+        .bearer_auth("test-token")
+        .json(&json!({"name":"IMS"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let manifest = crate::simple_web::ims_sources::create_manifest(
+        &data,
+        Uuid::parse_str(id).unwrap(),
+        "Test".into(),
+        folder.to_str().unwrap(),
+    )
+    .unwrap();
+    let source = &manifest.sources[0];
+    let sid = source.source_id.to_string();
+    let store = Arc::new(Store::open_memory());
+    let agent = super::AgentChoice {
+        provider: "ollama".into(),
+        model: "test-model".into(),
+        reasoning_effort: Some("low".into()),
+        reasoning_by_phase: Default::default(),
+    };
+    let create = |key, enabled| {
+        store.create_configured(
+            id,
+            key,
+            &manifest.manifest_id.to_string(),
+            "ims-plan-v3",
+            &agent,
+            None,
+            enabled,
+        )
+    };
+    let (legacy, _) = create("v3", false).unwrap();
+    assert!(!store.detail_enabled(&legacy.run_id).unwrap());
+    assert!(create("v3", true).is_err());
+    let (view, _) = create("trial", true).unwrap();
+    let run = view.run_id;
+    let epoch = store.claim(&run).unwrap();
+    store
+        .remember_manifest(
+            &run,
+            epoch,
+            &[inventory::SourceEntry {
+                source_id: sid.clone(),
+                name: source.name.clone(),
+                status: "readable".into(),
+                chars: source.chars,
+            }],
+        )
+        .unwrap();
+    let job = Job {
+        data,
+        store: store.clone(),
+        epoch,
+        run_id: run.clone(),
+        mode: JobMode::Fresh,
+        cancel: Arc::new(Cancel::default()),
+    };
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let route = post(move |Json(body): Json<Value>| {
+        let log = log.clone();
+        async move {
+            let mut calls = log.lock().unwrap();
+            calls.push(body);
+            let statement = if calls.len() < 3 {
+                "Invented deadline"
+            } else {
+                sentence
+            };
+            let reply = json!({"activities":[{"id":"a1","title":"Registrera anmälan","evidence":["s0"]}],
+ "gateways":[],"questions":[],"facts":[
+ {"kind":"application","activity":"a1","id":"app","title":"Ärendeportalen","evidence":["s0"]},
+ {"kind":"role","activity":"a1","id":"r","title":"Handläggare","evidence":["s0"]},
+ {"kind":"requirement","activity":"a1","id":"k","title":"Tidskrav","statement":statement,"evidence":["s0"]},
+ {"kind":"governingDocument","activity":"a1","id":"d","title":"Registreringsföreskrift","evidence":["s1"]},
+ {"kind":"supportingDocument","activity":"a1","id":"g","title":"Lathund","evidence":["s1"]}]});
+            Json(json!({"done":true,"message":{"role":"assistant","content":reply.to_string()}}))
+        }
+    });
+    let ollama = crate::integration_tests::serve(Router::new().route("/api/chat", route).route(
+        "/api/show",
+        post(|| async { Json(json!({"thinking":{"values":["low","medium"]}})) }),
+    ))
+    .await;
+    let client = crate::ollama::OllamaClient::new(&crate::integration_tests::test_config(
+        &ollama.url,
+        5000,
+        true,
+        1,
+    ))
+    .unwrap();
+    assert!(detail::generate(&job, &client, "p1", 0, &[]).await.is_err());
+    assert!(calls.lock().unwrap().is_empty());
+    store
+        .set_source_progress(&run, &sid, inventory::Progress::default().after(0, None))
+        .unwrap();
+    let flows = serde_json::from_value(json!([
+    {"id":"f1","name":"Ärenden","start":"A","end":"B","steps":["Registrera","Granska"]},
+    {"id":"f2","name":"Övrigt","start":"C","end":"D","steps":["Anmäl","Registrera"]}
+    ]))
+    .unwrap();
+    store
+        .save_inventory(
+            &run,
+            &inventory::Inventoried {
+                source_id: sid.clone(),
+                name: source.name.clone(),
+                flows,
+                no_flows: String::new(),
+            },
+        )
+        .unwrap();
+    let register = json!({"language":"sv_SE","processes":[
+ {"id":"p1","name":"Hantera ärende","kind":"detail","sourceIds":[sid],"flowId":"f1"},
+ {"id":"p2","name":"Hantera anmälan","kind":"detail","sourceIds":[sid],"flowId":"f2"}]});
+    let a = store
+        .save_artifact(
+            &run,
+            epoch,
+            "reg",
+            "register",
+            &register.to_string(),
+            &json!([sid]),
+        )
+        .unwrap();
+    store
+        .record_plan_evidence(&run, epoch, "register", &a.artifact_id)
+        .unwrap();
+    let first = detail::generate(&job, &client, "p1", 0, &[]).await.unwrap();
+    assert_eq!(first["revision"], 1);
+    let other = detail::generate(&job, &client, "p2", 0, &[]).await.unwrap();
+    assert!(detail::generate(&job, &client, "p1", 0, &[]).await.is_err());
+    detail::generate(&job, &client, "p1", 1, &[]).await.unwrap();
+    let (state, p) = store.active_proposal(&run, "p1").unwrap().unwrap();
+    assert_eq!(state.version, 2);
+    assert_eq!(
+        store
+            .active_proposal(&run, "p2")
+            .unwrap()
+            .unwrap()
+            .0
+            .fingerprint,
+        other["fingerprint"]
+    );
+    for (i, (from, kind)) in [
+        ("app", "IS_USED_BY"),
+        ("r", "RACI_RESPONSIBLE"),
+        ("k", "CONTROLS"),
+        ("d", "CONTROLS"),
+        ("g", "IS_USED_BY"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = &p["relations"][i];
+        assert_eq!(r["type"], *kind);
+        assert_eq!(r["from"], *from);
+        assert_eq!(r["to"], "a1");
+    }
+    assert_eq!(p["sources"][0]["quote"], sentence);
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|b| b["think"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["low", "low", "medium", "low", "low"]
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|b| b["tools"] == json!([]) && b["model"] == "test-model")
+    );
+    assert!(
+        !store
+            .events_after(&run, 0, 500)
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.kind.starts_with("write."))
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

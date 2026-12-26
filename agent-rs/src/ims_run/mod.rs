@@ -13,6 +13,7 @@ mod chains;
 mod compact;
 pub(crate) mod context;
 mod delivery;
+mod detail;
 mod documents;
 pub(crate) mod engine;
 mod filing;

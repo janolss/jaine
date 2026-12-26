@@ -736,6 +736,47 @@ impl Store {
         agent: &AgentChoice,
         new_name: Option<&str>,
     ) -> Result<(RunView, bool), StoreError> {
+        self.create_configured(
+            project_id,
+            key,
+            source_manifest_id,
+            instruction_version,
+            agent,
+            new_name,
+            false,
+        )
+    }
+
+    pub(crate) fn detail_enabled(&self, run: &str) -> Result<bool, StoreError> {
+        self.tx(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ims_detail_runs WHERE run_id=?1 AND version=1)",
+                [run],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    pub(crate) fn require_inventory(&self, run: &str) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            if coverage::report(tx, run)?.is_none() {
+                return Err(StoreError::Invalid("missing inventory".into()));
+            }
+            coverage::check(tx, run)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_configured(
+        &self,
+        project_id: &str,
+        key: &str,
+        source_manifest_id: &str,
+        instruction_version: &str,
+        agent: &AgentChoice,
+        new_name: Option<&str>,
+        structured: bool,
+    ) -> Result<(RunView, bool), StoreError> {
         let new_name = new_name.map(str::trim);
         if new_name.is_some_and(|s| {
             s.is_empty()
@@ -759,6 +800,11 @@ impl Store {
             "{project_id}\n{source_manifest_id}\n{instruction_version}\n{}",
             json_text(agent)
         ));
+        let hash = if structured {
+            digest(&format!("{hash}:ims-detail-v1"))
+        } else {
+            hash
+        };
         // Preserve the original idempotency hash for clients without a target.
         let hash = match new_name {
             Some(name) => digest(&format!("{hash}:new:{name}")),
@@ -806,6 +852,9 @@ impl Store {
                  VALUES (?1,?2,'queued',0,0,?3,?4,?8,0,?5,?6,?7,?7)",
                 params![row.run_id, project_id, instruction_version, source_manifest_id, key, hash, now, json_text(agent)],
             )?;
+            if structured {
+                tx.execute("INSERT INTO ims_detail_runs(run_id,version) VALUES(?1,1)",[&row.run_id])?;
+            }
             if let Some(name) = new_name {
                 tx.execute("INSERT INTO new_repository_targets(run_id,name) VALUES(?1,?2)",params![row.run_id,name])?;
             }

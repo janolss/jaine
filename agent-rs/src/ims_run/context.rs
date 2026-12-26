@@ -1280,7 +1280,7 @@ pub(super) fn brief(
         parts.push(("workingNotes", text));
     }
 
-    let instructions = match mode {
+    let mut instructions = match mode {
         Mode::Fresh => "Start the work.".to_owned(),
         Mode::Continue => {
             let mut text = String::new();
@@ -1321,6 +1321,12 @@ pub(super) fn brief(
             "workRegister" => 6,
             _ => 7,
         });
+    }
+    if mode != Mode::Reconcile
+        && Phase::of(store, view) == Phase::Prepare
+        && store.detail_enabled(&view.run_id).unwrap_or(false)
+    {
+        instructions.push_str("\nStructured detail trial v1. After registering the process register, use ims_generate_detail for each detail process before preparation review. Start with baseRevision 0, skip drafts already present under ims-v1/<processId>, and pass referenced inventoried appendix IDs as additionalSourceIds. Report unresolved questions and generation failures in preparation review. A draft grants no permission to write or publish.");
     }
     parts.push(("phaseInstructions", instructions));
     parts
