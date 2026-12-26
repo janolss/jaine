@@ -32,6 +32,7 @@ pub fn is_consume_tool(name: &str) -> bool {
 pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
     "check_titles",
     "validate_ims_proposal",
+    "verify_ims_symbol",
     "describe_model",
     "describe_process",
     "describe_process_map",

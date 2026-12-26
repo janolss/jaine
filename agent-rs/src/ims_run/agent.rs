@@ -802,6 +802,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     if mode != Mode::Reconcile && store.detail_enabled(run_id).unwrap_or(false) {
         own.push(super::detail::tool());
         own.push(super::proposal_review::tool());
+        own.push(super::identity::tool());
     }
     if ctx.sources.is_empty() || view.instruction_version != "ims-plan-v3" {
         own.retain(|t| t["function"]["name"] != "ims_source_coverage");
@@ -4130,6 +4131,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_save_artifact"
             | "ims_generate_detail"
             | "ims_review_detail"
+            | "ims_catalog"
             | "ims_record_plan_item"
             | "ims_request_decision"
             | "ims_record_model"
@@ -4164,6 +4166,11 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .await
                 .map(|v| v.to_string())
         }
+        "ims_catalog"
+            if mode != Mode::Reconcile && store.detail_enabled(run_id).map_err(err)? =>
+        {
+            super::identity::call(d.job, d.provider, args).await
+        }
         "ims_generate_detail" if mode != Mode::Reconcile => {
             let process = need("processId")?;
             let base = args
@@ -4189,6 +4196,15 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             {
                 Ok(review) => result["validation"] = review,
                 Err(reason) => result["validationUnavailable"] = json!(reason),
+            }
+            // The draft is saved whether or not its identities can be judged now.
+            let identity = match super::identity::resolve(d.job, d.provider).await {
+                Ok(()) => super::identity::of_process(d.job, process),
+                Err(reason) => Err(reason),
+            };
+            match identity {
+                Ok(identity) => result["identity"] = identity,
+                Err(reason) => result["identityUnavailable"] = json!(reason),
             }
             Ok(result.to_string())
         }

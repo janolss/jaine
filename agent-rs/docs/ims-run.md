@@ -179,7 +179,8 @@ and shared test cases are in `tests/fixtures/ims_run/ims-v1.*.json`.
   Link receiver reviews to handovers. Link models to their proposal, catalog
   and applicable handovers, layout to model, L1 to its children, L0 to L1
   and delivery to the verified outputs. Bind decisions to reviewed results.
-  Store local `catalog/<id>` separately from `binding/<repository>/<id>`.
+  The object catalog writes `identity/`, `decision/identity/` and `catalog/`
+  itself (see K07 below). `binding/<repository>/<id>` is a separate namespace.
   A saved binding or decision never authorizes an external update. Check live
   state and use the run write gate before publishing.
 
@@ -254,3 +255,50 @@ Use `ims_review_detail` with processId and baseRevision to retry, or include
 Review results at `review/detail/<processId>` depend on the exact proposal.
 If validation fails to run, the saved revision survives. Reload it before
 retrying. Never infer approval from a missing report or unresolved questions.
+
+## Object catalog (K07)
+
+Saving a draft records each process and object as an occurrence and recomputes
+the catalog in the same transaction.
+
+| Node | Content |
+|---|---|
+| `identity/<key>` | One occurrence. The key is `<process>` or `<process>/<object>`. |
+| `decision/identity/<a:b>` | Choice (same, different, uncertain), reason, origin and keys. |
+| `catalog/member/<key>` | The occurrence's catalog id. Cite this from results that use one occurrence. |
+| `catalog/entry/<id>` | Names, aliases, languages, statements, passages, activities and members. Cite this from results that use the whole entry. |
+| `binding/<repository>/<id>` | Verified symbol. Written at publication. |
+
+Occurrences of the same type are compared when their titles match, when two
+requirements have the same sentence, or when two processes have the same
+activities. A rule joins them without the model only for the same name in the
+same cited passage, an application or role that both passages name, the same
+document reference, or the same requirement sentence in the same passage.
+Processes are never joined by a rule.
+
+The other pairs are put to the model after each `ims_generate_detail`, one
+occurrence against at most six existing entries per question, without tools.
+The model's "same" for two different requirement sentences is stored as
+uncertain. An unusable answer leaves the pair unjudged. Three in a row end the
+round; the next call asks again.
+
+A person's decision overrides a rule, and a rule overrides the model. Any
+contrary judgement keeps two groups apart. A person's decision lasts until a
+title or requirement sentence changes; the model is asked again when anything
+it read changes. A catalog id follows its occurrences through new revisions.
+
+`ims_catalog` returns shared entries, processes to build once, open cases
+(`pendingK10`) and the number of unjudged pairs. With `left`, `right`, `choice`
+and `reason` it records a decision; `different` or `unsure` takes back an
+earlier "same". With `split` and `reason` it detaches one occurrence and keeps
+the rest together. Changing an entry invalidates only the results that cite
+the changed member or entry nodes.
+
+`Store::bind_catalog` binds one symbol to one catalog id under the run's write
+mandate. Its receipt is the result of modelM8's read-only `verify_ims_symbol`.
+Publication (K12) will call it. Joining entries here never merges symbols in a
+repository.
+
+Run `cargo test --locked --bin jaine-agent catalog` and `identity::`. The model
+judgements need local Ollama:
+`cargo test --locked --bin jaine-agent live_identity -- --ignored --nocapture`.

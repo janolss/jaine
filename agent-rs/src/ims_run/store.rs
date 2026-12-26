@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::*;
 
 mod approval;
+pub(crate) mod catalog;
 mod coverage;
 mod decision_text;
 pub(crate) mod proposals;

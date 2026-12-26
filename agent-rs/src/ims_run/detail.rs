@@ -218,6 +218,10 @@ fn graph(raw: &Value) -> Result<Value, &'static str> {
             activity.as_object_mut().unwrap().remove("interpretation");
         }
     }
+    // One object per type, name and requirement sentence, however many ids the
+    // model gave it. `placed` maps the model's id to the object it became.
+    let mut placed = std::collections::BTreeMap::<String, (String, Value)>::new();
+    let mut names = std::collections::BTreeMap::<[String; 3], String>::new();
     for fact in list(raw, "facts") {
         let (typ, edge) = match field(fact, "kind") {
             "input" | "output" => ("businessObject", "FLOW"),
@@ -237,13 +241,26 @@ fn graph(raw: &Value) -> Result<Value, &'static str> {
                 object[key] = fact[key].clone()
             }
         }
+        let said = json!([typ, object["title"], object["statement"]]);
+        if placed.get(id).is_some_and(|(_, first)| *first != said) {
+            return Err("conflicting-object-id");
+        }
+        let norm = |v: &str| {
+            v.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let name = [
+            typ.to_owned(),
+            norm(field(&object, "title")),
+            norm(field(&object, "statement")),
+        ];
+        let kept = names.entry(name).or_insert_with(|| id.to_owned()).clone();
+        placed.insert(id.to_owned(), (kept.clone(), said));
+        let id = kept.as_str();
+        object["id"] = json!(id);
         if let Some(old) = objects.get_mut(id) {
-            if old["type"] != typ
-                || old["title"] != object["title"]
-                || old["statement"] != object["statement"]
-            {
-                return Err("conflicting-object-id");
-            }
             for id in list(fact, "evidence") {
                 if !list(old, "evidence").contains(id) {
                     old["evidence"]
@@ -260,7 +277,22 @@ fn graph(raw: &Value) -> Result<Value, &'static str> {
         } else {
             (id, a)
         };
-        edges.push(json!({"from":from,"to":to,"type":edge,"evidence":fact["evidence"]}));
+        // The same association stated twice is one edge with all its passages.
+        if let Some(old) = edges
+            .iter_mut()
+            .find(|e: &&mut Value| e["from"] == from && e["to"] == to && e["type"] == edge)
+        {
+            for passage in list(fact, "evidence") {
+                if !list(old, "evidence").contains(passage) {
+                    old["evidence"]
+                        .as_array_mut()
+                        .ok_or("missing-evidence")?
+                        .push(passage.clone())
+                }
+            }
+        } else {
+            edges.push(json!({"from":from,"to":to,"type":edge,"evidence":fact["evidence"]}));
+        }
     }
     for gate in list(raw, "gateways") {
         let mut node = gate.clone();
@@ -708,6 +740,19 @@ mod tests {
             scope: Value::Null,
         }
     }
+    #[test]
+    fn one_role_named_under_two_ids_is_one_object() {
+        let fact = |activity: &str, id: &str, title: &str| json!({"kind":"role","activity":activity,"id":id,"title":title,"evidence":["s0"]});
+        let out = graph(&json!({"activities":[],"gateways":[],"questions":[],
+            "facts":[fact("a1","r1","Handläggare"),fact("a2","r2","handläggare "),fact("a2","r3","Handläggare")]}))
+        .unwrap();
+        assert_eq!(list(&out, "objects").len(), 1);
+        let ends: Vec<_> = list(&out, "relations")
+            .iter()
+            .map(|r| (field(r, "from"), field(r, "to")))
+            .collect();
+        assert_eq!(ends, [("r1", "a1"), ("r1", "a2")]);
+    }
     const EXAMPLE: &str = "Handläggaren registrerar anmälan i Ärendeportalen inom två arbetsdagar efter mottagandet.\nFölj registreringsföreskriften. Vid behov finns en lathund för registrering.";
     #[test]
     fn resolves_real_section_after_contents_and_preserves_partial_work() {
@@ -914,7 +959,8 @@ async fn live_detail_replay() {
     use rusqlite::params;
     let data = std::path::PathBuf::from(std::env::var("JAINE_IMS_DATA").unwrap());
     let old = std::env::var("JAINE_IMS_RUN").unwrap();
-    let process = std::env::var("JAINE_IMS_PROCESS").unwrap();
+    // One process, or several separated by commas to compare their identities.
+    let processes = std::env::var("JAINE_IMS_PROCESS").unwrap();
     let db = data
         .join("ims-runs/ims-runs.sqlite3")
         .canonicalize()
@@ -992,9 +1038,22 @@ async fn live_detail_replay() {
     cfg.ollama_model = agent.model;
     cfg.ollama_timeout_ms = 300000;
     let client = crate::ollama::OllamaClient::new(&cfg).unwrap();
-    let result = generate(&job, &client, &process, 0, &[]).await;
-    for e in job.store.events_after(&job.run_id, 0, 50).unwrap().events {
-        if e.kind == "structured.finished" {
+    for process in processes.split(',') {
+        replay_one(&job, &client, process).await;
+    }
+    if processes.contains(',') {
+        crate::ims_run::identity::resolve(&job, &client)
+            .await
+            .unwrap();
+        let report = job.store.catalog(&job.run_id).unwrap();
+        eprintln!("catalog {}", serde_json::to_string_pretty(&report).unwrap());
+    }
+}
+
+async fn replay_one(job: &Job, client: &crate::ollama::OllamaClient, process: &str) {
+    let result = generate(job, client, process, 0, &[]).await;
+    for e in job.store.events_after(&job.run_id, 0, 500).unwrap().events {
+        if e.kind == "structured.finished" && e.data["scope"]["processId"] == process {
             eprintln!(
                 "attempt={} effort={} ms={} out={} outcome={} error={} truncated={}",
                 e.data["attempt"],
@@ -1010,15 +1069,18 @@ async fn live_detail_replay() {
     let summary = result.unwrap();
     let (_, p) = job
         .store
-        .active_proposal(&job.run_id, &process)
+        .active_proposal(&job.run_id, process)
         .unwrap()
         .unwrap();
     let mut types = std::collections::BTreeMap::new();
     for o in list(&p, "objects") {
         *types.entry(field(o, "type")).or_insert(0) += 1;
     }
+    for o in list(&p, "objects") {
+        eprintln!("  {} {} {}", process, field(o, "type"), field(o, "title"));
+    }
     eprintln!(
-        "{} activities, {} citations, {} questions, objects {:?}",
+        "{process}: {} activities, {} citations, {} questions, objects {:?}",
         summary["activities"],
         list(&p, "sources").len(),
         list(&p, "openQuestions").len(),

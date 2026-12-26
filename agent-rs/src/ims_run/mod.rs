@@ -18,6 +18,7 @@ mod documents;
 pub(crate) mod engine;
 mod filing;
 pub(crate) mod gate;
+mod identity;
 mod inference;
 #[cfg(test)]
 mod int_tests;

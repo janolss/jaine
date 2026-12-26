@@ -16,7 +16,11 @@ pub(crate) struct ResultVersion {
     pub inputs: Inputs,
 }
 
-fn latest(tx: &Transaction, run: &str, node: &str) -> Result<Option<ResultVersion>, StoreError> {
+pub(super) fn latest(
+    tx: &Transaction,
+    run: &str,
+    node: &str,
+) -> Result<Option<ResultVersion>, StoreError> {
     let raw = tx
         .query_row(
             "SELECT version,fingerprint,current,payload,inputs FROM ims_results
@@ -47,7 +51,7 @@ fn latest(tx: &Transaction, run: &str, node: &str) -> Result<Option<ResultVersio
     .transpose()
 }
 
-fn invalidate(tx: &Transaction, run: &str, node: &str) -> Result<(), StoreError> {
+pub(super) fn invalidate(tx: &Transaction, run: &str, node: &str) -> Result<(), StoreError> {
     tx.execute(
         "WITH RECURSIVE affected(node) AS (
  SELECT ?2 UNION SELECT child FROM ims_links JOIN affected ON parent=affected.node WHERE run_id=?1
@@ -59,7 +63,7 @@ fn invalidate(tx: &Transaction, run: &str, node: &str) -> Result<(), StoreError>
 
 // Reuse unchanged leaves. All other results must cite the exact input versions
 // seen by the worker before it started computing, never a refreshed set at save time.
-fn put(
+pub(super) fn put(
     tx: &Transaction,
     run: &str,
     node: &str,
@@ -218,7 +222,7 @@ impl Store {
             Ok(field(&proposal::cases()["valid"]["sources"][0], "quote").into())
         })
     }
-    fn save_verified(
+    pub(super) fn save_verified(
         &self,
         run: &str,
         epoch: i64,
@@ -265,6 +269,7 @@ impl Store {
                 "schemaValid":true,"quotesVerified":true,"openQuestions":list(p,"openQuestions").len()
             });
             let hash = put(tx,run,&name,&payload,&inputs)?;
+            super::catalog::index(tx, run, p, &inputs)?;
             let event = ev("proposal.saved", Level::Info, "Förslag sparat",
                 json!({"process":process,"revision":revision,"fingerprint":hash}));
             Ok((hash,vec![event]))
@@ -302,8 +307,8 @@ impl Store {
         })
     }
 
-    // Derived results include local catalog entries and separate per-repository
-    // symbol bindings. Decisions here record history, never a write mandate.
+    // Results of later steps. They cite the exact catalog members they used.
+    // Decisions here record history, never a write mandate.
     pub(crate) fn save_result(
         &self,
         run: &str,
@@ -319,24 +324,20 @@ impl Store {
         let valid_node = matches!(
             node.split_once('/'),
             Some(("catalog" | "handover" | "model" | "layout" | "l1" | "l0" |
-                  "delivery" | "review" | "decision" | "binding", id)) if !id.is_empty()
+                  "delivery" | "review" | "decision", id)) if !id.is_empty()
         );
-        if !valid_node
+        // Identity judgements and records are only written by the catalog itself.
+        if ["decision/identity/", "catalog/member/", "catalog/entry/"]
+            .iter()
+            .any(|own| node.starts_with(own))
+            || !valid_node
             || inputs.is_empty()
             || node.len() > 400
             || json_text(payload).len() > MAX_ARTIFACT_BYTES
         {
             return Err(StoreError::Invalid("invalid derived result".into()));
         }
-        self.owned(run, epoch, &[RunState::Running], |tx, row| {
-            if node.starts_with("binding/")
-                && !row
-                    .repository_id
-                    .as_ref()
-                    .is_some_and(|repo| node.starts_with(&format!("binding/{repo}/")))
-            {
-                return Err(StoreError::Invalid("wrong repository".into()));
-            }
+        self.owned(run, epoch, &[RunState::Running], |tx, _| {
             if latest(tx, run, node)?.map_or(0, |p| p.version) != base {
                 return Err(StoreError::Stale);
             }
