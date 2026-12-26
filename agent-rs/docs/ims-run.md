@@ -133,3 +133,23 @@ confirmations appear as notices, see [the web UI](web-ui.md#notices).
 With `JAINE_DEBUG_LOG=1` the agent writes technical metadata to `debug.log`. For temporary content logging see [diagnostics](diagnostics.md#what-a-request-holds).
 `python3 scripts/ims_run_metrics.py [db] [runId-prefix]` sums the timings of
 a run from its store.
+
+## Reproducing a baseline (K00)
+
+Run from agent-rs. The checksum list uses SHA-256, two spaces and the relative
+filename including the sample directory. Keep it outside the source folder.
+
+```sh
+python3 scripts/ims_baseline.py --checksums /path/to/SHA256SUMS --sample /path/to/sample
+python3 scripts/ims_baseline.py --db /path/to/Data/ims-runs/ims-runs.sqlite3 --run RUN_PREFIX
+```
+
+Combine both sets of options to reject runs with a different source set.
+The script reads a sibling Data/ims-sources tree and opens SQLite read-only.
+The fingerprint covers normalized relative paths and original byte hashes.
+Compare model, effort settings, build versions and run state separately.
+The configuration is the recorded run configuration. It does not prove which
+effort a provider actually used. Durations are milliseconds across observed
+events, with tools timed by matching starts and completions. A decision wait
+ends on approval or a request for changes. These intervals may overlap.
+Missing separate structured-call and manual-intervention counts are null.
