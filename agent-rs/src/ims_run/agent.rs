@@ -801,6 +801,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut own = run_tool_definitions();
     if mode != Mode::Reconcile && store.detail_enabled(run_id).unwrap_or(false) {
         own.push(super::detail::tool());
+        own.push(super::proposal_review::tool());
     }
     if ctx.sources.is_empty() || view.instruction_version != "ims-plan-v3" {
         own.retain(|t| t["function"]["name"] != "ims_source_coverage");
@@ -4128,6 +4129,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         name,
         "ims_save_artifact"
             | "ims_generate_detail"
+            | "ims_review_detail"
             | "ims_record_plan_item"
             | "ims_request_decision"
             | "ims_record_model"
@@ -4146,6 +4148,22 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .map_err(err)?;
             Ok(json!({"ok": true}).to_string())
         }
+        "ims_review_detail"
+            if mode != Mode::Reconcile && store.detail_enabled(run_id).map_err(err)? =>
+        {
+            let process = need("processId")?;
+            let base = args
+                .get("baseRevision")
+                .and_then(Value::as_i64)
+                .ok_or("baseRevision required")?;
+            if let Some(change) = args.get("correction") {
+                super::proposal_review::correct(d.job, process, base, change)?;
+            }
+            let revision = base + i64::from(args.contains_key("correction"));
+            super::proposal_review::review(d.job, d.backend, d.call_timeout, process, revision)
+                .await
+                .map(|v| v.to_string())
+        }
         "ims_generate_detail" if mode != Mode::Reconcile => {
             let process = need("processId")?;
             let base = args
@@ -4158,9 +4176,21 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     .unwrap_or(json!([])),
             )
             .map_err(|_| "invalid source list")?;
-            super::detail::generate(d.job, d.provider, process, base, &refs)
-                .await
-                .map(|result| result.to_string())
+            let mut result =
+                super::detail::generate(d.job, d.provider, process, base, &refs).await?;
+            match super::proposal_review::review(
+                d.job,
+                d.backend,
+                d.call_timeout,
+                process,
+                base + 1,
+            )
+            .await
+            {
+                Ok(review) => result["validation"] = review,
+                Err(reason) => result["validationUnavailable"] = json!(reason),
+            }
+            Ok(result.to_string())
         }
         "ims_save_artifact" => {
             let refs = args.get("sourceRefs").cloned().unwrap_or(json!([]));

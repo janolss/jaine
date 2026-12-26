@@ -25,6 +25,7 @@ mod inventory;
 mod languages;
 mod names;
 mod proposal;
+mod proposal_review;
 mod provision;
 mod register;
 pub(crate) mod routes;

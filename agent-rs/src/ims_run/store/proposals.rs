@@ -207,6 +207,17 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
+    pub(in crate::ims_run) fn save_test_proposal(
+        &self,
+        run: &str,
+        epoch: i64,
+        p: &Value,
+    ) -> Result<String, StoreError> {
+        self.save_verified(run, epoch, p, "manifest", |_| {
+            Ok(field(&proposal::cases()["valid"]["sources"][0], "quote").into())
+        })
+    }
     fn save_verified(
         &self,
         run: &str,

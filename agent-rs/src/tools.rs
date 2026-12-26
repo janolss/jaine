@@ -31,6 +31,7 @@ pub fn is_consume_tool(name: &str) -> bool {
 /// `execute_relation` is deliberately absent: it runs a script supplied by the model.
 pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
     "check_titles",
+    "validate_ims_proposal",
     "describe_model",
     "describe_process",
     "describe_process_map",

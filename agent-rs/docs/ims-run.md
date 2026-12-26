@@ -245,3 +245,12 @@ excerpts to local Ollama. Only counts and timings are printed for this replay.
 For a separate replay experiment JAINE_IMS_TEST_DESIGN overrides the design
 level in the in-memory copy only. Omit it for an unchanged replay. When
 measuring time, run one local inference at a time to avoid including queue time.
+
+## Local draft review (K06)
+
+Structured generation requests read-only `validate_ims_proposal` over MCP.
+Use `ims_review_detail` with processId and baseRevision to retry, or include
+`correction: {target, field, replacement}` to save a single field change first.
+Review results at `review/detail/<processId>` depend on the exact proposal.
+If validation fails to run, the saved revision survives. Reload it before
+retrying. Never infer approval from a missing report or unresolved questions.
