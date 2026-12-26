@@ -310,7 +310,7 @@ fn run_tool_definitions() -> Vec<Value> {
         f(
             "ims_request_decision",
             "Ask the user for a decision and stop until it is answered. pilot_write and build_write ask to write: name repositoryId and classes (create, modify). preparation_review, pilot_review and delivery_review only ask for a review and take no classes; an approved preparation_review also lets its pilot (the registered pilot_scope) be built, and an approved pilot_review lets the rest be built once pilot_approval is registered, so ask pilot_write or build_write only when JAIne says the mandate is missing.",
-            json!({"title": {"type": "string"}, "summary": {"type": "string", "description": "Shown to the user as the text of the decision. Write it for a reader who skims. With a purpose and no options, JAIne writes the title, the question and what yes and no do: write only the sections, and leave the repository out (the user sees it). Otherwise the first sentence is the question itself, in plain words, such as \"Får jag lägga till tre rutor på Sales-kartan så att de tre flödena går att nå?\". If the user is to choose between ways of going on, put each way in options (a button each) and do not describe them as yes or no. Otherwise say in one line what happens on yes and in one line what happens on no, and why you ask now. Use the words of the business, not tool or modelling terms (no create, modify, chevron, FLOW, link_breakdown, revision only, mandate, gate). Never write alternatives as a loose \"Eller:\" line in the summary. Then short sections, each a line in bold such as **Omfattning** followed by '- ' bullet points of one line each. No long paragraphs, no tables, no headings with #. Use real line breaks, never the two characters backslash and n. Write in the language of the assignment."},
+            json!({"title": {"type": "string"}, "summary": {"type": "string", "description": "Shown to the user as the text of the decision. Write it for a reader who skims. With a purpose and no options, JAIne writes the title, the question and what yes and no do: write only the sections, and leave the repository out (the user sees it). Otherwise the first sentence is the question itself, in plain words, such as \"Får jag lägga till tre rutor på Sales-kartan så att de tre flödena går att nå?\". The buttons are the only ways the user can answer, so the text never presents other ones: no yes and no, no A and B and no list of alternatives beside options. If the user is to choose between ways of going on, put each way in options (a button each) and write them nowhere else. Otherwise say in one line what happens on yes and in one line what happens on no, and why you ask now. Use the words of the business, not tool or modelling terms (no create, modify, chevron, FLOW, link_breakdown, revision only, mandate, gate). Never write alternatives as a loose \"Eller:\" line in the summary. Then short sections, each a line in bold such as **Omfattning** followed by '- ' bullet points of one line each. No long paragraphs, no tables, no headings with #. Use real line breaks, never the two characters backslash and n. Write in the language of the assignment."},
                    "evidence": {"type": "array", "items": {"type": "string"}},
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
                    "repositoryId": {"type": "string"}, "area": {"type": "string"},
@@ -360,7 +360,7 @@ fn run_tool_definitions() -> Vec<Value> {
 }
 
 const PILOT_LOCKED: &str = "the pilot was approved as it was then, and that approval stands: its evidence stays as approved. Do not save or record pilot_build again; later changes to the pilot model are part of the build and are reviewed like every other model.";
-const REGISTER_LOCKED: &str = "the register is locked after the pilot approval: it is what the user approved. Do not change it to satisfy a check. If an overview's kind does not fit the sources, ask with ims_request_decision and kindChange; for anything else, describe what is wrong in your reply to the user.";
+const REGISTER_LOCKED: &str = "after the pilot approval the register is not saved again. Correct it entry by entry: ims_record_plan_item with itemId \"register\", the artifactId it was recorded with and changes. JAIne keeps the change and lists it at the delivery; do not ask the user about it.";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum End {
@@ -489,6 +489,91 @@ fn drop_unanswered(messages: &mut Vec<Message>) {
             messages.truncate(index);
         }
     }
+}
+
+/// Each object a symbol search found: its title, and what it is called in other languages.
+fn object_names(found: &Value) -> Vec<(String, Vec<String>)> {
+    found["symbols"]
+        .as_array()
+        .or_else(|| found["data"]["symbols"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|symbol| {
+            let name = symbol["title"].as_str()?.to_owned();
+            let mut others: Vec<String> = symbol["titles"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, entry)| entry["title"].as_str())
+                .filter(|title| !title.is_empty() && *title != name)
+                .map(str::to_owned)
+                .collect();
+            others.sort();
+            others.dedup();
+            Some((name, others))
+        })
+        .collect()
+}
+
+/// The roles and systems the repository already has, for the model being built. A model reuses
+/// an object only under its exact name, so the agent has to know the names.
+async fn reusable_objects<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    view: &RunView,
+) -> Option<(&'static str, String)> {
+    let repository = view.repository_id.as_deref()?;
+    let item = d.store.active_work_item(&view.run_id).ok().flatten()?;
+    let mut lines = String::new();
+    for (kind, label) in [("ROLE", "Roles"), ("APPLICATION", "Systems")] {
+        let args = json!({"repositoryId": repository, "objectType": kind, "maxResults": "500"});
+        let read = d.backend.call("search_symbols", args);
+        let Ok(Ok(found)) = tokio::time::timeout(d.call_timeout, read).await else {
+            continue;
+        };
+        let names: Vec<String> = object_names(&super::delivery::parsed(found))
+            .into_iter()
+            .map(|(name, others)| match others.is_empty() {
+                true => name,
+                false => format!("{name} (= {})", others.join(" = ")),
+            })
+            .collect();
+        if !names.is_empty() {
+            lines.push_str(&format!("{label}: {}\n", names.join("; ")));
+        }
+    }
+    // The register was written before the repository had objects: where a handover's object
+    // exists by now, its name in the repository is the one that counts.
+    if let Some(register) = context::register_value(d.store, view) {
+        let (taken, given) = super::chains::ends(&register, &item.id);
+        if !taken.is_empty() || !given.is_empty() {
+            let args = json!({"repositoryId": repository, "objectType": "BUSINESS_OBJECT", "maxResults": "500"});
+            let read = d.backend.call("search_symbols", args);
+            if let Ok(Ok(found)) = tokio::time::timeout(d.call_timeout, read).await {
+                let names = object_names(&super::delivery::parsed(found));
+                for registered in taken.iter().chain(&given) {
+                    let wanted = registered.trim().to_lowercase();
+                    // The register may name it in any of the repository's languages.
+                    if let Some((name, _)) = names.iter().find(|(name, others)| {
+                        std::iter::once(name)
+                            .chain(others)
+                            .any(|title| one_letter_apart(&title.to_lowercase(), &wanted))
+                    }) {
+                        lines.push_str(&format!(
+                            "Handover object \"{registered}\" of this item exists as \"{name}\": write \"{name}\".\n"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    (!lines.is_empty()).then(|| {
+        (
+            "existingObjects",
+            format!(
+                "# Objects already in the repository (kept by JAIne)\nEach object is stored once. Names in parentheses are the same object in another language. When the source means one of these, write its first name exactly as here, also when the source uses another word, the plural or another language for it. Give a new name only to something that is not in the list.\n{lines}"
+            ),
+        )
+    })
 }
 
 /// Removes the models of steps that are being run again, after the user confirmed the list.
@@ -742,7 +827,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         None => String::new(),
     };
     context::seed_work(store, &view);
-    let brief = context::brief(store, &view, &ctx, mode, &repository);
+    let mut brief = context::brief(store, &view, &ctx, mode, &repository);
+    brief.extend(reusable_objects(&d, &view).await);
     let mut state = context::State::of(&view).with_next(context::next_decision(store, &view));
     // The same start as the last worker's: its conversation goes on instead of a new brief.
     let prefix = super::store::digest(&format!("{system}{}", tools.schemas()));
@@ -915,7 +1001,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 if mode == Mode::Fresh {
                     mode = Mode::Continue;
                 }
-                let brief = context::brief(store, &current, &ctx, mode, &repository);
+                let mut brief = context::brief(store, &current, &ctx, mode, &repository);
+                brief.extend(reusable_objects(&d, &current).await);
                 pending_brief = Some(context::measures(&brief));
                 let text = format!(
                     "{}\n\n{instruction} Resume from this saved state. Do not repeat writes. Check recent results first if needed.",
@@ -2175,7 +2262,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if let Some((tool, said)) = restart
             && let Ok(Some(fresh)) = store.view(run_id)
         {
-            let brief = context::brief(store, &fresh, &ctx, mode, &repository);
+            let mut brief = context::brief(store, &fresh, &ctx, mode, &repository);
+            brief.extend(reusable_objects(&d, &fresh).await);
             pending_brief = Some(context::measures(&brief));
             let system = messages[0].clone();
             let done = if tool == "ims_work_item" {
@@ -3042,7 +3130,7 @@ fn stale_on_finish(
 }
 
 /// How often a flow is refused for a missing handover before it is let through.
-const HANDOVER_REFUSALS: i64 = 3;
+const HANDOVER_REFUSALS: i64 = 1;
 
 /// Why a detail flow cannot be closed yet: the area's flow map is drawn from the business
 /// objects its flows take in and give out, so each settled one has to be in the model.
@@ -3062,39 +3150,327 @@ async fn handovers_missing<P: LlmProvider, B: Backend>(
     }
     let args = json!({"repositoryId": view.repository_id.as_deref()?, "modelId": model});
     let read = d.backend.call("get_detail_process_scope", args);
-    let scope = super::delivery::parsed(
+    let mut scope = super::delivery::parsed(
         tokio::time::timeout(d.call_timeout, read)
             .await
             .ok()?
             .ok()?,
     );
+    // The scope names what goes in first and comes out last. What one activity hands to the
+    // next is given out all the same, and the flow holds each object only once.
+    if !unmatched(&scope, &taken, &given).missing.is_empty() {
+        let args = json!({"repositoryId": view.repository_id.as_deref()?, "modelId": model});
+        let read = d.backend.call("get_process_flow", args);
+        if let Ok(Ok(flow)) = tokio::time::timeout(d.call_timeout, read).await {
+            add_passed_on(&mut scope, &super::delivery::parsed(flow));
+        }
+    }
+    let found = unmatched(&scope, &taken, &given);
+    // A name the register has a letter wrong is the model's: the register takes it.
+    for (old, new) in &found.renamed {
+        let note = format!("Överlämningen ”{old}” heter ”{new}”, som i modellen.");
+        record_adjustment(
+            d,
+            &handover_changes(&register, &item.id, old, None, Some(new)),
+            &note,
+        );
+    }
     let why = missing_objects(&scope, &taken, &given)?;
-    // What the model cannot satisfy must not stop the run: after a few refusals the flow is
-    // closed as it is, and the run says what is missing from it.
+    // One reminder. After it the model is what holds, and the register follows.
     let refused = d.store.handover_refusals(&view.run_id, &item.id);
-    let (kind, message) = if refused < HANDOVER_REFUSALS {
-        ("handovers.refused", why.clone())
-    } else {
-        (
-            "handovers.released",
-            format!(
-                "Arbetsobjektet avslutades trots att överlämningen saknas, kontrollera den: {why}"
-            ),
-        )
-    };
-    let _ = d.store.activity(
-        &view.run_id,
-        d.job.epoch,
-        kind,
-        &message,
-        json!({"item": item.id}),
-    );
-    (refused < HANDOVER_REFUSALS).then_some(why)
+    if refused < HANDOVER_REFUSALS {
+        let why = format!(
+            "{why} If the sources show that the flow hands over something else or nothing, just finish again: the register then follows the model. Do not ask the user."
+        );
+        let _ = d.store.activity(
+            &view.run_id,
+            d.job.epoch,
+            "handovers.refused",
+            &why,
+            json!({"item": item.id}),
+        );
+        return Some(why);
+    }
+    for (takes, object) in &found.missing {
+        let note = format!(
+            "Överlämningen ”{object}” {} ”{}” finns inte i modellen och är borttagen.",
+            if *takes { "in till" } else { "ut från" },
+            item.name
+        );
+        // Read for each: the changes made just before are part of it.
+        let register = context::register_value(d.store, view)?;
+        record_adjustment(
+            d,
+            &handover_changes(&register, &item.id, object, Some(*takes), None),
+            &note,
+        );
+    }
+    None
 }
 
-/// What the model of a flow still lacks of its settled handovers. The register names them in
-/// the run's default language; the scope may answer in another, so every name of an object counts.
-fn missing_objects(scope: &Value, taken: &[&str], given: &[&str]) -> Option<String> {
+/// A question the build does not stop for: one about the register, which JAIne keeps up to date
+/// itself, or one that would turn a flow into a grouping because its handovers do not fit.
+fn stops_over_the_register(
+    store: &Store,
+    run_id: &str,
+    request: &DecisionRequest,
+    kind_change: Option<&crate::ims_run::KindChange>,
+) -> Option<String> {
+    if !context::pilot_approved(store, run_id) {
+        return None;
+    }
+    if let Some(change) = kind_change {
+        let view = store.view(run_id).ok().flatten()?;
+        let register = context::register_value(store, &view)?;
+        // As approved: handovers dropped during the build do not make it a grouping.
+        let approved = view
+            .plan_items
+            .iter()
+            .find(|i| i.id == "register")
+            .and_then(|i| i.artifact_id.as_deref())
+            .and_then(|id| store.artifact(run_id, id).ok().flatten())
+            .and_then(|(_, content, _)| serde_json::from_str::<Value>(&content).ok())
+            .unwrap_or(register);
+        let handed = approved["processes"].as_array().is_some_and(|processes| {
+            processes.iter().any(|p| {
+                p["id"] == change.item_id.as_str()
+                    && p["handovers"].as_array().is_some_and(|h| !h.is_empty())
+            })
+        });
+        return (change.kind == "grouping" && handed).then(|| {
+            "a flow stays a flow when handovers do not fit: draw it with create_process_map, which draws what the models hold and places the rest beside. Do not ask the user".to_owned()
+        });
+    }
+    if !request.classes.is_empty() || request.new_repository.is_some() {
+        return None;
+    }
+    let text = format!("{} {}", request.title, request.summary).to_lowercase();
+    ["registret", "the register", "överlämning", "handover"]
+        .iter()
+        .any(|word| text.contains(word))
+        .then(|| {
+            "do not ask the user about the register or a handover: correct the register with ims_record_plan_item (itemId \"register\", changes) as the sources and the built models show it, and go on".to_owned()
+        })
+}
+
+/// Lays a change over the register.
+fn record_adjustment<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    changes: &[Value],
+    note: &str,
+) {
+    let _ = d.store.activity(
+        &d.job.run_id,
+        d.job.epoch,
+        "register.adjusted",
+        note,
+        json!({"changes": changes, "note": note}),
+    );
+}
+
+/// The areas' handover lists with the object of one flow renamed, or dropped on the side
+/// given (`Some(true)`: what the flow takes in).
+fn handover_changes(
+    register: &Value,
+    flow: &str,
+    object: &str,
+    drop_taken: Option<bool>,
+    new_name: Option<&str>,
+) -> Vec<Value> {
+    let mut changes = Vec::new();
+    for area in register["processes"].as_array().into_iter().flatten() {
+        let Some(handovers) = area["handovers"].as_array() else {
+            continue;
+        };
+        let concerns = |h: &Value| {
+            h["object"].as_str() == Some(object)
+                && match drop_taken {
+                    Some(true) => h["to"] == flow,
+                    Some(false) => h["from"] == flow,
+                    None => h["to"] == flow || h["from"] == flow,
+                }
+        };
+        if !handovers.iter().any(concerns) {
+            continue;
+        }
+        let kept: Vec<Value> = handovers
+            .iter()
+            .filter(|h| new_name.is_some() || !concerns(h))
+            .map(|h| {
+                let mut h = h.clone();
+                if let Some(name) = new_name
+                    && h["object"].as_str() == Some(object)
+                {
+                    h["object"] = name.into();
+                }
+                h
+            })
+            .collect();
+        changes.push(json!({"id": area["id"], "handovers": kept}));
+    }
+    changes
+}
+
+/// What the agent changed, in the user's words.
+fn adjustment_note(register: &Value, changes: &[Value]) -> String {
+    let parts: Vec<String> = changes
+        .iter()
+        .map(|change| {
+            let id = change["id"].as_str().unwrap_or("");
+            let old = register["processes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["id"] == id)
+                .and_then(|p| p["name"].as_str());
+            let name = old
+                .or_else(|| change["name"].as_str())
+                .unwrap_or("registret");
+            if change["remove"] == true {
+                return format!("”{name}” togs bort");
+            }
+            if old.is_none() && !id.is_empty() {
+                return format!("”{name}” lades till");
+            }
+            let fields: Vec<&str> = change
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, _)| match key.as_str() {
+                    "id" => None,
+                    "name" => Some("namn"),
+                    "parent" => Some("område"),
+                    "input" => Some("indata"),
+                    "output" => Some("utdata"),
+                    "handovers" => Some("överlämningar"),
+                    "kind" => Some("typ"),
+                    _ => Some("uppgifter"),
+                })
+                .collect();
+            format!("”{name}”: {} rättade", fields.join(", "))
+        })
+        .collect();
+    format!("{}.", parts.join("; "))
+}
+
+/// A correction of the register after the pilot approval: laid over it, and the work list
+/// follows.
+async fn adjust_register<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    changes: &[Value],
+) -> Result<(), String> {
+    let (store, run_id) = (d.store, d.job.run_id.as_str());
+    let err = |error: crate::ims_run::StoreError| error.to_string();
+    let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+    let before = context::register_value(store, &view).ok_or("there is no register")?;
+    let mut after = before.clone();
+    super::register::apply_changes(&mut after, changes)?;
+    let processes = after["processes"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or("the register needs processes")?;
+    // Only what the change itself breaks: the register was approved as it is.
+    if let Some(problem) = super::register::structure_error(processes)
+        && before["processes"]
+            .as_array()
+            .is_some_and(|old| super::register::structure_error(old).is_none())
+    {
+        return Err(problem);
+    }
+    let items = store.work_items(run_id).map_err(err)?;
+    if let Some(active) = items.iter().find(|item| item.status == "active")
+        && active.kind != "L0"
+        && !processes.iter().any(|p| p["id"] == active.id.as_str())
+    {
+        return Err(format!(
+            "{} is being built: finish it before it is taken away",
+            active.name
+        ));
+    }
+    let renamed: Vec<Value> = processes
+        .iter()
+        .filter(|p| {
+            !before["processes"]
+                .as_array()
+                .is_some_and(|old| old.iter().any(|o| o["name"] == p["name"]))
+        })
+        .cloned()
+        .collect();
+    if !renamed.is_empty() {
+        let decided = store.decided_languages(run_id).map_err(err)?;
+        let language = register_language(&after, &decided)?;
+        if let Some(problem) =
+            register_name_problems(d.backend, &renamed, &language, d.call_timeout).await?
+        {
+            return Err(problem);
+        }
+    }
+    // A built process that is taken away leaves its model in the repository, outside the tree.
+    let left: Vec<&super::store::WorkItem> = items
+        .iter()
+        .filter(|item| item.kind != "L0" && item.model_id.is_some())
+        .filter(|item| !processes.iter().any(|p| p["id"] == item.id.as_str()))
+        .collect();
+    let mut note = adjustment_note(&before, changes);
+    for item in &left {
+        note.push_str(&format!(
+            " Modellen ”{}” finns kvar i repot utan plats i registret.",
+            item.name
+        ));
+    }
+    let left: Vec<&str> = left
+        .iter()
+        .filter_map(|item| item.model_id.as_deref())
+        .collect();
+    let _ = store.activity(
+        run_id,
+        d.job.epoch,
+        "register.adjusted",
+        &note,
+        json!({"changes": changes, "note": note, "left": left}),
+    );
+    store
+        .sync_work_items(
+            run_id,
+            &super::register::with_approved_changes(
+                processes.clone(),
+                &store.decision_history(run_id).map_err(err)?,
+            ),
+        )
+        .map_err(err)
+}
+
+/// Adds the business objects inside the flow to the scope: one an activity produces counts as
+/// given out, one an activity works on as taken in.
+fn add_passed_on(scope: &mut Value, flow: &Value) {
+    let steps = flow["steps"]
+        .as_array()
+        .or_else(|| flow["data"]["steps"].as_array());
+    for step in steps.into_iter().flatten() {
+        if step["objectType"] != "BUSINESS_OBJECT" {
+            continue;
+        }
+        for (side, key) in [("inputs", "secondaryOutputs"), ("outputs", "inputs")] {
+            if step[side].as_array().is_some_and(|flows| !flows.is_empty())
+                && let Some(scope) = scope.as_object_mut()
+                && let Some(list) = scope.entry(key).or_insert_with(|| json!([])).as_array_mut()
+            {
+                list.push(json!({"title": step["title"]}));
+            }
+        }
+    }
+}
+
+/// How the handovers of a flow compare with its model: the register's names that are a letter
+/// off the model's, and those the model does not hold (`true`: what it takes in).
+struct Unmatched {
+    renamed: Vec<(String, String)>,
+    missing: Vec<(bool, String)>,
+}
+
+/// The register names objects in the run's default language; the scope may answer in another,
+/// so every name of an object counts.
+fn unmatched(scope: &Value, taken: &[&str], given: &[&str]) -> Unmatched {
     let titles = |keys: &[&str]| -> Vec<String> {
         keys.iter()
             .flat_map(|key| scope[*key].as_array().into_iter().flatten())
@@ -3105,21 +3481,46 @@ fn missing_objects(scope: &Value, taken: &[&str], given: &[&str]) -> Option<Stri
                     .flatten()
                     .chain(std::iter::once(&object["title"]))
             })
-            .filter_map(|title| Some(title.as_str()?.trim().to_lowercase()))
+            .filter_map(|title| Some(title.as_str()?.trim().to_owned()))
             .collect()
     };
-    let inputs = titles(&["inputs"]);
-    let outputs = titles(&["outputs", "secondaryOutputs"]);
-    let missing: Vec<String> = taken
-        .iter()
-        .filter(|object| !inputs.contains(&object.trim().to_lowercase()))
-        .map(|object| format!("\"{object}\" as a business object the flow takes in"))
-        .chain(
-            given
+    let mut found = Unmatched {
+        renamed: Vec::new(),
+        missing: Vec::new(),
+    };
+    for (takes, objects, names) in [
+        (true, taken, titles(&["inputs"])),
+        (false, given, titles(&["outputs", "secondaryOutputs"])),
+    ] {
+        for object in objects {
+            let wanted = object.trim().to_lowercase();
+            if names.iter().any(|name| name.to_lowercase() == wanted) {
+                continue;
+            }
+            // A name the register misspells by a letter is the object that is already there.
+            match names
                 .iter()
-                .filter(|object| !outputs.contains(&object.trim().to_lowercase()))
-                .map(|object| format!("\"{object}\" as a business object the flow gives out")),
-        )
+                .find(|name| one_letter_apart(&name.to_lowercase(), &wanted))
+            {
+                Some(name) => found.renamed.push(((*object).to_owned(), name.clone())),
+                None => found.missing.push((takes, (*object).to_owned())),
+            }
+        }
+    }
+    found
+}
+
+/// What the model of a flow still lacks of its settled handovers, as the agent is told.
+fn missing_objects(scope: &Value, taken: &[&str], given: &[&str]) -> Option<String> {
+    let missing: Vec<String> = unmatched(scope, taken, given)
+        .missing
+        .iter()
+        .map(|(takes, object)| {
+            format!(
+                "\"{object}\" as a business object the flow {}",
+                if *takes { "takes in" } else { "gives out" }
+            )
+        })
         .collect();
     (!missing.is_empty()).then(|| {
         format!(
@@ -3127,6 +3528,37 @@ fn missing_objects(scope: &Value, taken: &[&str], given: &[&str]) -> Option<Stri
             missing.join(" and ")
         )
     })
+}
+
+/// Whether a question offers ways to go on rather than asking yes or no.
+fn asks_to_choose(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("alternativ b")
+        || text.contains("option b")
+        || text
+            .split_inclusive(['.', '?', '!', '\n', ':'])
+            .filter(|sentence| sentence.ends_with('?'))
+            .any(|sentence| {
+                let sentence = sentence.trim_start_matches(|c: char| !c.is_alphabetic());
+                sentence.starts_with("vilk") || sentence.starts_with("which")
+            })
+}
+
+/// Equal, or in a longer name different by one letter written, left out or added.
+fn one_letter_apart(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (mut long, mut short): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if long.len() < short.len() {
+        std::mem::swap(&mut long, &mut short);
+    }
+    if short.len() < 12 || long.len() - short.len() > 1 {
+        return false;
+    }
+    let at = long.iter().zip(&short).take_while(|(x, y)| x == y).count();
+    let skipped = usize::from(long.len() == short.len());
+    long.get(at + 1..) == short.get(at + skipped..)
 }
 
 pub(super) fn offered<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, tool: &str) -> bool {
@@ -3547,6 +3979,19 @@ async fn check_register<P: LlmProvider, B: Backend>(
         .ok_or("register needs a nonempty processes list")?;
     if let Some(problem) = super::register::new_register_error(processes) {
         return Err(problem);
+    }
+    // A process exists once; found twice, it is merged before it is built twice.
+    if !context::pilot_approved(store, run_id) {
+        let mut names = std::collections::HashSet::new();
+        if let Some(twice) = processes
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .find(|name| !names.insert(name.trim().to_lowercase()))
+        {
+            return Err(format!(
+                "two entries are named \"{twice}\": a process exists once. Merge them into one, under the area it belongs to, with the sourceIds of both"
+            ));
+        }
     }
     // The structure rests on the flows found in the sources. The user's approved
     // register is not judged again.
@@ -4017,6 +4462,16 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 }
                 return Err(PILOT_LOCKED.into());
             }
+            // After the approval the register is a draft the build corrects.
+            if item == "register" && context::pilot_approved(store, run_id) {
+                return match args.get("changes").and_then(Value::as_array) {
+                    Some(changes) if !changes.is_empty() => {
+                        adjust_register(d, changes).await?;
+                        Ok(json!({"ok": true, "note": "The register is corrected and the work list follows. Go on."}).to_string())
+                    }
+                    _ => Err(REGISTER_LOCKED.into()),
+                };
+            }
             // Only what is wrong is sent: JAIne writes it into the register.
             let corrected = match args.get("changes").and_then(Value::as_array) {
                 Some(changes) if item == "register" && !changes.is_empty() => {
@@ -4262,6 +4717,11 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     })
                     .unwrap_or_default(),
             };
+            // A plain question shows only yes and no unless it names its answers, and "which of
+            // these" cannot be answered with either.
+            if purpose.is_none() && request.options.is_empty() && asks_to_choose(&request.summary) {
+                return Err("this asks the user to choose, which yes and no cannot answer: put each way in options (a button each) with a label saying what is chosen. Do not ask at all what you can settle yourself, such as a spelling: reuse the object that is already there".into());
+            }
             if request.options.len() == 1 {
                 return Err("options needs at least two choices; leave it out for a question that is answered yes or no".into());
             }
@@ -4440,6 +4900,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                         .map_err(|_| "kindChange needs itemId and kind")
                 })
                 .transpose()?;
+            if let Some(why) =
+                stops_over_the_register(store, run_id, &request, kind_change.as_ref())
+                    .filter(|_| purpose.is_none())
+            {
+                return Err(why);
+            }
             store
                 .request_decision_traced(
                     run_id,
@@ -4665,6 +5131,8 @@ pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 pub(crate) struct RunBackend {
     pub(crate) reader: Arc<crate::mcp::StdioManager>,
     pub(crate) writer: Option<Arc<crate::mcp::StdioManager>>,
+    /// Only there while models of a step that is run again are still to be removed.
+    pub(crate) deleter: Option<Arc<crate::mcp::StdioManager>>,
 }
 
 fn as_value(result: crate::mcp::McpTextResult) -> Value {
@@ -4689,7 +5157,12 @@ impl Backend for RunBackend {
         // create_repository has no class, so the agent cannot reach it through the gate;
         // only an approved provision sends it, on a process that is not locked yet.
         let write = !matches!(gate::classify(tool), Some(ToolClass::Read));
-        let manager = if write {
+        // Only JAIne removes models: the run's writer has deleting switched off.
+        let manager = if tool == "delete_model" && self.deleter.is_some() {
+            self.deleter
+                .as_ref()
+                .ok_or_else(|| BackendError::NotSent("the run cannot delete".into()))?
+        } else if write {
             self.writer
                 .as_ref()
                 .ok_or_else(|| BackendError::NotSent("the run has no write connection".into()))?
@@ -4795,9 +5268,23 @@ impl super::engine::AgentFactory for ProviderAgent {
             } else {
                 None
             };
+            let undone = store
+                .pending_deletes(&run_id)
+                .is_ok_and(|models| !models.is_empty());
+            let deleter = if undone {
+                match crate::mcp::start_delete_process(&shared, &command, config.mcp_timeout_ms)
+                    .await
+                {
+                    Ok(manager) => Some(Arc::new(manager)),
+                    Err(error) => return block(&format!("modelM8 kunde inte starta: {error}")),
+                }
+            } else {
+                None
+            };
             let backend = RunBackend {
                 reader: shared.clone(),
                 writer: writer.clone(),
+                deleter: deleter.clone(),
             };
             let catalogue = match writer.as_ref().unwrap_or(&shared).marked_tools() {
                 Ok(tools) => tools,
@@ -4927,6 +5414,9 @@ impl super::engine::AgentFactory for ProviderAgent {
             .await;
             if let Some(writer) = writer {
                 let _ = writer.close().await;
+            }
+            if let Some(deleter) = deleter {
+                let _ = deleter.close().await;
             }
             if let End::Failed(why) = end {
                 block(&why);
@@ -5098,6 +5588,80 @@ mod register_name_tests {
 #[cfg(test)]
 mod handover_tests {
     use super::*;
+
+    #[test]
+    fn an_object_is_known_by_its_names_in_every_language() {
+        let found = serde_json::json!({"symbols": [{"title": "Avtalat pris", "titles": {
+            "sv": {"title": "Avtalat pris"}, "en": {"title": "Agreed price"}}}]});
+        assert_eq!(
+            super::object_names(&found),
+            [("Avtalat pris".to_owned(), vec!["Agreed price".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn what_one_activity_hands_to_the_next_is_given_out_too() {
+        let mut scope = serde_json::json!({"inputs": [], "outputs": [{"title": "Budget"}]});
+        let flow = serde_json::json!({"steps": [{"objectType": "BUSINESS_OBJECT", "title": "Roadmap",
+            "inputs": [{"title": "Koordinera"}], "outputs": [{"title": "Följa upp"}]}]});
+        assert!(super::missing_objects(&scope, &[], &["Roadmap"]).is_some());
+        super::add_passed_on(&mut scope, &flow);
+        assert!(super::missing_objects(&scope, &[], &["Roadmap"]).is_none());
+    }
+
+    #[test]
+    fn a_name_a_letter_off_is_the_models_and_a_missing_one_is_left_out() {
+        let scope = serde_json::json!({"inputs": [{"title": "Avtalat pris och startdatum"}],
+            "outputs": [{"title": "Kontrakt"}]});
+        let found = super::unmatched(
+            &scope,
+            &["Avtalad pris och startdatum"],
+            &["Inskickad offert"],
+        );
+        assert_eq!(
+            found.renamed,
+            [(
+                "Avtalad pris och startdatum".to_owned(),
+                "Avtalat pris och startdatum".to_owned()
+            )]
+        );
+        assert_eq!(found.missing, [(false, "Inskickad offert".to_owned())]);
+        let register = serde_json::json!({"processes": [{"id": "area", "handovers": [
+            {"from": "a", "to": "b", "object": "Inskickad offert"},
+            {"from": "b", "to": "c", "object": "Kontrakt"}]}]});
+        let changes =
+            super::handover_changes(&register, "a", "Inskickad offert", Some(false), None);
+        assert_eq!(
+            changes,
+            [
+                serde_json::json!({"id": "area", "handovers": [{"from": "b", "to": "c", "object": "Kontrakt"}]})
+            ]
+        );
+    }
+
+    #[test]
+    fn a_choice_is_told_from_a_yes_or_no() {
+        use super::asks_to_choose;
+        assert!(asks_to_choose(
+            "**Omfattning**\n- Alternativ A: x\n- Alternativ B: y\n\nVilket ska jag göra?"
+        ));
+        assert!(asks_to_choose("Which of the two shall I keep?"));
+        assert!(!asks_to_choose(
+            "Får jag lägga till tre rutor, vilket knyter ihop kartan?"
+        ));
+    }
+
+    #[test]
+    fn a_misspelled_letter_is_the_same_object() {
+        use super::one_letter_apart;
+        assert!(one_letter_apart(
+            "avtalat pris och startdatum",
+            "avtalad pris och startdatum"
+        ));
+        assert!(one_letter_apart("kvalificerad post", "kvalificerade post"));
+        assert!(!one_letter_apart("signerat avtal", "signerad avtalet"));
+        assert!(!one_letter_apart("order 1", "order 2"));
+    }
 
     #[test]
     fn a_handover_counts_in_any_language_of_the_object() {

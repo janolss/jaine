@@ -344,8 +344,13 @@ async function openPhase(phase) {
       title.textContent = decision.title || "Beslut";
       const when = document.createElement("p");
       when.className = "ims-muted";
-      const answer = decision.status === "approved" ? "Godkänt" : "Nej";
-      when.textContent = [answer, clock(decision.at), decision.note].filter(Boolean).join(" · ");
+      // A choice between buttons of its own is told by the label chosen, not as yes or no.
+      const chosen = decision.options?.length >= 2;
+      const answer = decision.status === "approved" ? (chosen ? `Valt: ${decision.options[0]}` : "Godkänt")
+        : chosen ? "" : "Nej";
+      // The approval's note repeats the label that is already shown.
+      const note = chosen && decision.status === "approved" ? "" : decision.note;
+      when.textContent = [answer, clock(decision.at), note].filter(Boolean).join(" · ");
       const summary = document.createElement("div");
       renderText(summary, decision.summary || "");
       entry.append(title, when, summary);
@@ -372,7 +377,8 @@ function confirmRedo(phase, record, mustStop) {
   $("redo-confirm").hidden = false;
   $("redo-yes").hidden = false;
   $("redo-yes").disabled = false;
-  $("redo-new-run").hidden = !record.newRun;
+  $("redo-new-run").hidden = !record.newRun && !record.mayRename;
+  $("redo-keep-row").hidden = !record.newRun;
   $("redo-name").value = record.name || "";
   $("redo-keep-read").checked = false;
   const effect = record.newRun
@@ -380,17 +386,26 @@ function confirmRedo(phase, record, mustStop) {
     : record.models.length
       ? `Besluten från det här steget upphör att gälla, och ${record.models.length} modeller tas bort ur repot:`
       : "Besluten från det här steget upphör att gälla. Inga modeller tas bort.";
-  $("redo-effect").textContent = mustStop ? `Körningen avbryts först. ${effect}` : effect;
-  $("redo-models").replaceChildren(...record.models.map(([, title]) => {
+  // Running the pilot again asks for a repository name and says nothing about what was made.
+  $("redo-effect").textContent = record.mayRename
+    ? ""
+    : mustStop ? `Körningen avbryts först. ${effect}` : effect;
+  $("redo-models").replaceChildren(...(record.mayRename ? [] : record.models).map(([, title]) => {
     const item = document.createElement("li");
     item.textContent = title;
     return item;
   }));
+  $("redo-name-label").textContent = record.mayRename ? "Reponamn" : "Namn på nytt tomt repo";
   $("redo-yes").onclick = () => runAgain(phase, record);
 }
 async function runAgain(phase, record) {
   $("redo-yes").disabled = true;
   $("redo-problem").textContent = "";
+  if (record.mayRename && !$("redo-name").value.trim()) {
+    $("redo-problem").textContent = "Ange ett reponamn.";
+    $("redo-yes").disabled = false;
+    return;
+  }
   try {
     if (WORKING.includes(run.state)) {
       await command("stop");
@@ -398,14 +413,18 @@ async function runAgain(phase, record) {
         await new Promise(resolve => setTimeout(resolve, 1000));
       }
       // Stopping may have changed what there is to remove: it is shown again before the yes.
-      await openPhase(phase);
-      return;
+      if (!record.mayRename) {
+        await openPhase(phase);
+        return;
+      }
     }
     const done = await request(phasePath(phase), {
       method: "POST",
       body: JSON.stringify({ confirm: true, keepRead: $("redo-keep-read").checked,
-        name: record.newRun ? $("redo-name").value : null }),
+        name: record.newRun || record.mayRename ? $("redo-name").value : null }),
     });
+    // The same run goes on: the address stays, so nothing reloads the panel away.
+    closePhase();
     params.set("runId", done.runId);
     location.replace(`${location.pathname}?${params}#${encodeURIComponent(token)}`);
   } catch (error) {

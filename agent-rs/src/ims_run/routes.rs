@@ -364,10 +364,30 @@ pub(crate) async fn phase(
     if let Err(response) = visible_run(&state, &engine, &run_id).await {
         return response;
     }
-    match engine.store.phase_record(&run_id, &phase) {
-        Ok(record) => respond(StatusCode::OK, json!(record)),
-        Err(error) => error_response(error, None),
+    let mut record = match engine.store.phase_record(&run_id, &phase) {
+        Ok(record) => record,
+        Err(error) => return error_response(error, None),
+    };
+    let gone = match phase.as_str() {
+        "preparation" => None,
+        _ => gone_repository(&state, &engine, &run_id).await,
+    };
+    if let Some(name) = &gone {
+        // Nothing can be removed from a repository that is not there.
+        record.models.clear();
+        if phase == "pilot_review" {
+            if record.blocked.as_deref() == Some(super::store::UNRESOLVED) {
+                record.blocked = None;
+            }
+        } else {
+            record.blocked = Some(format!(
+                "Repot ”{name}” finns inte längre i 2c8. Kör om från steg 2 så skapas det på nytt."
+            ));
+        }
     }
+    let mut body = json!(record);
+    body["gone"] = json!(gone);
+    respond(StatusCode::OK, body)
 }
 
 /// Runs a step, and the steps after it, again.
@@ -393,12 +413,46 @@ pub(crate) async fn redo(
     if let Err(response) = visible_run(&state, &engine, &run_id).await {
         return response;
     }
+    let mut name = redo
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    if matches!(phase.as_str(), "build" | "delivery")
+        && let Some(old) = gone_repository(&state, &engine, &run_id).await
+    {
+        let why = format!("Repot ”{old}” finns inte längre i 2c8. Kör om från steg 2.");
+        return respond(StatusCode::CONFLICT, json!({"error": why}));
+    }
+    if phase == "pilot_review" {
+        // A deleted repository is made again under its old name when none is given.
+        if name.is_none() {
+            name = gone_repository(&state, &engine, &run_id).await;
+        }
+        // The same name as before: the repository is removed, to be made anew.
+        if let Some(name) = name.as_deref()
+            && let Err(why) = remove_repository(&state, &engine, &run_id, name).await
+        {
+            return respond(StatusCode::CONFLICT, json!({"error": why}));
+        }
+    }
+    // A new repository must have a free name. Said before anything of the run is touched.
+    if let Some(name) = name.as_deref()
+        && matches!(phase.as_str(), "preparation" | "pilot_review")
+        && let Some(refusal) = taken_name(&state, name).await
+    {
+        return respond(StatusCode::CONFLICT, json!({"error": refusal}));
+    }
     let started = if phase == "preparation" {
         engine
             .store
-            .redo_from_start(&run_id, redo.name.as_deref(), redo.keep_read)
+            .redo_from_start(&run_id, name.as_deref(), redo.keep_read)
     } else {
-        engine.store.redo(&run_id, &phase).map(|()| run_id.clone())
+        engine
+            .store
+            .redo(&run_id, &phase, name.as_deref())
+            .map(|()| run_id.clone())
     };
     match started {
         Ok(started) => {
@@ -406,6 +460,120 @@ pub(crate) async fn redo(
             respond(StatusCode::OK, json!({"runId": started}))
         }
         Err(error) => error_response(error, None),
+    }
+}
+
+/// A reading connection to 2c8, and how long to wait for it.
+fn reader(state: &AppState) -> Option<(super::agent::RunBackend, std::time::Duration)> {
+    let reader = state.config.modelm8_process.clone()?;
+    Some((
+        super::agent::RunBackend {
+            reader,
+            writer: None,
+            deleter: None,
+        },
+        std::time::Duration::from_millis(state.config.mcp_timeout_ms),
+    ))
+}
+
+/// The name of the run's repository, when 2c8 says that it is not there any more.
+async fn gone_repository(state: &AppState, engine: &Engine, run_id: &str) -> Option<String> {
+    let view = engine.store.view(run_id).ok()??;
+    let id = view.repository_id?;
+    let name = view.new_repository_name.or(view.approved_repository_name)?;
+    let (backend, timeout) = reader(state)?;
+    match super::provision::exists(&backend, &id, timeout).await {
+        Ok(false) => Some(name),
+        _ => None,
+    }
+}
+
+/// When `name` is what the run's repository is called and it is still in 2c8, deletes it.
+async fn remove_repository(
+    state: &AppState,
+    engine: &Engine,
+    run_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let failed = |why: &str| format!("Repot ”{name}” kunde inte tas bort: {why}");
+    let view = match engine.store.view(run_id) {
+        Ok(Some(view)) => view,
+        _ => return Err(failed("körningen kunde inte läsas")),
+    };
+    let created = view.new_repository_name.is_some();
+    let old = view.new_repository_name.or(view.approved_repository_name);
+    let (Some(id), Some(old)) = (view.repository_id, old) else {
+        return Ok(());
+    };
+    if old.to_lowercase() != name.to_lowercase() {
+        return Ok(());
+    }
+    let (backend, timeout) = reader(state).ok_or_else(|| failed("2c8 är inte anslutet"))?;
+    if !super::provision::exists(&backend, &id, timeout)
+        .await
+        .map_err(|why| failed(&why))?
+    {
+        return Ok(());
+    }
+    // Nothing is deleted for a step that cannot be run again.
+    let record = engine
+        .store
+        .phase_record(run_id, "pilot_review")
+        .map_err(|error| failed(&error.to_string()))?;
+    if let Some(why) = record.blocked.filter(|why| why != super::store::UNRESOLVED) {
+        return Err(why);
+    }
+    if !created {
+        return Err(format!(
+            "Repot ”{old}” fanns före körningen. Ange ett nytt reponamn."
+        ));
+    }
+    let command = state
+        .config
+        .modelm8_command
+        .clone()
+        .ok_or_else(|| failed("2c8 är inte anslutet"))?;
+    let writer =
+        crate::mcp::start_delete_process(&backend.reader, &command, state.config.mcp_timeout_ms)
+            .await
+            .map_err(|error| failed(&error.to_string()))?;
+    let writer = Arc::new(writer);
+    let mut result = Ok(());
+    for (tool, arguments) in [
+        ("lock_write_repository", json!({"repositoryId": id})),
+        (
+            "delete_repository",
+            json!({"repositoryId": id, "confirmName": old}),
+        ),
+    ] {
+        let arguments = arguments.as_object().cloned().unwrap_or_default();
+        if let Err(error) = crate::mcp::call_run_tool(&writer, tool, arguments).await {
+            use crate::mcp::RunCallError::{NotSent, Rejected, Unknown};
+            let (NotSent(why) | Rejected(why) | Unknown(why)) = error;
+            result = Err(failed(&why));
+            break;
+        }
+    }
+    let _ = writer.close().await;
+    result
+}
+
+/// Why a new repository cannot be called `name`, when it cannot.
+async fn taken_name(state: &AppState, name: &str) -> Option<String> {
+    let unchecked = || {
+        Some(format!(
+            "Kunde inte kontrollera om ”{name}” är ledigt. Försök igen."
+        ))
+    };
+    let Some((backend, timeout)) = reader(state) else {
+        return unchecked();
+    };
+    match super::provision::named(&backend, name, timeout).await {
+        Ok(found) if found.is_empty() => None,
+        Ok(_) => Some(format!(
+            "Det finns redan ett repo som heter ”{name}”. Ange ett annat namn."
+        )),
+        Err(_) => unchecked(),
     }
 }
 

@@ -20,7 +20,16 @@ pub(super) fn load(tx: &Transaction, run_id: &str) -> Result<Option<Row>, StoreE
                     instruction_version: r.get(6)?,
                     source_manifest_id: r.get(7)?,
                     repository_id: r.get(8)?,
-                    pending_decision: from_json(r.get(9)?),
+                    // Also a question stored by an earlier version presents what its buttons have.
+                    pending_decision: from_json(r.get(9)?).map(
+                        |mut decision: super::super::PendingDecision| {
+                            decision.summary = super::decision_text::without_other_answers(
+                                &decision.summary,
+                                decision.options.len() < 2,
+                            );
+                            decision
+                        },
+                    ),
                     mandate: from_json(r.get(10)?),
                     last_checkpoint: from_json(r.get(11)?),
                     stop_info: from_json(r.get(12)?),

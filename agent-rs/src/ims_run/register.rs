@@ -22,6 +22,18 @@ pub(crate) fn structure_error(processes: &[Value]) -> Option<String> {
     check(processes, false)
 }
 
+/// The register read in the sources is a draft: what the build shows is laid over it. The
+/// approved artifact stays as it was, so that no approval goes stale. A change that no longer
+/// fits is passed over.
+pub(crate) fn with_adjustments(register: &mut Value, adjustments: &[Value]) {
+    for change in adjustments
+        .iter()
+        .flat_map(|adjustment| adjustment["changes"].as_array().into_iter().flatten())
+    {
+        let _ = apply_changes(register, std::slice::from_ref(change));
+    }
+}
+
 /// The register's processes as they hold after the changes of kind and the splits the user has
 /// approved, in the order they were decided. The register itself is left as it was approved.
 pub(crate) fn with_approved_changes(mut processes: Vec<Value>, history: &[Value]) -> Vec<Value> {

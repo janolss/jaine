@@ -351,7 +351,7 @@ fn work_review_kind_ok(
         .flatten();
     if kind.as_deref() != Some(item.form.as_str()) {
         return Err(StoreError::Invalid(format!(
-            "{} is a {} in the register ({}). Review it with review_process_model overviewKind \"{}\"{}, then finish the item. If the sources do not support that kind, ask the user to change it with ims_request_decision and kindChange",
+            "{} is a {} in the register ({}). Review it with review_process_model overviewKind \"{}\"{}, then finish the item. If the sources do not support that kind, ask the user to change it with ims_request_decision and kindChange; a flow with handovers stays a flow, also when some of them do not fit",
             item.name,
             item.form_name(),
             item.form,
@@ -582,6 +582,55 @@ impl Store {
                     "INSERT OR IGNORE INTO work_items (run_id, item_id, position, kind, name, parent, band, status, model_id, form) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                     params![run_id, id, position as i64, kind, name, text("parent"), text("band"), if pilot.is_some() { "done" } else { "todo" }, pilot, form],
                 )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Brings the list up to a register that was changed during the build: processes are
+    /// added, renamed, moved and taken away. The item worked on is left, and an overview that
+    /// gets or loses a process needs work again.
+    pub(crate) fn sync_work_items(
+        &self,
+        run_id: &str,
+        processes: &[Value],
+    ) -> Result<(), StoreError> {
+        let listed: std::collections::HashSet<&str> =
+            processes.iter().filter_map(|p| p["id"].as_str()).collect();
+        let before = self.work_items(run_id)?;
+        self.seed_work_items(run_id, processes, None)?;
+        self.tx(|tx| {
+            let redraw = |id: Option<&str>| -> Result<(), StoreError> {
+                tx.execute(
+                    "UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'",
+                    params![run_id, id],
+                )?;
+                Ok(())
+            };
+            for item in &before {
+                if item.kind != "L0" && item.status != "active" && !listed.contains(item.id.as_str()) {
+                    tx.execute(
+                        "DELETE FROM work_items WHERE run_id=?1 AND item_id=?2",
+                        params![run_id, item.id],
+                    )?;
+                    redraw(item.parent.as_deref())?;
+                }
+            }
+            for (position, process) in processes.iter().enumerate() {
+                let (Some(id), Some(level)) = (process["id"].as_str(), process["level"].as_str()) else {
+                    continue;
+                };
+                let parent = process["parent"].as_str();
+                let name = process["name"].as_str().filter(|_| level != "L0");
+                tx.execute(
+                    "UPDATE work_items SET position=?3, name=COALESCE(?4,name), parent=?5 WHERE run_id=?1 AND item_id=?2",
+                    params![run_id, id, position as i64, name, parent],
+                )?;
+                let old = before.iter().find(|item| item.id == id);
+                if old.is_none_or(|old| old.parent.as_deref() != parent) {
+                    redraw(parent)?;
+                    redraw(old.and_then(|old| old.parent.as_deref()))?;
+                }
             }
             Ok(())
         })

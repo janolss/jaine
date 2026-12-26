@@ -136,6 +136,94 @@ pub(super) fn sections(summary: &str) -> String {
     kept.join("\n").trim().to_owned()
 }
 
+/// The words of a line without bullet, bold or quote marks, in lower case.
+fn plain(line: &str) -> String {
+    line.replace(['*', '_', '`', '"', '”', '“'], "")
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '•' | '>' | '#'))
+        .to_lowercase()
+}
+
+/// Whether the text speaks of an answer that no button has. `yes_no`: the buttons are yes and
+/// no, so those words are theirs; otherwise the buttons have labels of their own.
+pub(crate) fn names_an_answer(text: &str, yes_no: bool) -> bool {
+    let text = plain(text);
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let other = words
+        .iter()
+        .any(|word| *word == "antingen" || *word == "either" || word.starts_with("alternativ"))
+        || words
+            .windows(2)
+            .any(|pair| matches!(pair[0], "option" | "val") && pair[1].len() == 1);
+    let yes_or_no = words
+        .iter()
+        .any(|word| matches!(*word, "ja" | "nej" | "yes"))
+        || words.windows(2).any(|pair| pair == ["if", "no"])
+        || [
+            "om du godkänner",
+            "om du inte godkänner",
+            "om du avvisar",
+            "if you approve",
+            "if you decline",
+            "if you reject",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase));
+    other || (!yes_no && yes_or_no)
+}
+
+/// Whether a line is one way among several: `A) …`, `(b) …`, `1. Ja …`.
+fn is_listed_choice(line: &str) -> bool {
+    let line = line.trim_start_matches('(');
+    let mut chars = line.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('a'..='d'), Some(')' | ':'))
+    )
+}
+
+/// The agent's text without the answers that no button has, so that the text never presents
+/// other ways to go on than the buttons do.
+pub(crate) fn without_other_answers(text: &str, yes_no: bool) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut skipping = false;
+    for line in text.replace("\\n", "\n").lines() {
+        let words = plain(line);
+        if let Some(name) = heading(line) {
+            let name = name.to_lowercase();
+            skipping = names_an_answer(&name, yes_no)
+                || name.starts_with("val")
+                || name.contains("choice");
+            if skipping {
+                continue;
+            }
+        }
+        if skipping || is_listed_choice(&words) {
+            continue;
+        }
+        // A line that starts with an answer is about it to its end.
+        let start: String = words.chars().take(24).collect();
+        if !words.is_empty() && names_an_answer(&start, yes_no) {
+            continue;
+        }
+        let rest: String = line
+            .split_inclusive(". ")
+            .flat_map(|part| part.split_inclusive("? "))
+            .filter(|sentence| !names_an_answer(sentence, yes_no))
+            .collect();
+        if !rest.trim().is_empty() || line.trim().is_empty() {
+            kept.push(rest.trim_end().to_owned());
+        }
+    }
+    let mut out = kept.join("\n");
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n");
+    }
+    out.trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +262,21 @@ mod tests {
     fn a_text_without_sections_is_kept() {
         assert_eq!(sections("  Bara en rad.  "), "Bara en rad.");
         assert_eq!(sections("Fråga?\n\n**Repo:**\n- T7-5"), "");
+    }
+
+    #[test]
+    fn the_text_presents_no_other_answers_than_the_buttons() {
+        let summary = "Kartan stämmer inte med modellerna.\n\n**Omfattning**\n- Registret säger en sak\n\n**Om ja** (rekommenderat): kartan byggs; registret lämnas.\n**Om nej**: modellerna justeras.\n\n**Alternativ**\n- Följ modellerna\n- Följ registret\n\n**Underlag**\n- Sales Practice. Alternativ A är enklast.\n- A) följ registret\nSvara ja eller nej.";
+        assert_eq!(
+            without_other_answers(summary, false),
+            "Kartan stämmer inte med modellerna.\n\n**Omfattning**\n- Registret säger en sak\n\n**Underlag**\n- Sales Practice."
+        );
+        // With yes and no on the buttons those words stay; other ways do not.
+        let asked =
+            "Ska kartan byggas?\nJa: den byggs.\nNej: inget skrivs.\nAlternativ B: något annat.";
+        assert_eq!(
+            without_other_answers(asked, true),
+            "Ska kartan byggas?\nJa: den byggs.\nNej: inget skrivs."
+        );
     }
 }

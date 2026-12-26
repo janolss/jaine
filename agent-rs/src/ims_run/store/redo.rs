@@ -7,6 +7,9 @@ use serde::Serialize;
 
 use super::*;
 
+pub(crate) const UNRESOLVED: &str =
+    "En ändring har oklart utfall. Välj Fortsätt så att den kontrolleras.";
+
 pub(crate) const REDO_PHASES: [&str; 4] = ["preparation", "pilot_review", "build", "delivery"];
 
 /// What a step was approved on, and what running it again would remove.
@@ -19,6 +22,8 @@ pub(crate) struct PhaseRecord {
     /// Why the step cannot be run again, when it cannot.
     pub(crate) blocked: Option<String>,
     pub(crate) new_run: bool,
+    /// The step can be run again in a new repository, when the user names one.
+    pub(crate) may_rename: bool,
     /// The name proposed for the new repository of a new run.
     pub(crate) name: Option<String>,
 }
@@ -114,8 +119,18 @@ fn record(tx: &Transaction, row: &Row, phase: &str) -> Result<PhaseRecord, Store
         let request: Value = serde_json::from_str(&request).unwrap_or(Value::Null);
         let purpose = request["purpose"].as_str().unwrap_or("");
         if phase_of(purpose, pilot_approved) == phase {
+            let labels: Vec<&Value> = request["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|option| &option["label"])
+                .collect();
+            let summary = super::decision_text::without_other_answers(
+                request["summary"].as_str().unwrap_or(""),
+                labels.len() < 2,
+            );
             decisions.push(
-                json!({"title": request["title"], "summary": request["summary"],
+                json!({"title": request["title"], "summary": summary, "options": labels,
                 "status": status, "note": note, "at": at}),
             );
         }
@@ -135,7 +150,7 @@ fn record(tx: &Transaction, row: &Row, phase: &str) -> Result<PhaseRecord, Store
     } else if !new_run && boundary.is_none() {
         Some("Körningen har inte kommit till det steget.".to_owned())
     } else if !new_run && unresolved_count(tx, &row.run_id)? > 0 {
-        Some("En ändring har oklart utfall. Välj Fortsätt så att den kontrolleras.".to_owned())
+        Some(UNRESOLVED.to_owned())
     } else {
         None
     };
@@ -151,6 +166,7 @@ fn record(tx: &Transaction, row: &Row, phase: &str) -> Result<PhaseRecord, Store
         models,
         blocked,
         new_run,
+        may_rename: phase == "pilot_review",
         name: name
             .filter(|_| new_run)
             .map(|name| match row.repository_id {
@@ -226,10 +242,26 @@ impl Store {
         })
     }
 
-    /// Winds the run back to the start of a later step and queues it.
-    pub(crate) fn redo(&self, run_id: &str, phase: &str) -> Result<(), StoreError> {
+    /// Winds the run back to the start of a later step and queues it. With a repository name
+    /// the pilot step is run in a new repository of that name, and the old one is left alone.
+    pub(crate) fn redo(
+        &self,
+        run_id: &str,
+        phase: &str,
+        repository: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let repository = repository
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && phase == "pilot_review");
         self.tx(|tx| {
             let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            // What was being written to the old repository does not matter in a new one.
+            if repository.is_some() {
+                tx.execute(
+                    "UPDATE operations SET state='failed' WHERE run_id=?1 AND state IN ('intent','unknown')",
+                    [run_id],
+                )?;
+            }
             let found = record(tx, &row, phase)?;
             if let Some(why) = found.blocked {
                 return Err(StoreError::Invalid(why));
@@ -237,11 +269,27 @@ impl Store {
             let (kept, _) = boundary(tx, run_id, phase)?
                 .filter(|_| !found.new_run)
                 .ok_or_else(|| StoreError::Invalid("unknown phase".into()))?;
+            // A new repository takes the pilot's permission anew, from the preparation.
+            let kept = match repository {
+                Some(_) => tx.query_row(
+                    "SELECT rowid FROM decisions WHERE run_id=?1 AND status='approved'
+                     AND json_extract(request,'$.purpose')='preparation_review'
+                     ORDER BY rowid DESC LIMIT 1",
+                    [run_id],
+                    |r| r.get(0),
+                )?,
+                None => kept,
+            };
             tx.execute(
                 "UPDATE decisions SET status='superseded' WHERE run_id=?1 AND rowid>?2",
                 params![run_id, kept],
             )?;
-            for (model, title) in &found.models {
+            if repository.is_some() {
+                for table in ["models", "model_reviews", "redo_deletes"] {
+                    tx.execute(&format!("DELETE FROM {table} WHERE run_id=?1"), [run_id])?;
+                }
+            }
+            for (model, title) in found.models.iter().filter(|_| repository.is_none()) {
                 tx.execute(
                     "INSERT OR IGNORE INTO redo_deletes(run_id,model_id,title) VALUES (?1,?2,?3)",
                     params![run_id, model, title],
@@ -290,7 +338,38 @@ impl Store {
                     [run_id],
                 )?;
             }
-            if let Some(repository) = row.repository_id.clone() {
+            if let Some(name) = repository {
+                let languages = decided_languages(tx, run_id)?;
+                let new = NewRepository {
+                    name: name.to_owned(),
+                    primary_locale: languages
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| StoreError::Invalid("no languages are decided".into()))?,
+                    secondary_locale: languages.get(1).cloned(),
+                };
+                tx.execute(
+                    "INSERT INTO new_repository_targets(run_id,name) VALUES (?1,?2)
+                     ON CONFLICT(run_id) DO UPDATE SET name=excluded.name",
+                    params![run_id, name],
+                )?;
+                tx.execute(
+                    "INSERT INTO provisions (run_id, request, sent) VALUES (?1,?2,0)
+                     ON CONFLICT(run_id) DO UPDATE SET request=excluded.request, sent=0",
+                    params![run_id, json_text(&new)],
+                )?;
+                release(tx, run_id)?;
+                row.repository_id = None;
+                // The pilot the user chose is approved again, also when it was asked for on
+                // its own: its permission then comes with the new repository.
+                tx.execute(
+                    "UPDATE decisions SET request=json_set(request,'$.pilotTitle',
+                       (SELECT title FROM pilot_scope WHERE run_id=?1))
+                     WHERE rowid=?2 AND json_extract(request,'$.pilotTitle') IS NULL
+                       AND EXISTS(SELECT 1 FROM pilot_scope WHERE run_id=?1)",
+                    params![run_id, kept],
+                )?;
+            } else if let Some(repository) = row.repository_id.clone() {
                 reserve(tx, &row, &repository)?;
             }
             row.pending_decision = None;
@@ -305,7 +384,10 @@ impl Store {
                 json!({"phase": phase, "removedModels": found.models.len()}),
             )];
             // The permission the kept approval gave holds again.
-            if phase == "pilot_review" {
+            if repository.is_some() {
+                // Granted when the new repository has been created.
+                row.mandate = None;
+            } else if phase == "pilot_review" {
                 let request: String = tx.query_row(
                     "SELECT request FROM decisions WHERE rowid=?1",
                     [kept],

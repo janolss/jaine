@@ -31,7 +31,7 @@ Rules of the run:\n\
 pilot, document root, mandate limits). Search first. State reasonable, reversible assumptions in your notes and move on.\n\
 - Ask for a human decision (ims_request_decision) only for an explicit gate in the assignment, for permission to \
 write, to have a repository created, or for a real obstacle that needs a business decision or new material. Say what you already did to resolve it.\n\
-- The summary of a decision is read by a person who has not followed your work. Start with the question itself, in plain words that end with a question mark, then say what happens if the user approves and what happens if the user declines. When the user is to choose between ways of going on, put each in the options of ims_request_decision (a button each) instead of asking yes or no, and never leave alternatives as a loose line. Use the words of the business, not tool or modelling terms. Then short sections with a bold line (**Omfattning**) and '- ' bullet points; never one long paragraph.\n\
+- The summary of a decision is read by a person who has not followed your work. Start with the question itself, in plain words that end with a question mark, The buttons are the only ways the user can answer, and the text never presents other ones. When the user is to choose between ways of going on, put each in the options of ims_request_decision (a button each) and write them nowhere else: no yes and no, no A and B, no list of alternatives. Without options the buttons are yes and no: say what happens on each. Use the words of the business, not tool or modelling terms. Then short sections with a bold line (**Omfattning**) and '- ' bullet points; never one long paragraph.\n\
 - Never write identifiers (UUIDs, ids) in anything the user reads: decision text, step labels, notes to the user, chat replies. Name things by their titles. Identifiers belong in tool arguments only.\n\
 - You cannot write to 2c8 until a decision has been approved: first request one that names the target repository \
 and what you will do (create, modify). After approval build directly: JAIne locks modelM8 to that repository itself. \
@@ -433,7 +433,9 @@ pub(super) fn register_value(store: &Store, view: &RunView) -> Option<Value> {
         .artifact_id
         .as_deref()?;
     let (_, content, _) = store.artifact(&view.run_id, id).ok().flatten()?;
-    serde_json::from_str::<Value>(&content).ok()
+    let mut register = serde_json::from_str::<Value>(&content).ok()?;
+    super::register::with_adjustments(&mut register, &store.register_adjustments(&view.run_id));
+    Some(register)
 }
 
 pub(super) fn register_entries(store: &Store, view: &RunView) -> Option<Vec<Value>> {
@@ -602,9 +604,12 @@ fn draw_into(
             "sideLoops",
             "parallelTracks",
             "lockBosToDetailScope",
-            "modelId",
         ] {
             args.remove(key);
+        }
+        // The map is drawn in the item's own model, which the write check asks for.
+        if let Some(own) = &area.model_id {
+            args.insert("modelId".into(), own.clone().into());
         }
         args.insert("handovers".into(), handovers.into());
     }
@@ -756,7 +761,7 @@ fn work_items(store: &Store, view: &RunView, build: bool) -> Option<(String, Str
                     out.push_str(&format!("  not built yet: {}\n", waiting.join("; ")));
                 }
             }
-            out.push_str("Work on this item only. Its sources and process card are in the register entry below. When its model is built, read back and reviewed without errors, call ims_work_item finish with the modelId; JAIne then gives you the next item with a fresh context.\n");
+            out.push_str("Work on this item only. Its sources and process card are in the register entry below. When its model is built, read back and reviewed without errors, call ims_work_item finish with the modelId; JAIne then gives you the next item with a fresh context.\nThe register is a draft from reading the sources. Where the sources show another name, input, output, handover or process, correct it with ims_record_plan_item (itemId \"register\", changes) and go on; do not ask the user about it.\n");
         }
         None if done == items.len() => out.push_str(
             "All work items are done. Continue with consolidation and the remaining checks.\n",
@@ -1444,6 +1449,15 @@ mod drawing_tests {
         args.insert("chain".into(), serde_json::json!([]));
         draw_into(&register, &items, "create_process_map", &mut args);
         assert!(!args.contains_key("chain"));
+        // The target model stays, and is filled in when the item already has one.
+        args.insert("modelId".into(), "m-area".into());
+        draw_into(&register, &items, "create_process_map", &mut args);
+        assert_eq!(args["modelId"], "m-area");
+        items[3].model_id = Some("m-own".into());
+        args.remove("modelId");
+        draw_into(&register, &items, "create_process_map", &mut args);
+        assert_eq!(args["modelId"], "m-own");
+        items[3].model_id = None;
         assert_eq!(
             args["detailModelIds"],
             serde_json::json!(["m-a", "m-b", "m-c"])

@@ -834,6 +834,43 @@ fn approved_pilot_in(key: &str, languages: &[&str]) -> (Arc<Store>, String, i64)
 }
 
 #[test]
+fn the_agent_is_told_which_button_approved_a_choice() {
+    let (store, run, epoch) = approved_pilot("chosen-button");
+    let choice = |label: &str| crate::ims_run::DecisionOption {
+        label: label.into(),
+        consequence: format!("{label} sker."),
+    };
+    let asked = store
+        .request_decision(
+            &run,
+            epoch,
+            &DecisionRequest {
+                title: "Dubbletterna".into(),
+                summary: "Två processer har samma namn.".into(),
+                evidence: vec![],
+                repository_id: None,
+                classes: vec![],
+                area: None,
+                new_repository: None,
+                languages: vec![],
+                options: vec![choice("Låt dem kvar"), choice("Åtgärda dubbletterna")],
+            },
+        )
+        .unwrap();
+    let mut approve = cmd(
+        "first",
+        store.view(&run).unwrap().unwrap().revision,
+        CommandKind::Approve,
+    );
+    approve.decision_id = Some(asked.decision_id);
+    store.command(&run, &approve).unwrap();
+    assert_eq!(
+        store.decision_history(&run).unwrap().last().unwrap()["note"],
+        "Jag väljer: Låt dem kvar. Låt dem kvar sker."
+    );
+}
+
+#[test]
 fn a_preparation_review_is_refused_once_the_build_is_approved() {
     let (store, run, epoch) = approved_pilot("late-preparation");
     let evidence: Vec<String> = store
@@ -3919,7 +3956,13 @@ pub(crate) mod agent_loop {
             "the registration must be recorded so that it is not repeated"
         );
         assert_eq!(
-            backend.tools()[..11],
+            // JAIne's own reading of the objects already there is left out.
+            backend
+                .tools()
+                .into_iter()
+                .filter(|tool| !tool.contains("search_symbols"))
+                .take(11)
+                .collect::<Vec<_>>(),
             [
                 // Filed with its type and a list, before anything is written.
                 "list_document_types",
@@ -3937,7 +3980,8 @@ pub(crate) mod agent_loop {
                 "review_process_model",
             ]
         );
-        let calls = backend.calls.lock().unwrap();
+        let mut calls = backend.calls.lock().unwrap().clone();
+        calls.retain(|call| !call.0.contains("search_symbols"));
         assert_eq!(calls[2].1["documentTypeIds"], json!(["template"]));
         assert_eq!(
             calls[2].1["relativePath"],
@@ -5810,6 +5854,73 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn the_build_corrects_the_register_it_was_approved_with() {
+        let (store, run, epoch) = super::build_items("register-draft");
+        let register = json!({"processes": [
+            {"id":"a","name":"Alpha","level":"L1","kind":"flow","sourceIds":["s1"],
+             "handovers":[{"from":"b","to":"c","object":"Avtalad pris och startdatum"}]},
+            {"id":"b","name":"Beta","level":"L2","kind":"detail","parent":"a","sourceIds":["s1"]},
+            {"id":"c","name":"Gamma","level":"L2","kind":"detail","parent":"a","sourceIds":["s1"]},
+        ]});
+        let artifact = store
+            .save_artifact(
+                &run,
+                epoch,
+                "register",
+                "analysis",
+                &register.to_string(),
+                &json!([]),
+            )
+            .unwrap();
+        store
+            .record_plan_evidence(&run, epoch, "register", &artifact.artifact_id)
+            .unwrap();
+        let provider = Provider::new(vec![
+            vec![(
+                "ims_record_plan_item",
+                json!({"itemId":"register", "artifactId": artifact.artifact_id,
+                    "changes":[{"id":"c","remove":true},
+                               {"id":"b","output":"Avtalat pris och startdatum"}]}),
+            )],
+            // The register is no reason to stop and ask.
+            vec![(
+                "ims_request_decision",
+                json!({"title":"Registret", "summary":"Får registret ändras?"}),
+            )],
+            vec![("ims_block", json!({"reason":"slut"}))],
+        ]);
+        run_drive(
+            &store,
+            &Mock::new(Mode::Ok),
+            &provider,
+            &job(&store, &run, epoch, RunMode::Fresh),
+        )
+        .await;
+        let view = store.view(&run).unwrap().unwrap();
+        assert!(view.pending_decision.is_none());
+        let held = super::super::context::register_value(&store, &view).unwrap();
+        assert_eq!(held["processes"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            held["processes"][1]["output"],
+            "Avtalat pris och startdatum"
+        );
+        let items = store.work_items(&run).unwrap();
+        assert!(items.iter().all(|item| item.id != "c"));
+        let adjustments = store.register_adjustments(&run);
+        assert_eq!(adjustments.len(), 1);
+        assert_eq!(
+            adjustments[0]["note"],
+            "”Gamma” togs bort; ”Beta”: utdata rättade."
+        );
+        // The approved register itself is left as it was.
+        let (_, content, _) = store
+            .artifact(&run, &artifact.artifact_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(content, register.to_string());
+    }
+
+    #[tokio::test]
     async fn a_run_moves_to_the_model_picked_while_it_goes_on() {
         let store = store();
         let backend = Mock::new(Mode::Ok);
@@ -7533,6 +7644,7 @@ async fn a_write_locks_the_runs_own_process_and_never_another_repository() {
     let backend = RunBackend {
         reader: manager.clone(),
         writer: Some(manager.clone()),
+        deleter: None,
     };
     backend
         .call("create_process_model", json!({"repositoryId": REPO}))
@@ -9127,14 +9239,14 @@ fn running_the_build_again_keeps_the_pilot_and_removes_what_was_built_after_it()
     let (store, run, epoch) = build_items("redo-build");
     created_in_2c8(&store, &run, epoch, MODEL_B, "Beta");
     assert!(
-        store.redo(&run, "build").is_err(),
+        store.redo(&run, "build", None).is_err(),
         "a working run is stopped first"
     );
     store.block(&run, epoch, "stopp", json!({})).unwrap();
     let record = store.phase_record(&run, "build").unwrap();
     assert!(record.blocked.is_none(), "{:?}", record.blocked);
     assert!(record.models.iter().any(|(id, _)| id == MODEL_B));
-    store.redo(&run, "build").unwrap();
+    store.redo(&run, "build", None).unwrap();
     let view = store.view(&run).unwrap().unwrap();
     assert_eq!(view.state, RunState::Queued);
     assert!(view.mandate.is_some());
@@ -9161,11 +9273,41 @@ fn running_the_pilot_again_keeps_the_preparation_and_grants_the_pilot_anew() {
     store.block(&run, epoch, "stopp", json!({})).unwrap();
     let shown = store.phase_record(&run, "preparation").unwrap();
     assert!(!shown.decisions.is_empty() && shown.new_run);
-    store.redo(&run, "pilot_review").unwrap();
+    store.redo(&run, "pilot_review", None).unwrap();
     let view = store.view(&run).unwrap().unwrap();
     assert_eq!(view.state, RunState::Queued);
     assert!(pilot_mandate(&store, &run).is_some());
     assert!(store.pending_deletes(&run).unwrap().is_empty());
+}
+
+#[test]
+fn the_pilot_step_can_be_run_again_in_a_new_repository() {
+    let (store, run, epoch) = approved_pilot("redo-repository");
+    // A real preparation decision names the languages; the helper's does not.
+    store
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO run_languages (run_id, languages) VALUES (?1, '[\"sv_SE\",\"en_GB\"]')",
+                [&run],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.block(&run, epoch, "stopp", json!({})).unwrap();
+    assert!(store.phase_record(&run, "pilot_review").unwrap().may_rename);
+    store.redo(&run, "pilot_review", Some("Nytt repo")).unwrap();
+    let view = store.view(&run).unwrap().unwrap();
+    assert!(view.repository_id.is_none() && view.mandate.is_none());
+    assert_eq!(view.new_repository_name.as_deref(), Some("Nytt repo"));
+    assert!(store.pending_deletes(&run).unwrap().is_empty());
+    let (request, sent) = store.pending_provision(&run).unwrap().unwrap();
+    assert!(request.name == "Nytt repo" && !sent);
+    // Once the repository is made, the pilot may be built in it without another question.
+    let epoch = store.claim(&run).unwrap();
+    store.finish_provision(&run, epoch, MODEL_B).unwrap();
+    let view = store.view(&run).unwrap().unwrap();
+    assert_eq!(view.repository_id.as_deref(), Some(MODEL_B));
+    assert!(pilot_mandate(&store, &run).is_some());
 }
 
 #[test]

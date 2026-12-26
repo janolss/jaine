@@ -873,6 +873,25 @@ pub(crate) async fn start_run_process(
     command: &Path,
     timeout_ms: u64,
 ) -> Result<StdioManager, McpError> {
+    start_locked_process(parent, command, timeout_ms, false).await
+}
+
+/// A process that may delete a whole repository, for one a run created and the user asks
+/// to have made again. It is never handed to the agent.
+pub(crate) async fn start_delete_process(
+    parent: &StdioManager,
+    command: &Path,
+    timeout_ms: u64,
+) -> Result<StdioManager, McpError> {
+    start_locked_process(parent, command, timeout_ms, true).await
+}
+
+async fn start_locked_process(
+    parent: &StdioManager,
+    command: &Path,
+    timeout_ms: u64,
+    delete_repository: bool,
+) -> Result<StdioManager, McpError> {
     let writes_allowed = match parent.web_test_writes() {
         Some(allowed) => allowed,
         None => std::env::var("TWO_C8_ALLOW_WRITES").is_ok_and(|v| v.eq_ignore_ascii_case("true")),
@@ -887,7 +906,14 @@ pub(crate) async fn start_run_process(
     spec.web_settings = parent.web_backend().map(|url| (url, true));
     spec.extra_env = vec![
         ("TWO_C8_ALLOW_WRITES", "true"),
-        ("TWO_C8_ALLOW_DELETES", "false"),
+        (
+            "TWO_C8_ALLOW_DELETES",
+            if delete_repository { "true" } else { "false" },
+        ),
+        (
+            "TWO_C8_ALLOW_REPOSITORY_DELETE",
+            if delete_repository { "true" } else { "false" },
+        ),
         ("TWO_C8_WRITE_REQUIRE_LOCK", "true"),
         ("TWO_C8_WRITE_AUTO_LOCK_ON_CREATE", "false"),
         ("TWO_C8_WRITE_UNLOCK_MODE", "restart"),

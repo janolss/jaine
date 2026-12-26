@@ -17,6 +17,7 @@ mod coverage;
 mod decision_text;
 mod reads;
 mod redo;
+pub(crate) use redo::UNRESOLVED;
 mod reviews;
 mod schema;
 use reads::{load, view};
@@ -1561,6 +1562,11 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// What the build has changed in the register, oldest first.
+    pub(crate) fn register_adjustments(&self, run_id: &str) -> Vec<Value> {
+        self.tx(|tx| adjustments_of(tx, run_id)).unwrap_or_default()
+    }
+
     /// How often a work item's names were refused, and whether the rules were released for it.
     pub(crate) fn name_refusals(&self, run_id: &str, item: &str) -> (i64, bool) {
         self.tx(|tx| {
@@ -1610,6 +1616,7 @@ impl Store {
             "names.released" => "names.released",
             "handovers.refused" => "handovers.refused",
             "handovers.released" => "handovers.released",
+            "register.adjusted" => "register.adjusted",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
         };
         let message = clip(message, MAX_EVENT_MESSAGE);
@@ -1696,6 +1703,29 @@ impl Store {
                 "a decision needs a title and a summary".into(),
             ));
         }
+        // What the user reads presents the answers the buttons have, and no others.
+        let mut request = request.clone();
+        let yes_no = request.options.len() < 2;
+        let clean = |text: &str| decision_text::without_other_answers(text, yes_no);
+        if yes_no
+            && purpose.is_none()
+            && [&request.title, &request.summary]
+                .iter()
+                .any(|text| decision_text::names_an_answer(text, true))
+        {
+            return Err(StoreError::Invalid(
+                "the text names ways to go on that no button has: put each in options (a button each) and write them nowhere else".into(),
+            ));
+        }
+        request.title = clean(&request.title);
+        request.summary = clean(&request.summary);
+        for option in &mut request.options {
+            option.consequence = clean(&option.consequence);
+        }
+        if request.title.is_empty() {
+            request.title = "Beslut".into();
+        }
+        let request = &request;
         if !request.classes.is_empty() && request.repository_id.is_none() {
             return Err(StoreError::Invalid(
                 "a decision that asks to write must name its target repository".into(),
@@ -1773,6 +1803,15 @@ impl Store {
             }
             if let Some(standard) = &standard {
                 summary = if summary.trim().is_empty() { standard.lead.clone() } else { format!("{}\n\n{}", standard.lead, summary.trim()) };
+            }
+            if purpose == Some("delivery_review") {
+                let notes: Vec<String> = adjustments_of(tx, &row.run_id)?
+                    .iter()
+                    .filter_map(|change| change["note"].as_str().map(|note| format!("- {note}")))
+                    .collect();
+                if !notes.is_empty() {
+                    summary.push_str(&format!("\n\n**Ändrat i registret under bygget**\n{}", clip(&notes.join("\n"), 2000)));
+                }
             }
             if matches!(purpose, Some("pilot_review" | "delivery_review")) {
                 let accepted = accepted_names(tx, &row.run_id)?;
@@ -3906,10 +3945,33 @@ fn missing_delivery_checks(tx: &Transaction, row: &Row) -> Result<Vec<String>, S
     Ok(missing)
 }
 
+/// The changes to the register that hold: those since the build was last run again.
+fn adjustments_of(tx: &Transaction, run_id: &str) -> Result<Vec<Value>, StoreError> {
+    Ok(tx
+        .prepare(
+            "SELECT data FROM events WHERE run_id=?1 AND kind='register.adjusted'
+             AND seq > (SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=?1 AND kind='run.redo'
+                        AND json_extract(data,'$.phase')!='delivery')
+             ORDER BY seq",
+        )?
+        .query_map([run_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .filter_map(|data| serde_json::from_str(data).ok())
+        .collect())
+}
+
+/// The register as the build holds it.
+fn adjusted_register(tx: &Transaction, row: &Row) -> Result<Value, StoreError> {
+    let mut register = plan_artifact_json(tx, row, "register")?;
+    super::register::with_adjustments(&mut register, &adjustments_of(tx, &row.run_id)?);
+    Ok(register)
+}
+
 /// How many entries the delivery's process coverage must have: every process of the register
 /// and of approved splits. None when the register cannot be read.
 fn register_entry_count(tx: &Transaction, row: &Row) -> Option<usize> {
-    let register = plan_artifact_json(tx, row, "register").ok()?;
+    let register = adjusted_register(tx, row).ok()?;
     let registered = register.get("processes")?.as_array()?.clone();
     let history = decisions_of(tx, &row.run_id).ok()?;
     Some(super::register::with_approved_changes(registered, &history).len())
@@ -3932,7 +3994,7 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
     if !documents_current {
         return Err(StoreError::Invalid("run verify_document_links for the entire repository and all languages after the last write before delivery".into()));
     }
-    let register = plan_artifact_json(tx, row, "register")?;
+    let register = adjusted_register(tx, row)?;
     let build = plan_artifact_json(tx, row, "build")?;
     let review = plan_artifact_json(tx, row, "review")?;
     let nav: Option<(String, String)> = tx.query_row("SELECT root_model_id,reachable_models FROM navigation_reviews WHERE run_id=?1 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1))", [&row.run_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -3953,11 +4015,17 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             "the navigation root needs a verified model".into(),
         ));
     }
-    let exceptions = review
+    let mut exceptions = review
         .get("navigationExceptions")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // The models of processes the build took out of the register.
+    for adjustment in adjustments_of(tx, &row.run_id)? {
+        for model in adjustment["left"].as_array().into_iter().flatten() {
+            exceptions.push(serde_json::json!({"modelId": model, "reason": "taken out of the register during the build"}));
+        }
+    }
     let registered = register
         .get("processes")
         .and_then(Value::as_array)
@@ -4892,6 +4960,17 @@ fn approve(
             revision_only: false,
         }),
         _ => None,
+    };
+    // Approving is the first button. With labels of their own, the agent is told which it was.
+    let note = match decision.options.first() {
+        Some(chosen) if decision.options.len() >= 2 => {
+            let mut said = format!("Jag väljer: {}. {}", chosen.label, chosen.consequence);
+            if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
+                said = format!("{} {note}", said.trim_end());
+            }
+            Some(said.trim_end().to_owned())
+        }
+        _ => note.map(str::to_owned),
     };
     tx.execute(
         "UPDATE decisions SET status='approved', note=?2, resolved_at=?3 WHERE decision_id=?1",

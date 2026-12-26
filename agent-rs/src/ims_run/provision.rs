@@ -145,6 +145,20 @@ pub(super) async fn named<B: Backend>(
     Ok(found)
 }
 
+/// Whether the repository is still in 2c8.
+pub(super) async fn exists<B: Backend>(
+    backend: &B,
+    id: &str,
+    timeout: Duration,
+) -> Result<bool, String> {
+    let rows = repositories(backend, timeout).await?;
+    let found = rows.iter().filter_map(row_id).any(|row| row == id);
+    if !found && rows.len() >= PAGE {
+        return Err("there are too many repositories to tell whether it is gone".into());
+    }
+    Ok(found)
+}
+
 pub(super) async fn verify_target<B: Backend>(
     backend: &B,
     id: &str,
