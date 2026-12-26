@@ -129,19 +129,27 @@ pub(super) fn proposed(proposal: &Value, language_id: Option<&str>) -> Vec<Name>
     }
     // A proposal lists an activity twice, and only one of the lists gives the types of what it
     // uses: a document must not be checked as a system because the other list leaves it out.
-    let types: Map<String, Value> = ["activities", "steps"]
-        .iter()
-        .flat_map(|key| proposal[*key].as_array().into_iter().flatten())
-        .filter_map(|item| item["usedByTypes"].as_object())
-        .flatten()
-        .map(|(name, kind)| (name.clone(), kind.clone()))
-        .collect();
+    let listed = |field: &str| -> Map<String, Value> {
+        ["activities", "steps"]
+            .iter()
+            .flat_map(|key| proposal[*key].as_array().into_iter().flatten())
+            .filter_map(|item| item[field].as_object())
+            .flatten()
+            .map(|(name, kind)| (name.clone(), kind.clone()))
+            .collect()
+    };
+    let types = listed("usedByTypes");
+    let controls = listed("controlledByTypes");
     let parts = |out: &mut Vec<Name>, item: &Value| {
         for role in texts(&item["performers"]).chain(item["performerTitle"].as_str()) {
             push(out, Some(role), "role", language_id);
         }
         for document in texts(&item["controlledBy"]).chain(texts(&item["documents"])) {
-            push(out, Some(document), "core_document", language_id);
+            let kind = controls
+                .get(document)
+                .and_then(Value::as_str)
+                .unwrap_or("core_document");
+            push(out, Some(document), kind, language_id);
         }
         for system in texts(&item["usedBy"]) {
             let kind = item["usedByTypes"][system]
@@ -210,7 +218,12 @@ pub(super) fn written(tool: &str, args: &Map<String, Value>) -> Vec<Name> {
             push(&mut out, text("performerTitle"), "role", language);
         }
         "set_activity_controls" if !reused("controlsSymbolId") => {
-            push(&mut out, text("controlsTitle"), "core_document", language);
+            push(
+                &mut out,
+                text("controlsTitle"),
+                text("objectType").unwrap_or("core_document"),
+                language,
+            );
         }
         "set_activity_used_by" if !reused("usedBySymbolId") => push(
             &mut out,
@@ -434,6 +447,28 @@ mod tests {
                 issue("application", "joint-name"),
                 issue("role", "title-language")
             ]
+        );
+    }
+
+    #[test]
+    fn a_requirement_that_controls_is_checked_as_a_requirement() {
+        let names = proposed(
+            &json!({
+                "title": "Genomföra revision",
+                "activities": [{"title": "Skriva rapport", "controlledBy": ["Svar inom två dagar"],
+                    "controlledByTypes": {"Svar inom två dagar": "requirement"}}],
+                "steps": [{"title": "Skriva rapport", "controlledBy": ["Svar inom två dagar"]}],
+            }),
+            Some("sv"),
+        );
+        let kinds: Vec<&str> = names
+            .iter()
+            .filter(|n| n.title == "Svar inom två dagar")
+            .map(|n| n.object_type.as_str())
+            .collect();
+        assert!(
+            !kinds.is_empty() && kinds.iter().all(|k| *k == "requirement"),
+            "{kinds:?}"
         );
     }
 
