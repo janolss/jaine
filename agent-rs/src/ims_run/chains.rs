@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::inventory::{Flow, Inventoried};
+use super::structured::{Questions, Request};
 use crate::provider::{LlmProvider, Message};
 
 /// How many times the chains of an area are asked for.
@@ -159,14 +160,31 @@ fn chain_schema(length: usize) -> Value {
 }
 
 async fn ask<P: LlmProvider>(
-    provider: &P,
+    provider: &Questions<'_, P>,
     question: String,
     schema: &Value,
     temperature: Option<f64>,
+    attempt: u64,
 ) -> Option<Value> {
     let messages = [Message::new("user", question)];
-    let asked = provider.ask_structured(&messages, schema, MAX_OUTPUT, temperature);
-    let reply = tokio::time::timeout(TIMEOUT, asked).await.ok()?.ok()?;
+    let reply = provider
+        .ask(Request {
+            messages: &messages,
+            schema,
+            max_output: MAX_OUTPUT,
+            temperature,
+            timeout: TIMEOUT,
+            task: if temperature.is_some() {
+                "handoverNames"
+            } else {
+                "handoverVote"
+            },
+            attempt,
+            effort: Some("off"),
+            scope: Value::Null,
+        })
+        .await
+        .ok()?;
     let answer = reply.content.as_str();
     serde_json::from_str(answer.get(answer.find('{')?..=answer.rfind('}')?)?).ok()
 }
@@ -207,7 +225,7 @@ fn agreed(votes: &BTreeMap<(usize, usize), usize>) -> Vec<(usize, usize)> {
 /// How often the neighbours of `count` cards are the same in the answers to shuffled orders:
 /// the pairs enough of them agree on, or nothing when the model did not answer often enough.
 async fn agreed_pairs<P: LlmProvider>(
-    provider: &P,
+    provider: &Questions<'_, P>,
     cards: &[Card<'_>],
     ask_for: &str,
 ) -> Option<Vec<(usize, usize)>> {
@@ -220,7 +238,7 @@ async fn agreed_pairs<P: LlmProvider>(
             "{ask_for}{}",
             listing(cards, &order, |card| card.flow.name.as_str())
         );
-        let answer = ask(provider, question, &schema, None).await;
+        let answer = ask(provider, question, &schema, None, round).await;
         if let Some(found) = answer.and_then(|answer| neighbours(&answer, &order)) {
             answers += 1;
             for pair in found {
@@ -236,7 +254,7 @@ async fn agreed_pairs<P: LlmProvider>(
 
 /// One name for each line, asked for in one question.
 async fn names<P: LlmProvider>(
-    provider: &P,
+    provider: &Questions<'_, P>,
     ask_for: &str,
     cards: &[Card<'_>],
     keys: &[String],
@@ -253,8 +271,8 @@ async fn names<P: LlmProvider>(
             .map(|key| (key.clone(), json!({"type": "string"})))
             .collect(),
     );
-    for _ in 0..2 {
-        let answer = ask(provider, question.clone(), &schema, Some(0.0)).await;
+    for attempt in 1..=2 {
+        let answer = ask(provider, question.clone(), &schema, Some(0.0), attempt).await;
         if answer.is_some() {
             return answer;
         }
@@ -332,7 +350,7 @@ fn whole(register: &Value, inventory: &[Inventoried], id: &str) -> Option<Flow> 
 /// objects from what starts it to what comes out of it. No order when they do not form one line,
 /// nothing when the model did not answer.
 async fn core_flow<P: LlmProvider>(
-    provider: &P,
+    provider: &Questions<'_, P>,
     register: &Value,
     inventory: &[Inventoried],
     core: &[String],
@@ -411,7 +429,7 @@ pub(super) fn has_open(register: &Value) -> bool {
 /// The handovers of one area with what they hand over, or nothing when the model did not answer
 /// often enough to tell.
 async fn handovers<P: LlmProvider>(
-    provider: &P,
+    provider: &Questions<'_, P>,
     cards: &[Card<'_>],
 ) -> Option<Vec<(String, String, String)>> {
     let pairs = agreed_pairs(provider, cards, &format!("{HEAD}{ASK_CHAINS}")).await?;
@@ -568,7 +586,7 @@ fn apply(register: &mut Value, area: &str, found: &[(String, String, String)]) {
 /// Asks about every open area, one at a time. An area without enough answers stays as the
 /// register has it. The reply is how many areas were settled and how many are left.
 pub(super) async fn link<P: LlmProvider>(
-    provider: &P,
+    provider: &Questions<'_, P>,
     register: &mut Value,
     inventory: &[Inventoried],
     progress: &(dyn Fn(usize, usize) + Send + Sync),
@@ -883,7 +901,20 @@ mod tests {
             .unwrap()
             .with_thinking(Some("medium"));
         let started = std::time::Instant::now();
-        let (settled, left) = link(&client, &mut register, &inventory, &|at, of| {
+        let agent = crate::ims_run::AgentChoice {
+            model: config.ollama_model.clone(),
+            provider: "ollama".into(),
+            reasoning_effort: None,
+            reasoning_by_phase: Default::default(),
+        };
+        let job = crate::ims_run::structured::test_job(&agent);
+        let questions = Questions {
+            provider: &client,
+            job: &job,
+            agent: &agent,
+            role: "design",
+        };
+        let (settled, left) = link(&questions, &mut register, &inventory, &|at, of| {
             eprintln!("{:>4} s  area {at} of {of}", started.elapsed().as_secs());
         })
         .await;

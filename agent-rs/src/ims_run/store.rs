@@ -1595,6 +1595,7 @@ impl Store {
             "provider.waiting" => "provider.waiting",
             "provider.activity" => "provider.activity",
             "provider.finished" => "provider.finished",
+            "structured.finished" => "structured.finished",
             "tool.started" => "tool.started",
             "tool.completed" => "tool.completed",
             "context.warning" => "context.warning",

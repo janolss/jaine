@@ -185,3 +185,23 @@ and shared test cases are in `tests/fixtures/ims_run/ims-v1.*.json`.
 
 Run `cargo test --locked --bin jaine-agent proposal` for contract, persistence,
 race, rollback and frozen-source tests. The integration test uses localhost.
+
+## IMS reasoning measurements
+
+The role (design, pilot, build or wrapup) selects the run's phase override
+or general reasoning level. If a level is unavailable on an advertised scale,
+use the advertised default or omit the override. No model switch is implied.
+A manual model change starts a separate comparison. Keep the local model digest
+with the test record when comparing mutable tags.
+
+Ordinary requests emit `provider.finished`. Schema requests emit one
+`structured.finished` each, also counted in run statistics. Compare task,
+attempt, model, context.reasoningRole, context.configuredEffort, requestedEffort,
+reportedEffort, measured.wallMs, providerReported, outputTruncated and outcome.
+Null reported effort means unknown. Handover votes and names retain think=false.
+A vote's attempt is its round number. Structured time can be nested in tool
+time, so do not sum these durations to estimate elapsed time.
+
+Run `cargo test --locked --bin jaine-agent structured::tests` for HTTP capture.
+For a local comparison set JAINE_IMS_TEST_MODEL to an Ollama tag supporting
+low and medium and run `cargo test --locked --bin jaine-agent live_effort_comparison -- --ignored --nocapture`.

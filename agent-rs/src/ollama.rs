@@ -474,6 +474,13 @@ impl OllamaClient {
 }
 
 impl LlmProvider for OllamaClient {
+    fn set_effort(&self, effort: Option<&str>) {
+        self.set_thinking(effort)
+    }
+    async fn reasoning_metadata(&self, model: &str) -> Value {
+        self.model_metadata(model).await
+    }
+
     type Error = OllamaError;
 
     async fn list_models(&self) -> Result<Vec<String>, OllamaError> {
@@ -524,7 +531,8 @@ impl LlmProvider for OllamaClient {
         schema: &Value,
         max_output: u64,
         temperature: Option<f64>,
-    ) -> Result<Message, OllamaError> {
+        effort: Option<&str>,
+    ) -> Result<(Message, Option<InferenceUsage>), OllamaError> {
         let mut request = self.request(messages, &json!([]));
         let limit = self
             .max_output
@@ -534,13 +542,24 @@ impl LlmProvider for OllamaClient {
             request["options"]["temperature"] = temperature.into();
         }
         request["format"] = schema.clone();
-        // Reasoning makes these answers slower and no better.
-        request["think"] = false.into();
+        // Never mutate the client's phase setting, even when the future is dropped.
+        if let Some(level) = effort {
+            request["think"] = match level {
+                "off" => false.into(),
+                "on" => true.into(),
+                other => other.into(),
+            };
+        } else {
+            request.as_object_mut().unwrap().remove("think");
+        }
         let sent = Instant::now();
         let result = self.post_chat(&request).await;
         self.chat_stats(&result, sent.elapsed()).await;
         self.log_call(&result, None);
-        result.map(ChatResponse::into_message)
+        result.map(|reply| {
+            let usage = reply.usage.stats();
+            (reply.into_message(), Some(usage))
+        })
     }
 
     async fn describe_context(&self) -> Option<ContextDescription> {
@@ -661,6 +680,8 @@ impl ChatResponse {
 #[derive(Default, Deserialize)]
 struct Usage {
     #[serde(default)]
+    reasoning_effort: Value,
+    #[serde(default)]
     total_duration: Value,
     #[serde(default)]
     load_duration: Value,
@@ -681,6 +702,7 @@ struct Usage {
 impl Usage {
     fn stats(&self) -> InferenceUsage {
         InferenceUsage {
+            reported_effort: thinking_word(&self.reasoning_effort),
             total_ns: self.total_duration.as_u64(),
             load_ns: self.load_duration.as_u64(),
             prefill_ns: self.prompt_eval_duration.as_u64(),

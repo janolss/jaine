@@ -464,6 +464,9 @@ impl Attempt<'_> {
         terminal["model"] = json!(self.agent.model);
         terminal["phase"] = json!(self.phase);
         terminal["context"] = self.context.clone();
+        terminal["requestedEffort"] = self.context["requestedEffort"].clone();
+        terminal["reportedEffort"] = json!(usage.and_then(|u| u.reported_effort.as_deref()));
+        terminal["task"] = self.context["task"].clone();
         terminal["prompt"] = json!(facts.prompt);
         terminal["contextLimits"] = json!(limits);
         terminal["providerReported"] = json!(usage);

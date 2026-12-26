@@ -109,7 +109,7 @@ pub(super) fn compute(events: &[Mark], waits: &[Wait]) -> Value {
     for event in events {
         let data = &event.data;
         match event.kind.as_str() {
-            "provider.finished" => {
+            "provider.finished" | "structured.finished" => {
                 current = phase_name(data);
                 let usage = &data["providerReported"];
                 let wall = data["measured"]["wallMs"].as_u64().unwrap_or(0);

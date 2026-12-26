@@ -67,6 +67,9 @@ def measure(rows):
             start = starts.pop(data["decisionId"], None)
             if start is not None:
                 elapsed["decision"] += at - start
+        elif kind == "structured.finished":
+            elapsed["structured"] += (data.get("measured") or {}).get("wallMs") or 0
+            counts["structuredTruncated"] += bool(data.get("outputTruncated"))
         elif kind == "provider.finished":
             outcomes[data.get("outcome", "unknown")] += 1
             wall = (data.get("measured") or {}).get("wallMs")
@@ -92,7 +95,9 @@ def measure(rows):
         "truncated": counts["truncated"], "agentMeasuredMs": elapsed["agent"],
         "missingAgentDurations": counts["missingWall"], "toolMeasuredMs": elapsed["tool"],
         "toolStarts": counts["tool.started"], "pairedTools": counts["paired"],
-        "separateStructuredCalls": None, "manualInterventions": None,
+        "separateStructuredCalls": counts["structured.finished"] or None,
+        "structuredMeasuredMs": elapsed["structured"] if counts["structured.finished"] else None,
+        "structuredTruncated": counts["structuredTruncated"] if counts["structured.finished"] else None, "manualInterventions": None,
     }
 
 

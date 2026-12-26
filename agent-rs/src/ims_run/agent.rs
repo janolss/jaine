@@ -930,6 +930,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut malformed_calls = 0;
     let mut used_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut effort: Option<Option<String>> = None;
+    let mut metadata: Option<(String, Value)> = None;
     let mut model_in_use: Option<String> = None;
     let mut limit = RoundLimit {
         best: progress_of(store, run_id),
@@ -1050,31 +1051,49 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             || (matches!(role, "build" | "wrapup")
                 && failed_streak >= ESCALATE_AFTER_FAILURES
                 && !failure_attempted);
+        if (configured.is_some() || retry) && metadata.as_ref().is_none_or(|(id, _)| id != in_use) {
+            let meta = tokio::select! {
+                biased;
+                ()=d.job.cancel.cancelled()=>return End::Cancelled,
+                result=tokio::time::timeout(Duration::from_secs(3),d.provider.reasoning_metadata(in_use))=>result.unwrap_or(Value::Null),
+            };
+            metadata = Some((in_use.clone(), meta));
+        }
+        let meta = metadata
+            .as_ref()
+            .filter(|(id, _)| id == in_use)
+            .map_or(&Value::Null, |(_, v)| v);
+        let base = super::structured::supported(configured, meta);
         let raised = if retry {
             recovery_attempted |= recovering;
             failure_attempted |= failed_streak >= ESCALATE_AFTER_FAILURES;
-            tokio::select! {
-                biased;
-                () = d.job.cancel.cancelled() => return End::Cancelled,
-                result = tokio::time::timeout(Duration::from_secs(3), d.provider.reasoning_metadata(in_use)) =>
-                    result.ok().and_then(|meta|next_effort(configured,&meta)),
-            }
+            next_effort(base, meta)
         } else {
             None
         };
-        let wanted = raised.clone().or_else(|| configured.map(str::to_owned));
-        if effort.as_ref() != Some(&wanted) {
-            d.provider.set_effort(wanted.as_deref());
-            if effort.is_some() || wanted.is_some() {
+        let wanted = raised.as_deref().or(base);
+        let phase_effort = base.map(str::to_owned);
+        if effort.as_ref() != Some(&phase_effort) {
+            d.provider.set_effort(base);
+            if effort.is_some() || configured.is_some() {
                 let _ = store.activity(
                     run_id,
                     epoch,
                     "reasoning.changed",
                     "Resonemangsnivån ändrades",
-                    json!({"role": role, "level": wanted, "by": if raised.is_some() {"toolRecovery"} else {"phase"}}),
+                    json!({"role":role,"level":base,"configured":configured,"by":"phase"}),
                 );
             }
-            effort = Some(wanted);
+            effort = Some(phase_effort);
+        }
+        if raised.is_some() {
+            let _ = store.activity(
+                run_id,
+                epoch,
+                "reasoning.changed",
+                "Tillfälligt höjd resonemangsnivå",
+                json!({"role":role,"level":wanted,"by":"toolRecovery"}),
+            );
         }
         let now = context::State::of(&current).with_next(context::next_decision(store, &current));
         if let Some(update) = now.update_since(&state) {
@@ -1163,6 +1182,14 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         );
         let bytes = budget::bytes_of(&messages, schemas.len());
         let estimate = calibration.estimate(bytes);
+        context["reasoningRole"] = json!(role);
+        context["configuredEffort"] = json!(configured);
+        context["requestedEffort"] = json!(wanted);
+        context["task"] = json!(if raised.is_some() {
+            "toolRecovery"
+        } else {
+            "agentLoop"
+        });
         context["requestBytes"] = json!(bytes);
         context["estimatedInputTokens"] = json!(estimate.likely);
         context["tokenEstimateMethod"] = json!(if estimate.calibrated {
@@ -1250,7 +1277,13 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 agent: &current.agent,
                 context: &context,
             };
-            match request.ask(d.provider, &messages, &tool_schemas).await {
+            let reply = {
+                let _restore = raised
+                    .as_deref()
+                    .map(|level| super::structured::Temporary::new(d.provider, base, level));
+                request.ask(d.provider, &messages, &tool_schemas).await
+            };
+            match reply {
                 Ok(result) => break result,
                 Err(Failure::Cancelled) => return End::Cancelled,
                 Err(error) => {
@@ -3923,11 +3956,17 @@ pub(super) async fn link_areas<P: LlmProvider, B: Backend>(
             json!({}),
         );
     };
-    let (settled, left) = tokio::select! {
-        biased;
-        () = d.job.cancel.cancelled() => return Err("the run was stopped".into()),
-        done = super::chains::link(d.provider, &mut value, &inventory, &progress) => done,
+    let view = store.view(run_id).map_err(err)?.ok_or("missing run")?;
+    let questions = super::structured::Questions {
+        provider: d.provider,
+        job: d.job,
+        agent: &view.agent,
+        role: context::reasoning_role(store, &view),
     };
+    let (settled, left) = super::chains::link(&questions, &mut value, &inventory, &progress).await;
+    if d.job.cancel.is_cancelled() {
+        return Err("the run was stopped".into());
+    }
     if left > 0 {
         let _ = store.activity(
             run_id,

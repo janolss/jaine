@@ -61,6 +61,8 @@ pub struct InferenceUsage {
     /// Copilot's own amount for the request, in nano AI units (one AI credit is 1e9).
     pub nano_aiu: Option<f64>,
     pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub reported_effort: Option<String>,
     pub reasoning_tokens: Option<u64>,
     pub first_token_ms: Option<f64>,
     pub request_body_bytes: Option<u64>,
@@ -163,7 +165,7 @@ pub trait LlmProvider {
         false
     }
 
-    /// One question of its own, without tools or reasoning, with a limit on the answer. A
+    /// One isolated question. Effort applies only to this request. A
     /// provider that can holds the answer to the schema.
     fn ask_structured(
         &self,
@@ -171,10 +173,12 @@ pub trait LlmProvider {
         schema: &Value,
         max_output: u64,
         temperature: Option<f64>,
-    ) -> impl Future<Output = Result<Message, Self::Error>> + Send {
+        effort: Option<&str>,
+    ) -> impl Future<Output = Result<(Message, Option<InferenceUsage>), Self::Error>> + Send {
         static NO_TOOLS: Value = Value::Array(Vec::new());
-        let _ = (schema, max_output, temperature);
-        self.send(messages, &NO_TOOLS)
+        let _ = (schema, max_output, temperature, effort);
+        let call = self.send(messages, &NO_TOOLS);
+        async move { call.await.map(|m| (m, None)) }
     }
 
     fn send_observed(
@@ -323,15 +327,16 @@ impl LlmProvider for ModelClient {
         schema: &Value,
         max_output: u64,
         temperature: Option<f64>,
-    ) -> Result<Message, Self::Error> {
+        effort: Option<&str>,
+    ) -> Result<(Message, Option<InferenceUsage>), Self::Error> {
         match self {
             Self::Ollama(client) => client
-                .ask_structured(messages, schema, max_output, temperature)
+                .ask_structured(messages, schema, max_output, temperature, effort)
                 .await
                 .map_err(Into::into),
             _ => {
                 static NO_TOOLS: Value = Value::Array(Vec::new());
-                self.send(messages, &NO_TOOLS).await
+                self.send(messages, &NO_TOOLS).await.map(|m| (m, None))
             }
         }
     }

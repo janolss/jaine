@@ -3765,7 +3765,9 @@ pub(crate) mod agent_loop {
             _schema: &Value,
             _max_output: u64,
             _temperature: Option<f64>,
-        ) -> Result<Message, Self::Error> {
+            effort: Option<&str>,
+        ) -> Result<(Message, Option<crate::provider::InferenceUsage>), Self::Error> {
+            assert_eq!(effort, Some("off"));
             let question = &messages[0].content;
             self.asked.lock().unwrap().push(question.clone());
             let mut answer = self
@@ -3781,7 +3783,7 @@ pub(crate) mod agent_loop {
                     answer = answer.replace(&format!("{{{name}}}"), id);
                 }
             }
-            Ok(Message::new("assistant", answer))
+            Ok((Message::new("assistant", answer), None))
         }
 
         type Error = Scripted404;

@@ -30,6 +30,7 @@ pub(crate) mod routes;
 pub(crate) mod sources_adapter;
 mod statistics;
 pub(crate) mod store;
+mod structured;
 #[cfg(test)]
 pub(crate) mod tests;
 mod toolset;
