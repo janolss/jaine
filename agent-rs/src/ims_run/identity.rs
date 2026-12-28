@@ -205,7 +205,7 @@ pub(super) async fn call<P: LlmProvider>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::ims_run::{AgentChoice, structured};
     use axum::{Json, Router, routing::post};
@@ -221,7 +221,7 @@ mod tests {
     }
 
     /// The server stops when its handle is dropped, so the test keeps it.
-    async fn model(
+    pub(in crate::ims_run) async fn model(
         reply: &str,
     ) -> (
         crate::ollama::OllamaClient,

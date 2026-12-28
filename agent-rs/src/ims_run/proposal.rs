@@ -112,8 +112,25 @@ pub(super) fn validate(p: &Value) -> Result<(), &'static str> {
                 "wrong-relation"
             });
         }
-        if kind != "FLOW" && r.get("condition").is_some() {
-            return Err("wrong-relation");
+    }
+    let incoming = |id: &str| {
+        list(p, "relations")
+            .iter()
+            .filter(|r| r["type"] == "FLOW" && field(r, "to") == id)
+            .count()
+    };
+    for a in list(p, "activities") {
+        if a.get("inputMode").is_some() && incoming(field(a, "id")) < 2 {
+            return Err("wrong-input-mode");
+        }
+    }
+    for o in list(p, "objects") {
+        let made = incoming(field(o, "id")) > 0;
+        let bo = o["type"] == "businessObject";
+        if (o.get("origin").is_some() && (!bo || made))
+            || (o.get("recipient").is_some() && !(bo && made))
+        {
+            return Err("wrong-external");
         }
     }
     Ok(())
@@ -135,11 +152,15 @@ pub(super) fn correct(p: &Value, c: Correction<'_>) -> Result<Value, &'static st
         "title"
             | "titles"
             | "statement"
+            | "description"
             | "interpretation"
             | "condition"
             | "evidence"
             | "scope"
             | "openQuestions"
+            | "inputMode"
+            | "origin"
+            | "recipient"
     ) {
         return Err("immutable-field");
     }
@@ -177,18 +198,20 @@ mod tests {
     #[test]
     fn shared_contract() {
         let fixture = cases();
-        let p = &fixture["valid"];
-        validate(p).unwrap();
-        for bad in list(&fixture, "invalid") {
-            let mut copy = p.clone();
-            *copy
-                .pointer_mut(&format!("/{}", bad[0].as_str().unwrap()))
-                .unwrap() = bad[1].clone();
-            assert_eq!(
-                validate(&copy).unwrap_err(),
-                bad[2].as_str().unwrap(),
-                "{bad}"
-            );
+        for (good, broken) in [("valid", "invalid"), ("validExtended", "invalidExtended")] {
+            let p = &fixture[good];
+            validate(p).unwrap();
+            for bad in list(&fixture, broken) {
+                let mut copy = p.clone();
+                *copy
+                    .pointer_mut(&format!("/{}", bad[0].as_str().unwrap()))
+                    .unwrap() = bad[1].clone();
+                assert_eq!(
+                    validate(&copy).unwrap_err(),
+                    bad[2].as_str().unwrap(),
+                    "{bad}"
+                );
+            }
         }
     }
     #[test]

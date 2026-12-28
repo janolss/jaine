@@ -210,9 +210,10 @@ low and medium and run `cargo test --locked --bin jaine-agent live_effort_compar
 ## Structured detail trial (K05)
 
 Set `"structuredDetails": true` in a **new** Ollama run's authenticated
-`POST /v1/ims/runs` request. The default is false. Selection is durable and
-part of the create key check. Existing runs keep their original tools.
-No new web control is required for this API trial.
+`POST /v1/ims/runs` request. The default is false. The choice is durable and
+part of the create key check. Existing runs keep their original tools, and the
+normal publication path is unchanged. No new web control is required for this
+API trial.
 
 After inventory coverage and the preliminary register have been recorded,
 the agent can call the local tool `ims_generate_detail` with
@@ -221,16 +222,55 @@ Use the detail register ID, not its flow ID. Provide up to six additional
 inventoried source IDs for relevant role tables, application lists or policies.
 The first revision is 1. Read the resulting `ims-v1/p1` with `ims_read_artifact`.
 For regeneration supply the current revision. A stale base is rejected.
-The generator receives no MCP tools. The normal publication path is unchanged.
 
-K05 ranks passages from the frozen source text using the inventoried section,
-steps and process name. Table rows retain distinct offsets. PDF windows can
-span broken lines. Only passage IDs supplied in the current request can be
-cited. The server supplies offsets, quotes, hashes, process ID, revision,
-object types and arrow directions. One supplemental lookup may add text
-to answer open questions. Repeated content errors can use one higher effort
-if available. An unresolved claim can remain a question. Passing this check
-proves local structure and provenance, not semantic correctness.
+The draft is a chain of small closed questions (`detail_steps.rs`). The model
+gets no tools and judges one thing at a time. The code groups, joins and checks.
+
+| Stage | Question | What the code does |
+|---|---|---|
+| `steps` | What is done, step by step? | Reads the passages where the inventory found the process |
+| `scope` | Does the step belong to one case here? | Eight steps at a time. The rest is kept outside with its reason |
+| `main` | What are the main tasks? | Three to seven. A new one begins only where another role takes over or the work goes into a new phase with something complete |
+| `names` | What does each activity give, and what is it called? | One without a result of its own joins the activity it is a step in. The model says yes or no to that first, and an activity that others join always stays, so a whole chain never becomes one activity. The last one gives what the whole process is for. An activity is named after the work that gives its result, the first one after the work that takes in the case and the last after the work that ends the process. A title with two verbs, or with the name of the process, goes back, but is accepted if it stays |
+| `infinitives` | How is the name written with the verb in the infinitive? | Asked only for activity names that modelM8's `check_titles` refuses for their verb form, such as "Stäng ärende", since they would stop the drawing. Nothing but the name changes |
+| `roles` | Who answers for the work? | A role must stand by name in the source. Otherwise an open question. Each role then gets one name in the whole process |
+| `likely` | Who does what the source leaves unsaid? | Only among the roles already found in the process. Saved as an interpretation with its reason |
+| `ways`, `common` | Is it always done, and what is another way to the same point? | A condition counts only when some cases skip the activity. The model points at the step whose condition decides it, and the code copies that condition. Only when no step has one does the model write it. That something else comes first is order. Both ways must name each other. They give one common business object, and the choice between them becomes a gateway with a question. Work for some cases only, beside the main line, becomes steps of the activity it begins from. Where everything after a result is for some cases only, it is one activity. Conditional work that begins from other conditional work becomes steps of it |
+| `needs`, `ends` | Which results does it begin from? | Five activities at a time. Circles, dead ends and self-feeding go back once. A result behind another one is left out |
+| `loose` | Is work that leads nowhere a main task? | A process ends in one result. A main task has to be done before the last activity. The rest becomes steps of the activity it belongs to, as long as three activities are left |
+| `border` | What comes from outside, and who goes on outside? | Five activities at a time. The outside party must stand in the cited passage |
+| `support` | What governs and supports the work? | Four activities at a time. A requirement keeps the words of the source, checked letter by letter without spaces. Rules without a name of their own, such as "applicable law", are told in the description and not drawn |
+| `place`, `place-again` | Which activity is it about? | Asked without the first answer. A document that only a table classes is asked twice |
+| `values` | What is each business object called? | Asked last, when the flow is settled. modelM8's `check_titles` checks each name against the activity before it. A name that passes is kept, a refused one goes back with its reason, at most three times. After that the least bad name is used. It is never a question to the user and never stops the drawing |
+
+The flow is an overview: main tasks, the roles that hand over to each other, and the
+information that goes with it. Steps, conditions, single requirements and stand-in roles
+are written in the `description` of the activity. Only laws, standards and governing
+documents are drawn above it.
+
+Every answer is stored in `ims_detail_answers` under a hash of the model, the
+level and the exact question. An interrupted draft goes on from the last valid
+answer. A changed source, instruction or model asks again. An answer the code
+finds faulty goes back with the faults, at most twice. An answer cut off at the
+output limit is asked again at the level `minimal` when the model has it.
+
+Reasoning above `low` is lowered to `low` for these questions, whatever the run
+is set to. Several of them reach the output limit at `medium` without a better
+answer (`IMS-TESTPROTOKOLL-K05-7-INTEGRATION.md`).
+
+What is still unsettled is saved as an open question. A question marked
+`blocking: false` can wait. Any other holds the drawing back. The checks prove
+structure and provenance, not that the content is right.
+
+### Drawing a reviewed draft
+
+`ims_draw_detail` with `{"processId","baseRevision","modelId"}` sends the saved
+draft itself to modelM8's `draw_ims_proposal`, through the same gate as every
+other write. It needs a passed `ims_review_detail` of the same revision, no
+blocking question and an approved write mandate for the repository. The symbol
+ids are saved in `model/<processId>` and used again, so a repeated or broken-off
+drawing is completed without duplicates. modelM8 reads the model back and
+compares it with the draft.
 
 ### Test commands
 
@@ -239,10 +279,17 @@ tests set JAINE_IMS_TEST_MODEL to the exact Ollama model tag.
 Run `cargo test --locked --bin jaine-agent live_detail_example -- --ignored --nocapture`
 for the synthetic example. For a registered development sample set JAINE_IMS_DATA
 to the data root, JAINE_IMS_RUN to its full run ID and JAINE_IMS_PROCESS to a
-single detail ID. Run `cargo test --locked --bin jaine-agent live_detail_replay -- --ignored --nocapture`.
+detail ID. Run `cargo test --locked --bin jaine-agent live_detail_replay -- --ignored --nocapture`.
 The replay attaches the sample database read-only, copies the inventory and
 register into memory and reads the frozen source files. It sends selected
-excerpts to local Ollama. Only counts and timings are printed for this replay.
+excerpts to local Ollama. JAINE_IMS_PROCESS takes several IDs with commas between.
+With JAINE_IMS_OUT set to an existing folder, the draft, its review and all answers
+are written there, and a new replay with the same folder goes on from those answers.
+JAINE_MODEL_M8_TEST_COMMAND starts the modelM8 that reviews the draft.
+JAINE_IMS_CORRECT, `{"<process>":{"<id>":"<title>"}}`, corrects titles after the review.
+JAINE_IMS_DRAW draws the drafts in a **new** 2c8 repository with that name, through the
+gate and with JAINE_MODEL_M8_WRITE_COMMAND as the writing modelM8 over stdio. The ids are
+kept in `journal.json`, and the same folder and name go on in the same repository.
 For a separate replay experiment JAINE_IMS_TEST_DESIGN overrides the design
 level in the in-memory copy only. Omit it for an unchanged replay. When
 measuring time, run one local inference at a time to avoid including queue time.
@@ -302,3 +349,48 @@ repository.
 Run `cargo test --locked --bin jaine-agent catalog` and `identity::`. The model
 judgements need local Ollama:
 `cargo test --locked --bin jaine-agent live_identity -- --ignored --nocapture`.
+
+## K08 – handovers checked against the detail drafts
+
+The register only says where to look: it neither names the object nor settles the handover,
+and nothing here changes it. Each saved draft gets a card of what it takes in (business objects
+no activity of its own makes) and what it gives out. `ims_handovers`, also run after every
+`ims_generate_detail`, links them:
+
+- For each pair of processes the register connects, the model gets one question: which of the
+  sender's deliveries does the receiver take over, whatever either is called? It may answer
+  none.
+- For each receiver with inputs that neither the register nor the catalog explains, the model
+  gets one question against the twelve end results of unconnected processes that share the most
+  words with them. Naming nothing lists nothing: an input may come from outside.
+- On a match the receiver's draft gets the delivery's name, as a new revision that notes the
+  old one, and the two objects are one in the catalog. One handover is one business object.
+- A register pair without a match is an open question with the model's reason, never a removal.
+- Other candidates are objects that share a catalog entry and receivers named in a cited
+  passage. The model answers yes, no or unsure. Processes are never compared pair by pair.
+- Reading or following what another process decided is not a handover.
+- Accepted means the sender makes the object, the receiver takes it in, under a shared name.
+- A handover to a process without a draft, or to a draft without any input or output, is
+  `waiting`.
+- An answer is kept with what it was given for, and asked again only when that changes.
+  Without a new answer an accepted link stays listed as `recheck`.
+- A built model that lacks a handover leaves a finding with process, object and model id.
+
+In a run with drafted details the flow maps and the build instructions read the handovers and
+their names from these results. The register's own stand only between processes not yet judged,
+and the stored register is not changed.
+
+Expected results (tests in `store/handovers_tests.rs`):
+
+| Case | Result |
+| --- | --- |
+| Recruit → introduce, offboarding starts from its own object | one link |
+| Offboarding takes what introduction gives | two links |
+| "Employee" in the register out of introduction, which only takes it | open question, one link drawn |
+| Strategy used to plan investments, only read by follow-up | link to planning only |
+| Two intake processes, one investigation | two links |
+| A process that shares nothing | no link |
+| In the register the wrong way round | open, the drafts' direction listed |
+| Delivery and input named differently | one link, the sender's name |
+
+A redo is safe: run `ims_handovers` again, or draft the process anew.

@@ -611,25 +611,75 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
         mode: JobMode::Fresh,
         cancel: Arc::new(Cancel::default()),
     };
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    // Answers each small question by its schema. The first look at the roles breaks off.
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let log = calls.clone();
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let down = broken.clone();
     let route = post(move |Json(body): Json<Value>| {
-        let log = log.clone();
+        let (log, down) = (log.clone(), down.clone());
         async move {
-            let mut calls = log.lock().unwrap();
-            calls.push(body);
-            let statement = if calls.len() < 3 {
-                "Invented deadline"
+            let asked: Value =
+                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let rule = body["messages"][0]["content"].as_str().unwrap().to_owned();
+            log.lock().unwrap().push(body);
+            let reply = if rule.starts_with("List what is done") {
+                json!({"steps":[{"what":"registrera anmälan","who":"Handläggaren","passages":["s0"]}]})
+            } else if rule.starts_with("Classify each") {
+                json!({"steps":[{"step":1,"scope":"case","condition":"","reason":"Ett ärende.","passages":["s0"]}]})
+            } else if rule.starts_with("Divide the steps") {
+                json!({"tasks":[{"task":"Registrera anmälan","who":"Handläggaren","because":"first","steps":[1]}]})
+            } else if rule.starts_with("Each activity") {
+                json!({"start":"Anmälan","activities":[{"after":"Ärendet finns.","result":"Ärende",
+                    "named":false,"title":"Registrera anmälan","part_of":0}]})
+            } else if rule.starts_with("These activity names") {
+                assert_eq!(asked, json!({"names":["Registrera anmälan"]}));
+                json!({"names":[{"title":"Anteckna anmälan"}]})
+            } else if rule.starts_with("Namnge vad varje aktivitet") {
+                let named: Vec<_> = asked["objects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|o| {
+                        let name = if o["object"] == 0 {
+                            "Anmälan"
+                        } else {
+                            "Ärende"
+                        };
+                        json!({"object":o["object"],"passages":["s0"],"result":name})
+                    })
+                    .collect();
+                json!({"objects":named})
+            } else if rule.starts_with("Say for each of the given activities") {
+                if down.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Json(json!({"done":true,"done_reason":"length",
+                        "message":{"role":"assistant","content":""}}));
+                }
+                json!({"activities":[{"activity":1,"owners":["Handläggare"],"basis":"stated",
+                    "others":[],"passages":["s0"],"reason":"Står i källan."}]})
+            } else if rule.starts_with("The names below") {
+                json!({"names":[{"name":"Handläggare","role":"Handläggare"}]})
+            } else if rule.starts_with("Say what crosses") {
+                json!({"activities":[{"activity":1,"takes":[],"gives":[]}]})
+            } else if rule.starts_with("Find what governs") {
+                let item = |kind: &str, name: &str, p: &str| {
+                    json!({"activity":1,"kind":kind,
+                    "name":name,"condition":"","says":if kind == "requirement" { sentence } else { "" },"passages":[p]})
+                };
+                json!({"items":[item("application","Ärendeportalen","s0"),
+                    item("application","Påhittat system","s0"),
+                    item("requirement","Tidskrav för registrering","s0"),
+                    item("governing_document","registreringsföreskriften","s1"),
+                    item("supporting_document","lathund","s1")]})
             } else {
-                sentence
+                let items: Vec<_> = asked["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| json!({"candidate":i["candidate"],"activities":[1],"adds":true}))
+                    .collect();
+                json!({"items":items})
             };
-            let reply = json!({"activities":[{"id":"a1","title":"Registrera anmälan","evidence":["s0"]}],
- "gateways":[],"questions":[],"facts":[
- {"kind":"application","activity":"a1","id":"app","title":"Ärendeportalen","evidence":["s0"]},
- {"kind":"role","activity":"a1","id":"r","title":"Handläggare","evidence":["s0"]},
- {"kind":"requirement","activity":"a1","id":"k","title":"Tidskrav","statement":statement,"evidence":["s0"]},
- {"kind":"governingDocument","activity":"a1","id":"d","title":"Registreringsföreskrift","evidence":["s1"]},
- {"kind":"supportingDocument","activity":"a1","id":"g","title":"Lathund","evidence":["s1"]}]});
             Json(json!({"done":true,"message":{"role":"assistant","content":reply.to_string()}}))
         }
     });
@@ -645,7 +695,13 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
         1,
     ))
     .unwrap();
-    assert!(detail::generate(&job, &client, "p1", 0, &[]).await.is_err());
+    assert!(
+        detail::generate(&job, &client, "p1", 0, &[], &|_, _| Box::pin(async {
+            vec![]
+        }))
+        .await
+        .is_err()
+    );
     assert!(calls.lock().unwrap().is_empty());
     store
         .set_source_progress(&run, &sid, inventory::Progress::default().after(0, None))
@@ -682,11 +738,60 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     store
         .record_plan_evidence(&run, epoch, "register", &a.artifact_id)
         .unwrap();
-    let first = detail::generate(&job, &client, "p1", 0, &[]).await.unwrap();
+    // Broken off at the fifth question: nothing is saved as a draft.
+    assert!(
+        detail::generate(&job, &client, "p1", 0, &[], &|_, _| Box::pin(async {
+            vec![]
+        }))
+        .await
+        .is_err()
+    );
+    assert!(store.active_proposal(&run, "p1").unwrap().is_none());
+    let before = calls.lock().unwrap().len();
+    assert_eq!(before, 4 + 3);
+    broken.store(false, std::sync::atomic::Ordering::SeqCst);
+    let first = detail::generate(&job, &client, "p1", 0, &[], &|_, _| {
+        Box::pin(async { vec![] })
+    })
+    .await
+    .unwrap();
     assert_eq!(first["revision"], 1);
-    let other = detail::generate(&job, &client, "p2", 0, &[]).await.unwrap();
-    assert!(detail::generate(&job, &client, "p1", 0, &[]).await.is_err());
-    detail::generate(&job, &client, "p1", 1, &[]).await.unwrap();
+    // The start again asks nothing twice: roles, their names, border, support,
+    // placing and the business objects are left.
+    assert_eq!(calls.lock().unwrap().len(), before + 6);
+    let other = detail::generate(&job, &client, "p2", 0, &[], &|titles, _| {
+        // An activity name that modelM8 would refuse is put right before anything builds on it.
+        if titles[0]["objectType"] == "activity" {
+            return Box::pin(async {
+                vec![("Registrera anmälan".into(), "title-verb-form".into())]
+            });
+        }
+        let last = titles.last().unwrap();
+        assert_eq!(last["previousActivityTitle"], "Anteckna anmälan");
+        Box::pin(async { vec![("Ärende".into(), "status-echo".into())] })
+    })
+    .await
+    .unwrap();
+    // A name that breaks a rule is chosen again, but not when the answer stays the same. Then it
+    // is used all the same: a name never stops the draft. The one that will do is not asked again.
+    let again = |c: &&Value| {
+        let asked = c["messages"][1]["content"].as_str().unwrap();
+        asked.contains("Ärende: använder verbet från aktiviteten")
+            && asked.contains(r#""settled":[{"after":"(start)","name":"Anmälan"}]"#)
+    };
+    assert_eq!(calls.lock().unwrap().iter().filter(again).count(), 1);
+    assert!(
+        detail::generate(&job, &client, "p1", 0, &[], &|_, _| Box::pin(async {
+            vec![]
+        }))
+        .await
+        .is_err()
+    );
+    detail::generate(&job, &client, "p1", 1, &[], &|_, _| {
+        Box::pin(async { vec![] })
+    })
+    .await
+    .unwrap();
     let (state, p) = store.active_proposal(&run, "p1").unwrap().unwrap();
     assert_eq!(state.version, 2);
     assert_eq!(
@@ -698,34 +803,42 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
             .fingerprint,
         other["fingerprint"]
     );
-    for (i, (from, kind)) in [
-        ("app", "IS_USED_BY"),
-        ("r", "RACI_RESPONSIBLE"),
-        ("k", "CONTROLS"),
-        ("d", "CONTROLS"),
-        ("g", "IS_USED_BY"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = &p["relations"][i];
-        assert_eq!(r["type"], *kind);
-        assert_eq!(r["from"], *from);
-        assert_eq!(r["to"], "a1");
-    }
+    let kinds: std::collections::BTreeSet<(&str, &str)> = p["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["type"] != "FLOW")
+        .map(|r| {
+            assert_eq!(r["to"], "a1");
+            let from = p["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["id"] == r["from"])
+                .unwrap();
+            (from["title"].as_str().unwrap(), r["type"].as_str().unwrap())
+        })
+        .collect();
+    // The system the passage never names is not there.
+    assert_eq!(
+        kinds,
+        [
+            ("Handläggare", "RACI_RESPONSIBLE"),
+            ("lathund", "IS_USED_BY"),
+            ("registreringsföreskriften", "CONTROLS"),
+            ("Ärendeportalen", "IS_USED_BY"),
+        ]
+        .into()
+    );
+    // A single requirement is told whole in the description instead of being drawn.
+    let told = p["activities"][0]["description"].as_str().unwrap();
+    assert!(told.contains(sentence), "{told}");
     assert_eq!(p["sources"][0]["quote"], sentence);
     let calls = calls.lock().unwrap();
-    assert_eq!(
-        calls
-            .iter()
-            .map(|b| b["think"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["low", "low", "medium", "low", "low"]
-    );
     assert!(
         calls
             .iter()
-            .all(|b| b["tools"] == json!([]) && b["model"] == "test-model")
+            .all(|b| b["tools"] == json!([]) && b["model"] == "test-model" && b["think"] == "low")
     );
     assert!(
         !store

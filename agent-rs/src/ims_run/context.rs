@@ -557,6 +557,7 @@ pub(super) fn draw_handovers(
     else {
         return;
     };
+    let register = super::handover_review::settled(store, view, register);
     draw_into(&register, &items, tool, args);
 }
 
@@ -626,7 +627,8 @@ fn with_flow(store: &Store, view: &RunView, entry: &Value) -> String {
             .flat_map(|source| source.flows)
             .find(|flow| flow.id == id)
     });
-    let register = register_value(store, view);
+    let register = register_value(store, view)
+        .map(|register| super::handover_review::settled(store, view, register));
     let ends = register
         .as_ref()
         .and_then(|register| ends_of(register, entry))

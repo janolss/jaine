@@ -218,7 +218,17 @@ impl Store {
         epoch: i64,
         p: &Value,
     ) -> Result<String, StoreError> {
-        self.save_verified(run, epoch, p, "manifest", |_| {
+        self.save_manifest_proposal(run, epoch, p, "manifest")
+    }
+    #[cfg(test)]
+    pub(in crate::ims_run) fn save_manifest_proposal(
+        &self,
+        run: &str,
+        epoch: i64,
+        p: &Value,
+        manifest: &str,
+    ) -> Result<String, StoreError> {
+        self.save_verified(run, epoch, p, manifest, |_| {
             Ok(field(&proposal::cases()["valid"]["sources"][0], "quote").into())
         })
     }
@@ -270,6 +280,7 @@ impl Store {
             });
             let hash = put(tx,run,&name,&payload,&inputs)?;
             super::catalog::index(tx, run, p, &inputs)?;
+            super::handovers::index(tx, run, p)?;
             let event = ev("proposal.saved", Level::Info, "Förslag sparat",
                 json!({"process":process,"revision":revision,"fingerprint":hash}));
             Ok((hash,vec![event]))
@@ -354,6 +365,98 @@ impl Store {
         })
         .map(|(hash, _)| hash)
     }
+
+    pub(crate) fn detail_answer(
+        &self,
+        run: &str,
+        process: &str,
+        revision: i64,
+        question: &str,
+    ) -> Result<Option<(Value, Vec<String>)>, StoreError> {
+        let found: Option<(String, String)> = self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT answer,faults FROM ims_detail_answers WHERE run_id=?1 AND process=?2
+ AND revision=?3 AND question=?4 AND done=1 ORDER BY at DESC LIMIT 1",
+                    params![run, process, revision, question],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+        })?;
+        found
+            .map(|(answer, faults)| {
+                let bad = |e: serde_json::Error| StoreError::Storage(e.to_string());
+                Ok((
+                    serde_json::from_str(&answer).map_err(bad)?,
+                    serde_json::from_str(&faults).map_err(bad)?,
+                ))
+            })
+            .transpose()
+    }
+
+    #[cfg(test)]
+    pub(in crate::ims_run) fn detail_answers(
+        &self,
+        run: &str,
+        process: &str,
+    ) -> Result<Value, StoreError> {
+        self.tx(|tx| {
+            let mut q = tx.prepare(
+                "SELECT stage,attempt,asked,answer,faults,question,revision FROM ims_detail_answers
+ WHERE run_id=?1 AND process=?2 ORDER BY at,rowid",
+            )?;
+            let read = |s: String| serde_json::from_str::<Value>(&s).unwrap_or_default();
+            let rows = q.query_map(params![run, process], |r| {
+                Ok(
+                    json!({"stage":r.get::<_, String>(0)?,"attempt":r.get::<_, i64>(1)?,
+                    "asked":read(r.get(2)?),"answer":read(r.get(3)?),"faults":read(r.get(4)?),
+                    "question":r.get::<_, String>(5)?,"revision":r.get::<_, i64>(6)?}),
+                )
+            })?;
+            Ok(Value::Array(rows.collect::<Result<_, _>>()?))
+        })
+    }
+
+    /// Keep an answer as it was given, also one with faults that is asked again.
+    pub(crate) fn keep_detail_answer(
+        &self,
+        run: &str,
+        epoch: i64,
+        a: DetailAnswer<'_>,
+    ) -> Result<(), StoreError> {
+        self.owned(run, epoch, &[RunState::Running], |tx, _| {
+            tx.execute(
+                "INSERT OR REPLACE INTO ims_detail_answers(run_id,process,revision,stage,question,
+ attempt,asked,answer,faults,done,at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    run,
+                    a.process,
+                    a.revision,
+                    a.stage,
+                    a.question,
+                    a.attempt,
+                    json_text(a.asked),
+                    json_text(a.answer),
+                    json_text(&a.faults),
+                    a.done,
+                    now_ms()
+                ],
+            )?;
+            Ok(((), vec![]))
+        })
+        .map(|_| ())
+    }
+}
+pub(crate) struct DetailAnswer<'a> {
+    pub process: &'a str,
+    pub revision: i64,
+    pub stage: &'a str,
+    pub question: &'a str,
+    pub attempt: i64,
+    pub asked: &'a Value,
+    pub answer: &'a Value,
+    pub faults: &'a [String],
+    pub done: bool,
 }
 pub(crate) struct Derived<'a> {
     pub node: &'a str,

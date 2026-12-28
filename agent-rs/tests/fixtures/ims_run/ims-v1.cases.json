@@ -44,7 +44,7 @@
       {
         "id": "b2",
         "type": "businessObject",
-        "title": "Registrerat ärende",
+        "title": "Nytt ärende",
         "evidence": [
           "s1"
         ]
@@ -286,6 +286,374 @@
         }
       ],
       "unknown-reference"
+    ]
+  ],
+  "validExtended": {
+    "schemaVersion": 1,
+    "processId": "p2",
+    "revision": 1,
+    "title": "Byta utrustning",
+    "language": "sv_SE",
+    "sources": [
+      {
+        "id": "s1",
+        "sourceId": "22222222-2222-4222-8222-222222222222",
+        "textVersion": "71d54d5a62b4ce31b7366bccad1377fafd6f9286cee1705b658bbbe17a131e1d",
+        "startChar": 0,
+        "endChar": 254,
+        "quote": "Begäran granskas av arbetsledaren. Vid frånvaro granskar stationschefen. Ofullständig begäran kompletteras. Bytet görs efter godkännande och riskbedömning. För värmekänslig utrustning ska skyddsombudet dessutom ge klartecken. Kunden får besked om avslag."
+      }
+    ],
+    "activities": [
+      {
+        "id": "a1",
+        "title": "Granska begäran",
+        "evidence": [
+          "s1"
+        ],
+        "inputMode": "any"
+      },
+      {
+        "id": "a2",
+        "title": "Komplettera begäran",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "a3",
+        "title": "Byta utrustning",
+        "evidence": [
+          "s1"
+        ],
+        "inputMode": "all"
+      }
+    ],
+    "objects": [
+      {
+        "id": "b1",
+        "type": "businessObject",
+        "title": "Utrustningsbegäran",
+        "evidence": [
+          "s1"
+        ],
+        "origin": "Kundtjänst"
+      },
+      {
+        "id": "b2",
+        "type": "businessObject",
+        "title": "Godkännande",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "b3",
+        "type": "businessObject",
+        "title": "Avslag",
+        "evidence": [
+          "s1"
+        ],
+        "recipient": "Kunden"
+      },
+      {
+        "id": "b4",
+        "type": "businessObject",
+        "title": "Kompletteringsbehov",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "b5",
+        "type": "businessObject",
+        "title": "Fullständigt underlag",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "b6",
+        "type": "businessObject",
+        "title": "Riskbedömning",
+        "evidence": [
+          "s1"
+        ],
+        "origin": "Hantera risker"
+      },
+      {
+        "id": "b7",
+        "type": "businessObject",
+        "title": "Fungerande utrustning",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "r1",
+        "type": "role",
+        "title": "Arbetsledare",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "r2",
+        "type": "role",
+        "title": "Stationschef",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "d1",
+        "type": "core_document",
+        "title": "Bytesanvisning",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "k1",
+        "type": "requirement",
+        "title": "Klartecken från skyddsombud",
+        "evidence": [
+          "s1"
+        ],
+        "statement": "För värmekänslig utrustning ska skyddsombudet dessutom ge klartecken.",
+        "documentRef": "d1"
+      }
+    ],
+    "relations": [
+      {
+        "id": "e1",
+        "from": "b1",
+        "to": "a1",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e2",
+        "from": "a1",
+        "to": "b2",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e3",
+        "from": "a1",
+        "to": "b3",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e4",
+        "from": "a1",
+        "to": "b4",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e5",
+        "from": "b4",
+        "to": "a2",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e6",
+        "from": "a2",
+        "to": "b5",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e7",
+        "from": "b5",
+        "to": "a1",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e8",
+        "from": "b2",
+        "to": "a3",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e9",
+        "from": "b6",
+        "to": "a3",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e10",
+        "from": "a3",
+        "to": "b7",
+        "type": "FLOW",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e11",
+        "from": "r1",
+        "to": "a1",
+        "type": "RACI_RESPONSIBLE",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e12",
+        "from": "r2",
+        "to": "a1",
+        "type": "RACI_RESPONSIBLE",
+        "evidence": [
+          "s1"
+        ],
+        "condition": "Vid frånvaro"
+      },
+      {
+        "id": "e13",
+        "from": "d1",
+        "to": "a1",
+        "type": "CONTROLS",
+        "evidence": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e14",
+        "from": "d1",
+        "to": "a3",
+        "type": "IS_USED_BY",
+        "evidence": [
+          "s1"
+        ],
+        "interpretation": "Källan säger inte om anvisningen styr eller stödjer bytet."
+      },
+      {
+        "id": "e15",
+        "from": "k1",
+        "to": "a3",
+        "type": "CONTROLS",
+        "evidence": [
+          "s1"
+        ],
+        "condition": "Värmekänslig utrustning"
+      }
+    ],
+    "openQuestions": [
+      {
+        "id": "q1",
+        "target": "e14",
+        "field": "type",
+        "question": "Styr eller stödjer anvisningen bytet?",
+        "blocking": false
+      }
+    ]
+  },
+  "invalidExtended": [
+    [
+      "activities/0/inputMode",
+      "some",
+      "invalid-schema"
+    ],
+    [
+      "activities/1",
+      {
+        "id": "a2",
+        "title": "Komplettera begäran",
+        "evidence": [
+          "s1"
+        ],
+        "inputMode": "all"
+      },
+      "wrong-input-mode"
+    ],
+    [
+      "objects/1",
+      {
+        "id": "b2",
+        "type": "businessObject",
+        "title": "Godkännande",
+        "evidence": [
+          "s1"
+        ],
+        "origin": "Kunden"
+      },
+      "wrong-external"
+    ],
+    [
+      "objects/0",
+      {
+        "id": "b1",
+        "type": "businessObject",
+        "title": "Utrustningsbegäran",
+        "evidence": [
+          "s1"
+        ],
+        "origin": "Kundtjänst",
+        "recipient": "Kunden"
+      },
+      "wrong-external"
+    ],
+    [
+      "objects/7",
+      {
+        "id": "r1",
+        "type": "role",
+        "title": "Arbetsledare",
+        "evidence": [
+          "s1"
+        ],
+        "origin": "Kunden"
+      },
+      "wrong-external"
+    ],
+    [
+      "relations/14/type",
+      "IS_USED_BY",
+      "wrong-relation"
+    ],
+    [
+      "relations/12",
+      {
+        "id": "e13",
+        "from": "a1",
+        "to": "d1",
+        "type": "CONTROLS",
+        "evidence": [
+          "s1"
+        ]
+      },
+      "reversed"
+    ],
+    [
+      "openQuestions/0/blocking",
+      "nej",
+      "invalid-schema"
     ]
   ]
 }

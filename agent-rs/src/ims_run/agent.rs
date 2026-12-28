@@ -544,6 +544,7 @@ async fn reusable_objects<P: LlmProvider, B: Backend>(
     // The register was written before the repository had objects: where a handover's object
     // exists by now, its name in the repository is the one that counts.
     if let Some(register) = context::register_value(d.store, view) {
+        let register = super::handover_review::settled(d.store, view, register);
         let (taken, given) = super::chains::ends(&register, &item.id);
         if !taken.is_empty() || !given.is_empty() {
             let args = json!({"repositoryId": repository, "objectType": "BUSINESS_OBJECT", "maxResults": "500"});
@@ -802,7 +803,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     if mode != Mode::Reconcile && store.detail_enabled(run_id).unwrap_or(false) {
         own.push(super::detail::tool());
         own.push(super::proposal_review::tool());
+        own.push(super::proposal_review::draw_tool());
         own.push(super::identity::tool());
+        own.push(super::handover_review::tool());
     }
     if ctx.sources.is_empty() || view.instruction_version != "ims-plan-v3" {
         own.retain(|t| t["function"]["name"] != "ims_source_coverage");
@@ -3182,6 +3185,9 @@ async fn handovers_missing<P: LlmProvider, B: Backend>(
     }
     let item = d.store.active_work_item(&view.run_id).ok().flatten()?;
     let register = context::register_value(d.store, view)?;
+    // With drafted details the register is only where to look: nothing is written back to it.
+    let drafted = d.store.detail_enabled(&view.run_id).unwrap_or(false);
+    let register = super::handover_review::settled(d.store, view, register);
     let (taken, given) = super::chains::ends(&register, &item.id);
     if taken.is_empty() && given.is_empty() {
         return None;
@@ -3205,7 +3211,7 @@ async fn handovers_missing<P: LlmProvider, B: Backend>(
     }
     let found = unmatched(&scope, &taken, &given);
     // A name the register has a letter wrong is the model's: the register takes it.
-    for (old, new) in &found.renamed {
+    for (old, new) in found.renamed.iter().filter(|_| !drafted) {
         let note = format!("Överlämningen ”{old}” heter ”{new}”, som i modellen.");
         record_adjustment(
             d,
@@ -3230,6 +3236,17 @@ async fn handovers_missing<P: LlmProvider, B: Backend>(
         return Some(why);
     }
     for (takes, object) in &found.missing {
+        let _ = d.store.note_handover_finding(
+            &view.run_id,
+            d.job.epoch,
+            &item.id,
+            *takes,
+            object,
+            model,
+        );
+        if drafted {
+            continue;
+        }
         let note = format!(
             "Överlämningen ”{object}” {} ”{}” finns inte i modellen och är borttagen.",
             if *takes { "in till" } else { "ut från" },
@@ -4131,7 +4148,9 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_save_artifact"
             | "ims_generate_detail"
             | "ims_review_detail"
+            | "ims_draw_detail"
             | "ims_catalog"
+            | "ims_handovers"
             | "ims_record_plan_item"
             | "ims_request_decision"
             | "ims_record_model"
@@ -4166,10 +4185,47 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .await
                 .map(|v| v.to_string())
         }
+        "ims_draw_detail"
+            if mode != Mode::Reconcile && store.detail_enabled(run_id).map_err(err)? =>
+        {
+            let handle = RunHandle {
+                store,
+                backend: d.backend,
+                run_id,
+                epoch,
+                call_timeout: d.call_timeout,
+            };
+            let revision = args
+                .get("baseRevision")
+                .and_then(Value::as_i64)
+                .ok_or("baseRevision required")?;
+            let outcome = super::proposal_review::draw(
+                &handle,
+                need("processId")?,
+                revision,
+                need("modelId")?,
+            )
+            .await?;
+            if let Outcome::Unknown { reason, .. } = &outcome {
+                let _ = store.block(
+                    run_id,
+                    epoch,
+                    &format!("Oklart om en ändring blev gjord ({reason}). Inga fler ändringar före kontroll."),
+                    json!({}),
+                );
+                *settled = true;
+            }
+            Ok(outcome.for_model(name))
+        }
         "ims_catalog"
             if mode != Mode::Reconcile && store.detail_enabled(run_id).map_err(err)? =>
         {
             super::identity::call(d.job, d.provider, args).await
+        }
+        "ims_handovers"
+            if mode != Mode::Reconcile && store.detail_enabled(run_id).map_err(err)? =>
+        {
+            super::handover_review::call(d.job, d.provider, args).await
         }
         "ims_generate_detail" if mode != Mode::Reconcile => {
             let process = need("processId")?;
@@ -4183,8 +4239,16 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     .unwrap_or(json!([])),
             )
             .map_err(|_| "invalid source list")?;
+            let (backend, limit) = (d.backend, d.call_timeout);
+            let rules = |titles: Vec<Value>,
+                         language: String|
+             -> std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> {
+                Box::pin(async move {
+                    super::detail::broken_names(backend, titles, &language, limit).await
+                })
+            };
             let mut result =
-                super::detail::generate(d.job, d.provider, process, base, &refs).await?;
+                super::detail::generate(d.job, d.provider, process, base, &refs, &rules).await?;
             match super::proposal_review::review(
                 d.job,
                 d.backend,
@@ -4205,6 +4269,13 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             match identity {
                 Ok(identity) => result["identity"] = identity,
                 Err(reason) => result["identityUnavailable"] = json!(reason),
+            }
+            // Identities first: a handover joins two drafts through one catalog entry.
+            match super::handover_review::resolve(d.job, d.provider).await {
+                Ok(report) => {
+                    result["handovers"] = super::handover_review::of_process(report, process)
+                }
+                Err(reason) => result["handoversUnavailable"] = json!(reason),
             }
             Ok(result.to_string())
         }

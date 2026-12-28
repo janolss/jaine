@@ -1,7 +1,7 @@
 //! K06. Use the server's own stored graph, never a caller-provided validation.
 use super::{
     engine::Job,
-    gate::Backend,
+    gate::{Backend, Outcome, RunHandle},
     proposal,
     store::proposals::{Derived, Inputs},
 };
@@ -99,6 +99,95 @@ pub(super) async fn review<B: Backend>(
     Ok(payload)
 }
 
+pub(super) fn draw_tool() -> Value {
+    json!({"type":"function","function":{
+ "name":"ims_draw_detail","description":"Draw the saved and reviewed draft of one detail into its process model in the approved repository, then read it back against the draft. JAIne sends the saved draft itself. Create the model first with create_process_model. Run again with the same modelId to complete a broken-off drawing; nothing is moved or removed.",
+ "parameters":{"type":"object","properties":{
+ "processId":{"type":"string"},"baseRevision":{"type":"integer","minimum":1},"modelId":{"type":"string"}},
+ "required":["processId","baseRevision","modelId"]}}})
+}
+
+/// Only the saved revision is drawn, and only when its own review passed. The mandate, the
+/// repository and the model are then checked by the same gate as every other write.
+pub(super) async fn draw<B: Backend>(
+    handle: &RunHandle<'_, B>,
+    process: &str,
+    revision: i64,
+    model: &str,
+) -> Result<Outcome, String> {
+    let (store, run) = (handle.store, handle.run_id);
+    let err = |e: super::StoreError| e.to_string();
+    let (state, p) = store
+        .active_proposal(run, process)
+        .map_err(err)?
+        .ok_or("missing proposal")?;
+    if state.version != revision {
+        return Err("stale-revision".into());
+    }
+    let reviewed = store
+        .ims_result(run, &format!("review/detail/{process}"))
+        .map_err(err)?
+        .is_some_and(|r| r.current && r.payload["ok"] == true && r.payload["revision"] == revision);
+    if !reviewed {
+        return Err(
+            "the draft has not passed ims_review_detail in this revision: correct it and review it first"
+                .into(),
+        );
+    }
+    if let Some(open) = proposal::list(&p, "openQuestions")
+        .iter()
+        .find(|q| q["blocking"] != false)
+    {
+        return Err(format!(
+            "an open question holds the drawing back: {}",
+            proposal::field(open, "question")
+        ));
+    }
+    let node = format!("model/{process}");
+    let drawn = store.ims_result(run, &node).map_err(err)?;
+    let mut args = json!({"proposal":p,"modelId":model});
+    // The symbols of an earlier drawing are used again, whatever their titles are now.
+    if let Some(old) = drawn.as_ref().filter(|d| d.payload["modelId"] == model)
+        && let Some(symbols) = old.payload["symbols"].as_object()
+    {
+        let known: std::collections::BTreeSet<&str> = ["activities", "objects", "gateways"]
+            .iter()
+            .flat_map(|k| proposal::list(&p, k))
+            .map(|n| proposal::field(n, "id"))
+            .chain([process])
+            .collect();
+        args["symbols"] = symbols
+            .iter()
+            .filter(|(id, _)| known.contains(id.as_str()))
+            .map(|(id, s)| (id.clone(), s.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    let args = args.as_object().cloned().unwrap_or_default();
+    let outcome = handle.execute("draw_ims_proposal", args, true).await;
+    if let Outcome::Done { result, .. } = &outcome {
+        let result = match result {
+            Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+            other => other.clone(),
+        };
+        let data = result.get("data").unwrap_or(&result);
+        store
+            .save_result(
+                run,
+                handle.epoch,
+                Derived {
+                    node: &node,
+                    base: drawn.map_or(0, |d| d.version),
+                    payload: &json!({"modelId":model,"revision":revision,"symbols":data["symbols"],
+                        "ok":data["ok"],"findings":data["findings"]}),
+                    inputs: &Inputs::from([(format!("ims-v1/{process}"), state.fingerprint)]),
+                },
+            )
+            .map_err(err)?;
+    }
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +240,127 @@ mod tests {
                 .current
         );
     }
+    #[tokio::test]
+    async fn only_the_reviewed_revision_is_drawn_and_only_with_a_mandate() {
+        use crate::ims_run::tests::{Mock, Mode, REPO, running};
+        fn reply(tool: &str, args: &Value) -> Value {
+            match tool {
+                "validate_ims_proposal" => {
+                    let bad = args["proposal"]["title"] == "Trasig";
+                    let found = if bad {
+                        json!([{"code":"activity-io","severity":"error","path":"a1/relations","expected":"","fixes":[],"evidence":[]}])
+                    } else {
+                        json!([])
+                    };
+                    json!({"ok":!bad,"needsReview":false,"findings":found})
+                }
+                "draw_ims_proposal" => {
+                    json!({"data":{"modelId":args["modelId"],"symbols":{"a1":REPO,"gone":REPO},"ok":true,"findings":[]}})
+                }
+                other => panic!("{other}"),
+            }
+        }
+        let store = std::sync::Arc::new(super::super::store::Store::open_memory());
+        let (run, epoch) = running(&store, REPO);
+        let job = Job {
+            store: store.clone(),
+            data: Default::default(),
+            run_id: run.clone(),
+            epoch,
+            mode: ims_run::engine::Mode::Fresh,
+            cancel: Default::default(),
+        };
+        let backend = Mock::new(Mode::Answer(reply));
+        let timeout = Duration::from_secs(3);
+        let handle = RunHandle {
+            store: &store,
+            backend: &backend,
+            run_id: &run,
+            epoch,
+            call_timeout: timeout,
+        };
+        let sent = || {
+            backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.0 == "draw_ims_proposal")
+                .count()
+        };
+        let mut p = json!({"schemaVersion":1,"processId":"p1","revision":1,"language":"sv_SE","title":"Trasig",
+            "sources":[],"activities":[{"id":"a1","title":"Granska","evidence":[]}],"relations":[],"objects":[],"openQuestions":[]});
+        let save = |p: &Value| store.save_manifest_proposal(&run, epoch, p, "m1").unwrap();
+        save(&p);
+        assert!(
+            draw(&handle, "p1", 1, REPO).await.is_err(),
+            "never reviewed"
+        );
+        review(&job, &backend, timeout, "p1", 1).await.unwrap();
+        assert!(
+            draw(&handle, "p1", 1, REPO).await.is_err(),
+            "review has errors"
+        );
+        p["title"] = "Hel".into();
+        p["revision"] = json!(2);
+        p["openQuestions"] =
+            json!([{"id":"q","target":"a1","field":"evidence","question":"Vem beslutar?"}]);
+        save(&p);
+        assert!(
+            draw(&handle, "p1", 2, REPO).await.is_err(),
+            "the review was of revision 1"
+        );
+        review(&job, &backend, timeout, "p1", 2).await.unwrap();
+        assert!(
+            draw(&handle, "p1", 2, REPO)
+                .await
+                .unwrap_err()
+                .contains("Vem beslutar?")
+        );
+        p["revision"] = json!(3);
+        p["openQuestions"][0]["blocking"] = json!(false);
+        save(&p);
+        review(&job, &backend, timeout, "p1", 3).await.unwrap();
+        assert_eq!(sent(), 0);
+        for _ in 0..2 {
+            assert!(matches!(
+                draw(&handle, "p1", 3, REPO).await.unwrap(),
+                Outcome::Done { .. }
+            ));
+        }
+        let last = backend.calls.lock().unwrap().last().unwrap().1.clone();
+        assert_eq!(last["repositoryId"], REPO);
+        assert_eq!(
+            last["symbols"],
+            json!({"a1":REPO}),
+            "only what the draft still has"
+        );
+        // Without a mandate nothing is sent, however good the draft is.
+        let job = ims_run::structured::test_job(&AgentChoice {
+            provider: "ollama".into(),
+            model: "test".into(),
+            reasoning_effort: None,
+            reasoning_by_phase: Default::default(),
+        });
+        p["revision"] = json!(1);
+        job.store
+            .save_test_proposal(&job.run_id, job.epoch, &p)
+            .unwrap();
+        review(&job, &backend, timeout, "p1", 1).await.unwrap();
+        let handle = RunHandle {
+            store: &job.store,
+            backend: &backend,
+            run_id: &job.run_id,
+            epoch: job.epoch,
+            call_timeout: timeout,
+        };
+        assert!(matches!(
+            draw(&handle, "p1", 1, REPO).await.unwrap(),
+            Outcome::Refused { .. }
+        ));
+        assert_eq!(sent(), 2);
+    }
+
     #[tokio::test]
     #[ignore = "requires local modelM8 build"]
     async fn live_ims_validation() {

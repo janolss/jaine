@@ -84,6 +84,16 @@
           },
           "interpretation": {
             "$ref": "#/$defs/__schema7"
+          },
+          "description": {
+            "$ref": "#/$defs/__schema1"
+          },
+          "inputMode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "any"
+            ]
           }
         },
         "required": [
@@ -131,6 +141,12 @@
             "$ref": "#/$defs/__schema0"
           },
           "statement": {
+            "$ref": "#/$defs/__schema1"
+          },
+          "origin": {
+            "$ref": "#/$defs/__schema1"
+          },
+          "recipient": {
             "$ref": "#/$defs/__schema1"
           }
         },
@@ -206,6 +222,9 @@
           "condition": {
             "$ref": "#/$defs/__schema1"
           },
+          "interpretation": {
+            "$ref": "#/$defs/__schema1"
+          },
           "evidence": {
             "type": "array",
             "items": {
@@ -239,6 +258,9 @@
           },
           "question": {
             "$ref": "#/$defs/__schema1"
+          },
+          "blocking": {
+            "type": "boolean"
           }
         },
         "required": [

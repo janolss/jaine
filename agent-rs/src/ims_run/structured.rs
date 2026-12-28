@@ -33,34 +33,6 @@ pub(super) fn supported<'a>(configured: Option<&'a str>, meta: &'a Value) -> Opt
 }
 
 impl<P: LlmProvider> Questions<'_, P> {
-    // Reserve before sending. A resumed worker must not spend a second
-    // escalation on the same content error. Transport failures never enter here.
-    pub fn reserve_raise(
-        &self,
-        process: &str,
-        revision: i64,
-        code: &str,
-        metadata: &Value,
-    ) -> Result<Option<String>, String> {
-        let base = supported(self.agent.effort_for(self.role), metadata);
-        let Some(level) = super::agent::next_effort(base, metadata) else {
-            return Ok(None);
-        };
-        let reserved = self
-            .job
-            .store
-            .tx(|tx| {
-                let count = tx.execute(
-                    "INSERT OR IGNORE INTO ims_effort_retry(run_id,process,revision,code)
-                 SELECT run_id,?2,?3,?4 FROM runs
-                 WHERE run_id=?1 AND worker_epoch=?5 AND state='running'",
-                    rusqlite::params![self.job.run_id, process, revision, code, self.job.epoch],
-                )?;
-                Ok(count == 1)
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(reserved.then_some(level))
-    }
     pub async fn ask(&self, r: Request<'_>) -> Result<Message, String> {
         let job = self.job;
         if job.cancel.is_cancelled() {
@@ -202,29 +174,6 @@ mod tests {
         };
         let client = crate::ollama::OllamaClient::new(&cfg).unwrap();
         let job = test_job(&agent);
-        let q = Questions {
-            job: &job,
-            provider: &client,
-            agent: &agent,
-            role: "build",
-        };
-        let meta = json!({"supportedReasoningEfforts":["minimal","low","medium"]});
-        assert_eq!(
-            q.reserve_raise("p", 1, "missing-evidence", &meta)
-                .unwrap()
-                .as_deref(),
-            Some("low")
-        );
-        assert!(
-            q.reserve_raise("p", 1, "missing-evidence", &meta)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            q.reserve_raise("p", 2, "missing-evidence", &meta)
-                .unwrap()
-                .is_some()
-        );
         for role in ["design", "pilot", "build", "wrapup"] {
             let q = Questions {
                 job: &job,

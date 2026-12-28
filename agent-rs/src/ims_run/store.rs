@@ -16,6 +16,7 @@ mod approval;
 pub(crate) mod catalog;
 mod coverage;
 mod decision_text;
+pub(crate) mod handovers;
 pub(crate) mod proposals;
 mod reads;
 mod redo;
@@ -3282,7 +3283,7 @@ fn validate_write_scope(
         }
         if matches!(
             intent.tool.as_str(),
-            "create_process_map" | "apply_model_proposal"
+            "create_process_map" | "apply_model_proposal" | "draw_ims_proposal"
         ) {
             let id = intent.args.get("modelId").and_then(Value::as_str).ok_or_else(|| "the composite tool needs its target model first: call create_process_model for it (title, no body), then call this tool again with the modelId that returns.".to_owned())?;
             let tracked: bool = tx
@@ -3318,7 +3319,7 @@ fn validate_write_scope(
                 let passed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE run_id=?1 AND repository_id=?2 AND tool='run_ims_document_smoke' AND state='succeeded' AND json_extract(evidence,'$.smokePassed')=1 AND seq=(SELECT MAX(seq) FROM operations WHERE run_id=?1 AND tool='run_ims_document_smoke') AND seq > COALESCE((SELECT MAX(seq) FROM operations WHERE run_id=?1 AND tool IN ('create_document_root','create_document_type','create_description_type') AND state IN ('succeeded','reconciledApplied')), 0))", params![row.run_id, intent.repository_id], |r| r.get(0)).map_err(|error| error.to_string())?;
                 if passed { Ok(()) } else { Err("A successful document smoke test with confirmed cleanup is required before creating the pilot".into()) }
             },
-        "apply_model_proposal" | "add_process_step" | "create_canvas_edge" | "move_canvas_vertices"
+        "apply_model_proposal" | "draw_ims_proposal" | "add_process_step" | "create_canvas_edge" | "move_canvas_vertices"
         | "update_canvas_edges" | "set_step_io" | "set_activity_controls" | "set_activity_performer"
         | "set_activity_used_by" | "update_model_description" | "update_swimlane_settings" | "place_in_swimlane"
         | "link_documents_to_exclusive_model_symbol" | "delete_canvas_edge" | "delete_canvas_vertex"

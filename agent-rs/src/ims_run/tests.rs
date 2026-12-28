@@ -10,7 +10,7 @@ use super::store::Store;
 use super::*;
 
 const PROJECT: &str = "11111111-1111-4111-8111-111111111111";
-const REPO: &str = "22222222-2222-4222-8222-222222222222";
+pub(crate) const REPO: &str = "22222222-2222-4222-8222-222222222222";
 const OTHER: &str = "33333333-3333-4333-8333-333333333333";
 
 fn agent() -> AgentChoice {
@@ -2386,7 +2386,7 @@ fn args(value: Value) -> Map<String, Value> {
 }
 
 /// A run that is running with an approved mandate on REPO. Returns (run id, epoch).
-fn running(store: &Store, repo: &str) -> (String, i64) {
+pub(crate) fn running(store: &Store, repo: &str) -> (String, i64) {
     let (view, _) = store
         .create_run(
             PROJECT,
@@ -2397,9 +2397,15 @@ fn running(store: &Store, repo: &str) -> (String, i64) {
         )
         .unwrap();
     let epoch = store.claim(&view.run_id).unwrap();
+    let epoch = approve_writing(store, &view.run_id, epoch, repo);
+    (view.run_id, epoch)
+}
+
+/// The person's yes to writing in this repository. The run goes on in a new epoch.
+pub(crate) fn approve_writing(store: &Store, run: &str, epoch: i64, repo: &str) -> i64 {
     store
         .request_decision(
-            &view.run_id,
+            run,
             epoch,
             &DecisionRequest {
                 title: "Börja skriva".into(),
@@ -2414,7 +2420,7 @@ fn running(store: &Store, repo: &str) -> (String, i64) {
             },
         )
         .unwrap();
-    let waiting = store.view(&view.run_id).unwrap().unwrap();
+    let waiting = store.view(run).unwrap().unwrap();
     assert_eq!(waiting.state, RunState::WaitingForDecision);
     let mut approve = cmd(
         &format!("a{}", uuid::Uuid::new_v4()),
@@ -2422,10 +2428,9 @@ fn running(store: &Store, repo: &str) -> (String, i64) {
         CommandKind::Approve,
     );
     approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
-    let done = store.command(&view.run_id, &approve).unwrap();
+    let done = store.command(run, &approve).unwrap();
     assert_eq!(done.run.state, RunState::Running);
-    let epoch = store.current_epoch(&view.run_id).unwrap();
-    (view.run_id, epoch)
+    store.current_epoch(run).unwrap()
 }
 
 #[derive(Clone)]

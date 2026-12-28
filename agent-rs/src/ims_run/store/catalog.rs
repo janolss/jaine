@@ -640,6 +640,78 @@ impl Store {
         })
     }
 
+    /// The catalog entry of every business object, and the pairs still open.
+    pub(crate) fn handover_identities(
+        &self,
+        run: &str,
+    ) -> Result<super::handovers::Identities, StoreError> {
+        self.tx(|tx| {
+            let catalog = load(tx, run)?;
+            let mut out = super::handovers::Identities::default();
+            for item in &catalog.items {
+                if item.v["type"] != "businessObject" {
+                    continue;
+                }
+                if let Some(m) = latest(tx, run, &format!("catalog/member/{}", item.key))? {
+                    out.entry
+                        .insert(item.key.clone(), field(&m.payload, "catalogId").into());
+                }
+            }
+            let pending = catalog
+                .judged
+                .iter()
+                .filter(|&(pair, r)| {
+                    r["choice"] == "uncertain" || catalog.contradicted.contains(pair)
+                })
+                .map(|(&pair, _)| pair)
+                .chain(catalog.open());
+            for (i, j) in pending {
+                let key = |i: usize| catalog.items[i].key.clone();
+                out.open.insert((key(i), key(j)));
+            }
+            Ok(out)
+        })
+    }
+
+    /// The model found that one process receives what another delivers: one thing under two
+    /// names. A person's "different" stands.
+    pub(crate) fn join_handed_over(
+        &self,
+        run: &str,
+        epoch: i64,
+        left: &str,
+        right: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        let reason: String = reason.trim().chars().take(600).collect();
+        self.owned(run, epoch, &[RunState::Running], |tx, _| {
+            let catalog = load(tx, run)?;
+            let (i, j) = (catalog.index(left)?, catalog.index(right)?);
+            let apart = catalog.judged.iter().any(|(&(a, b), r)| {
+                r["origin"] == "manual"
+                    && r["choice"] == "different"
+                    && [
+                        (catalog.group[i], catalog.group[j]),
+                        (catalog.group[j], catalog.group[i]),
+                    ]
+                    .contains(&(catalog.group[a], catalog.group[b]))
+            });
+            if catalog.group[i] == catalog.group[j] || apart {
+                return Ok(((), vec![]));
+            }
+            record(
+                tx,
+                run,
+                &catalog.items[i],
+                &catalog.items[j],
+                json!({"choice":"same","reason":reason,"origin":"model"}),
+            )?;
+            regroup(tx, run)?;
+            Ok(((), vec![decided(left, right, "same")]))
+        })
+        .map(|r| r.0)
+    }
+
     /// The next open question, leaving out occurrences that got no answer just now.
     pub(crate) fn catalog_question(
         &self,

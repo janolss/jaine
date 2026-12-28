@@ -22,6 +22,9 @@ pub(crate) const MAX_ARGS_BYTES: usize = 256 * 1024;
 /// How long a sent call is awaited before its outcome is recorded as unknown.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Draws a saved draft. What the model writes itself never goes this way.
+pub(crate) const DRAW: &str = "draw_ims_proposal";
+
 const CREATE: &[&str] = &[
     "run_ims_document_smoke",
     "create_process_model",
@@ -30,6 +33,8 @@ const CREATE: &[&str] = &[
     "create_breakdown",
     "create_canvas_edge",
     "apply_model_proposal",
+    // Only through ims_draw_detail, which sends the saved draft. Never shown to the model.
+    DRAW,
     "add_process_step",
     // Repository set-up the assignment can call for; additive and inside the approved repository.
     "create_document_root",
@@ -103,7 +108,7 @@ pub(crate) fn exposed_schemas(schemas: &Value) -> Value {
                     .filter(|tool| {
                         tool["function"]["name"]
                             .as_str()
-                            .is_some_and(|name| classify(name).is_some())
+                            .is_some_and(|name| name != DRAW && classify(name).is_some())
                     })
                     .cloned()
                     .collect()
@@ -211,6 +216,7 @@ fn may_be_partial(tool: &str, why: &str) -> bool {
         tool,
         "run_ims_document_smoke"
             | "apply_model_proposal"
+            | DRAW
             | "create_process_map"
             | "add_process_step"
             | "link_document"

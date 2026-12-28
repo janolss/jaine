@@ -204,9 +204,14 @@ CREATE TABLE IF NOT EXISTS artifacts (
 CREATE TABLE IF NOT EXISTS ims_detail_runs (
  run_id TEXT PRIMARY KEY, version INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS ims_effort_retry (
- run_id TEXT NOT NULL, process TEXT NOT NULL, revision INTEGER NOT NULL, code TEXT NOT NULL,
- PRIMARY KEY(run_id,process,revision,code)
+-- Every answer behind a detail draft, under a hash of its exact question. An
+-- interrupted draft reads the finished ones back and asks only for the rest.
+CREATE TABLE IF NOT EXISTS ims_detail_answers (
+ run_id TEXT NOT NULL, process TEXT NOT NULL, revision INTEGER NOT NULL,
+ stage TEXT NOT NULL, question TEXT NOT NULL, attempt INTEGER NOT NULL,
+ asked TEXT NOT NULL, answer TEXT NOT NULL, faults TEXT NOT NULL,
+ done INTEGER NOT NULL, at INTEGER NOT NULL,
+ PRIMARY KEY(run_id,process,revision,question,attempt)
 );
 CREATE TABLE IF NOT EXISTS ims_results (
  run_id TEXT NOT NULL, node TEXT NOT NULL, version INTEGER NOT NULL,

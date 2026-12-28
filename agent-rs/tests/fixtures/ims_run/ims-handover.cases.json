@@ -1,0 +1,37 @@
+[
+  {
+    "name": "made by the sender and taken in by the receiver",
+    "object": "Avtal",
+    "sender": [["Behov", "a1"], ["a1", "Avtal"]],
+    "receiver": [["Avtal", "b1"], ["b1", "Introduktion"]],
+    "faults": []
+  },
+  {
+    "name": "passed on from inside the sender",
+    "object": "Avtal",
+    "sender": [["Behov", "a1"], ["a1", "Avtal"], ["Avtal", "a2"], ["a2", "Arkivpost"]],
+    "receiver": [["Avtal", "b1"], ["b1", "Introduktion"]],
+    "faults": []
+  },
+  {
+    "name": "the receiver makes the object itself",
+    "object": "Avtal",
+    "sender": [["Behov", "a1"], ["a1", "Avtal"]],
+    "receiver": [["Behov", "b1"], ["b1", "Avtal"], ["Avtal", "b2"], ["b2", "Introduktion"]],
+    "faults": ["receiver-makes-it-itself"]
+  },
+  {
+    "name": "the sender only takes the object in",
+    "object": "Avtal",
+    "sender": [["Avtal", "a1"], ["a1", "Beslut"]],
+    "receiver": [["Avtal", "b1"], ["b1", "Introduktion"]],
+    "faults": ["sender-does-not-make-it"]
+  },
+  {
+    "name": "the receiver has no such input",
+    "object": "Avtal",
+    "sender": [["Behov", "a1"], ["a1", "Avtal"]],
+    "receiver": [["Order", "b1"], ["b1", "Introduktion"]],
+    "faults": ["receiver-has-no-such-input"]
+  }
+]
