@@ -474,6 +474,12 @@ fn ends(acts: &[Activity]) -> (usize, Vec<usize>) {
     (last, unused)
 }
 
+/// A PDF may cut the words of a name apart ("av C hangeärenden"). The name the model has put
+/// together again stands there all the same, and is better than the one copied from the page.
+fn written_in(name: &str, text: &str) -> bool {
+    norm(text).contains(&norm(name)) || mentioned(name, text)
+}
+
 /// A system named at two activities is shown by the passages of both. With those of the first
 /// alone, nobody could see that it belongs to the second.
 fn also_shown(found: &mut Value, passages: &[String]) {
@@ -2250,18 +2256,17 @@ impl<P: LlmProvider> Asker<'_, '_, P> {
     }
 
     fn stated(&self, name: &str, passages: &[String]) -> bool {
-        passages
-            .iter()
-            .any(|p| norm(self.text(p)).contains(&norm(name)))
+        passages.iter().any(|p| written_in(name, self.text(p)))
     }
 
-    /// A system or a document that the model has translated gets the name of the source back. One
-    /// that the passages do not name keeps the name it got, and is left out by the caller.
+    /// A system or a law that the model has translated gets the name of the source back. One that
+    /// the passages do not name keeps the name it got, and is left out by the caller. Documents are
+    /// not asked about: the answer was the name of another document with nearly the same title.
     async fn as_written(&self, items: &mut [Value]) -> Result<(), String> {
         let lost: Vec<usize> = (0..items.len())
             .filter(|i| {
                 let (item, name) = (&items[*i], field(&items[*i], "name").trim());
-                !["requirement", "unclear"].contains(&field(item, "kind"))
+                ["application", "regulation"].contains(&field(item, "kind"))
                     && item["own_name"] != false
                     && !name.is_empty()
                     && !self.stated(name, &strings(item, "passages"))
@@ -2297,7 +2302,8 @@ impl<P: LlmProvider> Asker<'_, '_, P> {
         for (i, r) in lost.into_iter().zip(list(&got, "things")) {
             let name = field(r, "quote").trim();
             if !name.is_empty() && self.stated(name, &strings(&items[i], "passages")) {
-                items[i]["name"] = name.into();
+                let whole: Vec<_> = name.split_whitespace().collect();
+                items[i]["name"] = whole.join(" ").into();
             }
         }
         Ok(())
@@ -2653,6 +2659,18 @@ mod tests {
         // One condition alone keeps its place when every case goes on from it.
         absorb(&mut c);
         assert_eq!(c.activities.len(), 3);
+    }
+
+    #[test]
+    fn a_name_that_the_page_cuts_apart_stands_there() {
+        let text = "utförs inom Forum för granskning av\nC\nhangeärenden, enligt Anvisning Produkt\nframtagning.";
+        assert!(written_in("Forum för granskning av Changeärenden", text));
+        assert!(written_in("Anvisning Produktframtagning", text));
+        assert!(!written_in(
+            "HR-systemet",
+            "through the HR system at the point of hire"
+        ));
+        assert!(!written_in("Instruktion Produktframtagning", text));
     }
 
     #[test]
