@@ -632,6 +632,11 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
             } else if rule.starts_with("Each activity") {
                 json!({"start":"Anmälan","activities":[{"after":"Ärendet finns.","result":"Ärende",
                     "named":false,"title":"Registrera anmälan","part_of":0}]})
+            } else if rule.starts_with("Each thing in things") {
+                // One is translated, the other is not in the source at all.
+                assert_eq!(asked["things"][0]["called"], "The case portal");
+                assert_eq!(asked["things"][1]["called"], "Påhittat system");
+                json!({"things":[{"mentioned":true,"quote":"Ärendeportalen"},{"mentioned":false,"quote":""}]})
             } else if rule.starts_with("These activity names") {
                 assert_eq!(asked, json!({"names":["Registrera anmälan"]}));
                 json!({"names":[{"title":"Anteckna anmälan"}]})
@@ -666,7 +671,7 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
                     json!({"activity":1,"kind":kind,
                     "name":name,"condition":"","says":if kind == "requirement" { sentence } else { "" },"passages":[p]})
                 };
-                json!({"items":[item("application","Ärendeportalen","s0"),
+                json!({"items":[item("application","The case portal","s0"),
                     item("application","Påhittat system","s0"),
                     item("requirement","Tidskrav för registrering","s0"),
                     item("governing_document","registreringsföreskriften","s1"),
@@ -756,9 +761,9 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     .await
     .unwrap();
     assert_eq!(first["revision"], 1);
-    // The start again asks nothing twice: roles, their names, border, support,
-    // placing and the business objects are left.
-    assert_eq!(calls.lock().unwrap().len(), before + 6);
+    // The start again asks nothing twice: roles, their names, border, support, the names as the
+    // source writes them, placing and the business objects are left.
+    assert_eq!(calls.lock().unwrap().len(), before + 7);
     let other = detail::generate(&job, &client, "p2", 0, &[], &|titles, _| {
         // An activity name that modelM8 would refuse is put right before anything builds on it.
         if titles[0]["objectType"] == "activity" {
