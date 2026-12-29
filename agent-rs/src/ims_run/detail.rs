@@ -1030,7 +1030,8 @@ async fn replay_one(
                         attempt: r["attempt"].as_i64().unwrap(),
                         asked: &r["asked"],
                         answer: &r["answer"],
-                        done: faults.is_empty(),
+                        // The fourth is the best of three, kept as settled.
+                        done: faults.is_empty() || r["attempt"] == 4,
                         faults: &faults,
                     },
                 )

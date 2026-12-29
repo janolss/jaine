@@ -616,8 +616,10 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     let log = calls.clone();
     let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let down = broken.clone();
+    let misquotes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let miscopied = misquotes.clone();
     let route = post(move |Json(body): Json<Value>| {
-        let (log, down) = (log.clone(), down.clone());
+        let (log, down, careless) = (log.clone(), down.clone(), miscopied.clone());
         async move {
             let asked: Value =
                 serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
@@ -632,6 +634,11 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
             } else if rule.starts_with("Each activity") {
                 json!({"start":"Anmälan","activities":[{"after":"Ärendet finns.","result":"Ärende",
                     "named":false,"title":"Registrera anmälan","part_of":0}]})
+            } else if rule.starts_with("Each item is a requirement") {
+                // Only the requirement comes back, not the documents and the systems.
+                assert_eq!(asked["items"].as_array().unwrap().len(), 1);
+                json!({"items":[{"name":"Tidskrav för registrering","says":if careless.load(std::sync::atomic::Ordering::SeqCst) { "Registreras ändå fel." } else { sentence },
+                    "passages":["s0"]}]})
             } else if rule.starts_with("Each thing in things") {
                 // One is translated, the other is not in the source at all.
                 assert_eq!(asked["things"][0]["called"], "The case portal");
@@ -669,7 +676,7 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
             } else if rule.starts_with("Find what governs") {
                 let item = |kind: &str, name: &str, p: &str| {
                     json!({"activity":1,"kind":kind,
-                    "name":name,"condition":"","says":if kind == "requirement" { sentence } else { "" },"passages":[p]})
+                    "name":name,"condition":"","says":if kind == "requirement" { "Registreras snart." } else { "" },"passages":[p]})
                 };
                 json!({"items":[item("application","The case portal","s0"),
                     item("application","Påhittat system","s0"),
@@ -761,9 +768,10 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     .await
     .unwrap();
     assert_eq!(first["revision"], 1);
-    // The start again asks nothing twice: roles, their names, border, support, the names as the
-    // source writes them, placing and the business objects are left.
-    assert_eq!(calls.lock().unwrap().len(), before + 7);
+    // The start again asks nothing twice: roles, their names, border, support, the requirement
+    // copied exactly, the names as the source writes them, placing and the business objects are left.
+    assert_eq!(calls.lock().unwrap().len(), before + 8);
+    misquotes.store(true, std::sync::atomic::Ordering::SeqCst);
     let other = detail::generate(&job, &client, "p2", 0, &[], &|titles, _| {
         // An activity name that modelM8 would refuse is put right before anything builds on it.
         if titles[0]["objectType"] == "activity" {
@@ -777,6 +785,20 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     })
     .await
     .unwrap();
+    misquotes.store(false, std::sync::atomic::Ordering::SeqCst);
+    // A requirement that is never copied right is asked for three times. Then the best answer is
+    // kept as settled, so that a start again gives the same draft.
+    let answers = store.detail_answers(&run, "p2").unwrap();
+    let tries: Vec<_> = answers
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["stage"] == "cited")
+        .collect();
+    assert_eq!(tries.len(), 4);
+    let question = tries[0]["question"].as_str().unwrap();
+    let kept = store.detail_answer(&run, "p2", 1, question).unwrap();
+    assert_eq!(kept.unwrap().1.len(), 1);
     // A name that breaks a rule is chosen again, but not when the answer stays the same. Then it
     // is used all the same: a name never stops the draft. The one that will do is not asked again.
     let again = |c: &&Value| {
