@@ -618,17 +618,34 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     let down = broken.clone();
     let misquotes = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let miscopied = misquotes.clone();
+    let periodic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recurring = periodic.clone();
     let route = post(move |Json(body): Json<Value>| {
         let (log, down, careless) = (log.clone(), down.clone(), miscopied.clone());
+        let yearly = recurring.clone();
         async move {
-            let asked: Value =
-                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-            let rule = body["messages"][0]["content"].as_str().unwrap().to_owned();
+            let said = |i: usize| body["messages"][i]["content"].as_str().unwrap().to_owned();
+            // The source stands alone before the question, so that it is read only once.
+            let (rule, asked): (String, Value) = if body["messages"].as_array().unwrap().len() == 3
+            {
+                assert!(said(1).starts_with(r#"{"passages":[{"#), "{}", said(1));
+                let whole = said(2);
+                let (rule, data) = whole.rsplit_once("\n\n").unwrap();
+                assert!(!data.contains(r#""text":"#));
+                (rule.into(), serde_json::from_str(data).unwrap())
+            } else {
+                (said(0), serde_json::from_str(&said(1)).unwrap())
+            };
             log.lock().unwrap().push(body);
             let reply = if rule.starts_with("List what is done") {
                 json!({"steps":[{"what":"registrera anmälan","who":"Handläggaren","passages":["s0"]}]})
             } else if rule.starts_with("Classify each") {
-                json!({"steps":[{"step":1,"scope":"case","condition":"","reason":"Ett ärende.","passages":["s0"]}]})
+                let scope = if yearly.load(std::sync::atomic::Ordering::SeqCst) {
+                    "background"
+                } else {
+                    "case"
+                };
+                json!({"steps":[{"step":1,"scope":scope,"condition":"","reason":"Ett ärende.","passages":["s0"]}]})
             } else if rule.starts_with("Divide the steps") {
                 json!({"tasks":[{"task":"Registrera anmälan","who":"Handläggaren","because":"first","steps":[1]}]})
             } else if rule.starts_with("Each activity") {
@@ -771,6 +788,11 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     // The start again asks nothing twice: roles, their names, border, support, the requirement
     // copied exactly, the names as the source writes them, placing and the business objects are left.
     assert_eq!(calls.lock().unwrap().len(), before + 8);
+    // Stopped here, the run goes on with the draft that is missing when it starts again.
+    let missing = || super::agent::drafts_missing(&store, &store.view(&run).unwrap().unwrap());
+    assert!(missing());
+    // Work that is only done at set times still gets a flow.
+    periodic.store(true, std::sync::atomic::Ordering::SeqCst);
     misquotes.store(true, std::sync::atomic::Ordering::SeqCst);
     let other = detail::generate(&job, &client, "p2", 0, &[], &|titles, _| {
         // An activity name that modelM8 would refuse is put right before anything builds on it.
@@ -786,6 +808,8 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     .await
     .unwrap();
     misquotes.store(false, std::sync::atomic::Ordering::SeqCst);
+    periodic.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(!missing());
     // A requirement that is never copied right is asked for three times. Then the best answer is
     // kept as settled, so that a start again gives the same draft.
     let answers = store.detail_answers(&run, "p2").unwrap();
@@ -802,7 +826,7 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     // A name that breaks a rule is chosen again, but not when the answer stays the same. Then it
     // is used all the same: a name never stops the draft. The one that will do is not asked again.
     let again = |c: &&Value| {
-        let asked = c["messages"][1]["content"].as_str().unwrap();
+        let asked = c["messages"][2]["content"].as_str().unwrap_or("");
         asked.contains("Ärende: använder verbet från aktiviteten")
             && asked.contains(r#""settled":[{"after":"(start)","name":"Anmälan"}]"#)
     };

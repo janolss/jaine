@@ -1324,11 +1324,23 @@ pub(super) fn brief(
             _ => 7,
         });
     }
-    if mode != Mode::Reconcile
-        && Phase::of(store, view) == Phase::Prepare
-        && store.detail_enabled(&view.run_id).unwrap_or(false)
-    {
-        instructions.push_str("\nStructured detail trial v1. After registering the process register, use ims_generate_detail for each detail process before preparation review. Start with baseRevision 0, skip drafts already present under ims-v1/<processId>, and pass referenced inventoried appendix IDs as additionalSourceIds. When all drafts exist, read ims_catalog. Report unresolved questions, generation failures, processes to build only once and open identities in preparation review. A draft grants no permission to write or publish.");
+    if mode != Mode::Reconcile && store.detail_enabled(&view.run_id).unwrap_or(false) {
+        match phase {
+            Phase::Prepare => instructions.push_str("\nRecording the register generates and reviews missing detail drafts. Check the returned results and ims_catalog. Use ims_generate_detail only for missing or revised drafts, with the current baseRevision and any referenced appendix IDs. Report failures and open questions at preparation review."),
+            Phase::Write { .. } => {
+                let revisions: Vec<_> = register_entries(store, view)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|entry| entry["kind"] == "detail")
+                    .filter_map(|entry| {
+                        let id = entry["id"].as_str()?;
+                        let (state, _) = store.active_proposal(&view.run_id, id).ok()??;
+                        Some(json!({"processId":id,"baseRevision":state.version}))
+                    })
+                    .collect();
+                instructions.push_str(&format!("\nFor the approved pilot and each authorized detail use ims_draw_detail with the existing modelId, processId and reviewed baseRevision. Create an empty process model only if missing. Skip already drawn models. Review stale drafts with ims_review_detail first. Retain the normal document linking, language and review steps. Saved revisions: {}", json!(revisions)));
+            }
+        }
     }
     parts.push(("phaseInstructions", instructions));
     parts

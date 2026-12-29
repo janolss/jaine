@@ -209,14 +209,13 @@ low and medium and run `cargo test --locked --bin jaine-agent live_effort_compar
 
 ## Structured detail trial (K05)
 
-Set `"structuredDetails": true` in a **new** Ollama run's authenticated
-`POST /v1/ims/runs` request. The default is false. The choice is durable and
-part of the create key check. Existing runs keep their original tools, and the
-normal publication path is unchanged. No new web control is required for this
-API trial.
+New Ollama runs created with `POST /v1/ims/runs` use structured details by
+default. Set `"structuredDetails": false` for the previous workflow. The
+choice is stored with the run and participates in the create key check.
 
-After inventory coverage and the preliminary register have been recorded,
-the agent can call the local tool `ims_generate_detail` with
+Recording the register during preparation generates missing drafts and reports
+failures per process. The run shows which draft is being made. A run stopped among its
+drafts makes the missing and the empty ones when it continues, before the model takes over. Use `ims_generate_detail` for a retry or revision, e.g.
 `{"processId":"p1","baseRevision":0,"additionalSourceIds":[]}`.
 Use the detail register ID, not its flow ID. Provide up to six additional
 inventoried source IDs for relevant role tables, application lists or policies.
@@ -243,7 +242,7 @@ gets no tools and judges one thing at a time. The code groups, joins and checks.
 | `cited` | How does the source word the requirement? | Asked only for requirements that are not copied exactly, or whose name is too long. The answer about documents and systems stays as it was. The marks of a list are no difference. After three tries the best answer counts, also when the run starts again, and a requirement still wrong is told by its name only |
 | `written` | How does the source write the name? | Asked only for systems and laws whose name does not stand in the cited passage, such as "HR-systemet" for "HR system". Words that a PDF has cut apart count as standing there. Documents are not asked about, since the answer could be another document with a similar title. The answer must stand there. Otherwise the object is left out |
 | `place`, `place-again` | Which activity is it about? | Asked without the first answer. A document that only a table classes is asked twice |
-| `values` | What is each business object called? | Asked last, when the flow is settled. modelM8's `check_titles` checks each name against the activity before it. A name that passes is kept, a refused one goes back with its reason, at most three times. After that the least bad name is used. It is never a question to the user and never stops the drawing |
+| `values` | What is each business object called? | Asked last, when the flow is settled. modelM8's `check_titles` checks each name against the activity before it. A name that passes is kept, a refused one goes back with its reason, at most twice. After that the least bad name is used. It is never a question to the user and never stops the drawing |
 
 The flow is an overview: main tasks, the roles that hand over to each other, and the
 information that goes with it. Steps, conditions, single requirements and stand-in roles
@@ -253,12 +252,22 @@ documents are drawn above it.
 Every answer is stored in `ims_detail_answers` under a hash of the model, the
 level and the exact question. An interrupted draft goes on from the last valid
 answer. A changed source, instruction or model asks again. An answer the code
-finds faulty goes back with the faults, at most twice. An answer cut off at the
-output limit is asked again at the level `minimal` when the model has it.
+finds faulty goes back with the faults, at most twice.
 
-Reasoning above `low` is lowered to `low` for these questions, whatever the run
-is set to. Several of them reach the output limit at `medium` without a better
-answer (`IMS-TESTPROTOKOLL-K05-7-INTEGRATION.md`).
+Most of the time went to reasoning, not to reading or answering. Only `scope`,
+`main`, `names` and `values` are weighed: they reason at `low` whatever the run is set
+to above that, with an output limit of 3,500 tokens. An answer cut off there is asked
+again with reasoning off and does not reason again. The other questions are looked up in the source and start with
+reasoning off when the model allows it. The third try of a faulty answer reasons. A
+refused business object name is tried once with reasoning off and then once with it.
+
+The passages are sent as a message of their own before the question. Ollama then keeps
+them between questions and reads them once per process.
+
+The questions about shared objects and handovers between drafts are asked at `low` at most, too.
+
+Work done at set times, such as a yearly review, has no single case. When `scope` finds no
+step for one case, one round of the periodic work is taken as the case.
 
 What is still unsettled is saved as an open question. A question marked
 `blocking: false` can wait. Any other holds the drawing back. The checks prove

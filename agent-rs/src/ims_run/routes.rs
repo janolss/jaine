@@ -136,7 +136,7 @@ async fn visible_run(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
     #[serde(default)]
-    structured_details: bool,
+    structured_details: Option<bool>,
     new_repository_name: Option<String>,
     project_id: String,
     idempotency_key: String,
@@ -227,7 +227,8 @@ pub(crate) async fn create(
             json!({"error": "Unknown IMS instruction version"}),
         );
     }
-    if body.structured_details && body.provider != "ollama" {
+    let structured = body.structured_details.unwrap_or(body.provider == "ollama");
+    if structured && body.provider != "ollama" {
         return respond(
             StatusCode::BAD_REQUEST,
             json!({"error":"structuredDetails requires schema support from Ollama"}),
@@ -247,7 +248,7 @@ pub(crate) async fn create(
             &instruction,
             &agent,
             body.new_repository_name.as_deref(),
-            body.structured_details,
+            structured,
         )
     })
     .await;

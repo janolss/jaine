@@ -310,7 +310,10 @@ pub(super) async fn resolve<P: LlmProvider>(job: &Job, provider: &P) -> Result<V
     )
     .await
     .unwrap_or_default();
-    let effort = supported(view.agent.effort_for(q.role), &meta);
+    let effort = super::detail::small_question_effort(
+        supported(view.agent.effort_for(q.role), &meta),
+        &meta,
+    );
     let mut skip = BTreeSet::new();
     let (mut asked, mut failures, mut in_model) = (0, 0, Duration::ZERO);
     while failures < GIVE_UP {

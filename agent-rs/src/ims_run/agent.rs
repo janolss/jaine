@@ -811,10 +811,21 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         own.retain(|t| t["function"]["name"] != "ims_source_coverage");
     }
     own.extend(ctx.tools.iter().cloned());
-    let allowed = gate::exposed_schemas(d.modelm8_tools)
+    let mut allowed = gate::exposed_schemas(d.modelm8_tools)
         .as_array()
         .cloned()
         .unwrap_or_default();
+    if mode != Mode::Reconcile && store.detail_enabled(run_id).unwrap_or(false) {
+        allowed.retain(|tool| {
+            let name = tool["function"]["name"]
+                .as_str()
+                .or_else(|| tool["name"].as_str());
+            !matches!(
+                name,
+                Some("propose_model_from_text" | "apply_model_proposal")
+            )
+        });
+    }
     let earlier = store
         .active_tools(run_id, phase.as_str())
         .unwrap_or_default();
@@ -835,6 +846,14 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         None => String::new(),
     };
     context::seed_work(store, &view);
+    let mut resumed = None;
+    if mode != Mode::Reconcile && drafts_missing(store, &view) {
+        match generate_registered_details(&d).await {
+            Ok(result) => resumed = Some(result),
+            Err(_) if d.job.cancel.is_cancelled() => return End::Cancelled,
+            Err(reason) => resumed = Some(json!({"ok":false,"error":reason}).to_string()),
+        }
+    }
     let mut brief = context::brief(store, &view, &ctx, mode, &repository);
     brief.extend(reusable_objects(&d, &view).await);
     let mut state = context::State::of(&view).with_next(context::next_decision(store, &view));
@@ -888,6 +907,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         messages.push(Message::new(
             "user",
             format!("Run state update (replaces earlier values):\n{note}"),
+        ));
+    }
+    if let Some(result) = resumed {
+        messages.push(Message::new(
+            "user",
+            format!("The missing detail drafts have been generated and reviewed:\n{result}"),
         ));
     }
     let handle = RunHandle {
@@ -2577,6 +2602,11 @@ async fn pilot_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, view: &Run
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             register_repository_setup(d, mandate.decision_id.as_str(), repository, id);
+            if store.detail_enabled(run_id).unwrap_or(false) {
+                return Setup::Done(format!(
+                    "The pilot setup and document smoke test passed. Use ims_draw_detail for the approved pilot {title} with existing modelId {id} and the reviewed revision. Default languageId {language}."
+                ));
+            }
             Setup::Done(format!(
                 "JAIne has done the setup of the approved pilot: the document smoke test passed (document root ims-sources, document type in place) and the empty pilot model \"{title}\" exists with modelId {id}; default languageId {language}. Do not create a document root, document type, smoke test or model for it. Propose with propose_model_from_text, then apply_model_proposal with that proposalId and modelId."
             ))
@@ -4120,6 +4150,112 @@ async fn check_register<P: LlmProvider, B: Backend>(
     Ok(())
 }
 
+/// The version of a draft that has something in it. An empty one is as good as none.
+fn drafted(store: &Store, run: &str, process: &str) -> Result<(i64, bool), String> {
+    let saved = store
+        .active_proposal(run, process)
+        .map_err(|e| e.to_string())?;
+    Ok(saved.map_or((0, false), |(state, draft)| {
+        let filled = draft["activities"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        (state.version, filled)
+    }))
+}
+
+/// A run stopped among its drafts has a register but not all of them yet.
+pub(super) fn drafts_missing(store: &Store, view: &RunView) -> bool {
+    store.detail_enabled(&view.run_id).unwrap_or(false)
+        && view.mandate.is_none()
+        && view.pending_decision.is_none()
+        && Phase::of(store, view) == Phase::Prepare
+        && view
+            .plan_items
+            .iter()
+            .any(|item| item.id == "register" && item.status == "done")
+        && context::register_entries(store, view).is_some_and(|entries| {
+            entries
+                .iter()
+                .filter(|e| e["kind"] == "detail")
+                .filter_map(|e| e["id"].as_str())
+                .any(|id| drafted(store, &view.run_id, id).is_ok_and(|(_, filled)| !filled))
+        })
+}
+
+/// Generate each missing detail once per register submission or start. A failed process can
+/// be retried on its own using the saved answers from the same revision.
+async fn generate_registered_details<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+) -> Result<String, String> {
+    let run = &d.job.run_id;
+    let err = |e: super::StoreError| e.to_string();
+    let view = d.store.view(run).map_err(err)?.ok_or("missing run")?;
+    let entries = context::register_entries(d.store, &view).ok_or("missing register")?;
+    let (backend, limit) = (d.backend, d.call_timeout);
+    let rules = |titles: Vec<Value>,
+                 language: String|
+     -> std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> {
+        Box::pin(
+            async move { super::detail::broken_names(backend, titles, &language, limit).await },
+        )
+    };
+    let mut details = Vec::new();
+    let entries: Vec<_> = entries.iter().filter(|e| e["kind"] == "detail").collect();
+    for (at, entry) in entries.iter().enumerate() {
+        if d.job.cancel.is_cancelled() {
+            return Err("Körningen stoppades.".into());
+        }
+        let id = entry["id"].as_str().ok_or("missing process id")?;
+        let (version, filled) = drafted(d.store, run, id)?;
+        if !filled {
+            let line = format!(
+                "Tar fram detaljförslag {} av {}: {}",
+                at + 1,
+                entries.len(),
+                entry["name"].as_str().unwrap_or(id)
+            );
+            let _ = d
+                .store
+                .activity(run, d.job.epoch, "step.progress", &line, json!({}));
+            if let Err(reason) =
+                super::detail::generate(d.job, d.provider, id, version, &[], &rules).await
+            {
+                details.push(json!({"processId":id,"generationFailed":reason}));
+                continue;
+            }
+        }
+        let (state, _) = d
+            .store
+            .active_proposal(run, id)
+            .map_err(err)?
+            .ok_or("missing draft")?;
+        let revision = state.version;
+        let mut status = json!({"processId":id,"baseRevision":revision});
+        match super::proposal_review::review(d.job, backend, limit, id, revision).await {
+            Ok(report) => status["valid"] = report["ok"].clone(),
+            Err(reason) => status["validationUnavailable"] = json!(reason),
+        }
+        details.push(status);
+    }
+    if d.job.cancel.is_cancelled() {
+        return Err("Körningen stoppades.".into());
+    }
+    let _ = d.store.activity(
+        run,
+        d.job.epoch,
+        "step.progress",
+        "Jämför detaljförslagen och deras överlämningar",
+        json!({}),
+    );
+    let mut result = json!({"ok":true,"details":details});
+    if let Err(reason) = super::identity::resolve(d.job, d.provider).await {
+        result["identityUnavailable"] = json!(reason);
+    } else if let Err(reason) = super::handover_review::resolve(d.job, d.provider).await {
+        result["handoversUnavailable"] = json!(reason);
+    }
+    Ok(result.to_string())
+}
+
 #[allow(clippy::too_many_arguments)] // the loop state one tool call reads and updates
 async fn run_tool<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>,
@@ -4773,6 +4909,13 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             store
                 .record_plan_evidence(run_id, epoch, item, artifact_id)
                 .map_err(err)?;
+            if item == "register"
+                && mode != Mode::Reconcile
+                && view.mandate.is_none()
+                && store.detail_enabled(run_id).map_err(err)?
+            {
+                return generate_registered_details(d).await;
+            }
             Ok(json!({"ok": true}).to_string())
         }
         "ims_read_messages" => {

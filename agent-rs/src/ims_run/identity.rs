@@ -82,7 +82,8 @@ async fn judge<P: LlmProvider>(q: &Questions<'_, P>) -> Result<(), String> {
     )
     .await
     .unwrap_or_default();
-    let effort = supported(q.agent.effort_for(q.role), &meta);
+    let effort =
+        super::detail::small_question_effort(supported(q.agent.effort_for(q.role), &meta), &meta);
     let mut skip = BTreeSet::new();
     let mut failures = 0;
     while failures < GIVE_UP {

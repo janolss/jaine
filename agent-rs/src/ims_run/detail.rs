@@ -271,6 +271,10 @@ impl Draft<'_, '_> {
                 .iter()
                 .any(|v| v == "minimal")
                 .then_some("minimal"),
+            looked_up: list(&meta, "supportedReasoningEfforts")
+                .iter()
+                .any(|v| v == "off")
+                .then_some("off"),
             hints: self.scope.clone(),
             rules: self.rules,
             own: self.own.iter().map(|i| format!("s{i}")).collect(),
@@ -292,7 +296,7 @@ impl Draft<'_, '_> {
 
 /// Small closed questions are asked at low. More effort spent the whole answer on
 /// thinking without a better result (K05.7B). A lower choice of the user's is kept.
-fn small_question_effort<'a>(chosen: Option<&'a str>, meta: &Value) -> Option<&'a str> {
+pub(super) fn small_question_effort<'a>(chosen: Option<&'a str>, meta: &Value) -> Option<&'a str> {
     let low = list(meta, "supportedReasoningEfforts")
         .iter()
         .any(|v| v == "low");
