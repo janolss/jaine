@@ -213,14 +213,19 @@ New Ollama runs created with `POST /v1/ims/runs` use structured details by
 default. Set `"structuredDetails": false` for the previous workflow. The
 choice is stored with the run and participates in the create key check.
 
-Recording the register during preparation generates missing drafts and reports
-failures per process. The run shows which draft is being made. A run stopped among its
-drafts makes the missing and the empty ones when it continues, before the model takes over. Use `ims_generate_detail` for a retry or revision, e.g.
-`{"processId":"p1","baseRevision":0,"additionalSourceIds":[]}`.
+The pilot comes first. Recording the register drafts nothing. Recording `pilot_scope` drafts
+and reviews the pilot, and only the pilot. After the user has approved the pilot, each other
+detail flow is drafted when it becomes the active work item, right before it is drawn, so the
+models appear in 2c8 one by one. The run shows which draft is being made and a failure is
+reported in the tool result. A run stopped during a draft goes on with it when it continues,
+before the model takes over. Finished drafts are reused. Before the pilot is approved
+`ims_generate_detail` is refused for any other process.
+Use `ims_generate_detail` for a retry or revision, e.g.
+`{"processId":"p1","additionalSourceIds":[]}`.
 Use the detail register ID, not its flow ID. Provide up to six additional
 inventoried source IDs for relevant role tables, application lists or policies.
-The first revision is 1. Read the resulting `ims-v1/p1` with `ims_read_artifact`.
-For regeneration supply the current revision. A stale base is rejected.
+Read the resulting `ims-v1/p1` with `ims_read_artifact`. JAIne numbers the drafts itself and
+always works on the latest one. The agent neither gives nor sees a number.
 
 The draft is a chain of small closed questions (`detail_steps.rs`). The model
 gets no tools and judges one thing at a time. The code groups, joins and checks.
@@ -275,13 +280,27 @@ structure and provenance, not that the content is right.
 
 ### Drawing a reviewed draft
 
-`ims_draw_detail` with `{"processId","baseRevision","modelId"}` sends the saved
-draft itself to modelM8's `draw_ims_proposal`, through the same gate as every
-other write. It needs a passed `ims_review_detail` of the same revision, no
-blocking question and an approved write mandate for the repository. The symbol
-ids are saved in `model/<processId>` and used again, so a repeated or broken-off
-drawing is completed without duplicates. modelM8 reads the model back and
-compares it with the draft.
+`ims_draw_detail` takes no arguments. JAIne resolves the pilot or active item and
+its bound model, then checks the exact reviewed proposal again in the transaction
+that records the write intent. A failed readback prevents completion.
+
+Titles, descriptions and conditions are prepared in batches before review.
+Each translated field is cached independently of the proposal revision.
+A field that another flow of the run has already had translated keeps that wording.
+The names of documents and systems are the same in every language and are not sent for
+translation. A text that has no usable translation after three attempts keeps the original,
+line by line, and the run goes on; the event `translation.kept` names it. JAIne declares
+these texts in `unchangedTitles` when a drawn model is reviewed.
+Drawing uses the saved proposal without language model calls. Changed descriptions
+can replace the previous verified text. Conflicting manual edits are preserved.
+
+### A comment on the pilot or the delivery
+
+In the pilot `update_symbol_description` may change symbols on the pilot model. If nothing has
+been changed in 2c8 since the user's comment, `ims_request_decision` is refused once and the
+agent told to carry the comment out. If that cannot be done it gives the reason in `notDone`,
+and the question then begins with "Din kommentar är inte genomförd" and the reason. The user
+is not asked anything more than before.
 
 ### Test commands
 
@@ -308,11 +327,10 @@ measuring time, run one local inference at a time to avoid including queue time.
 ## Local draft review (K06)
 
 Structured generation requests read-only `validate_ims_proposal` over MCP.
-Use `ims_review_detail` with processId and baseRevision to retry, or include
+Use `ims_review_detail` with processId to retry, or include
 `correction: {target, field, replacement}` to save a single field change first.
 Review results at `review/detail/<processId>` depend on the exact proposal.
-If validation fails to run, the saved revision survives. Reload it before
-retrying. Never infer approval from a missing report or unresolved questions.
+If validation fails to run, the saved draft survives. Never infer approval from a missing report or unresolved questions.
 
 ## Object catalog (K07)
 
@@ -376,13 +394,16 @@ no activity of its own makes) and what it gives out. `ims_handovers`, also run a
   words with them. Naming nothing lists nothing: an input may come from outside.
 - On a match the receiver's draft gets the delivery's name, as a new revision that notes the
   old one, and the two objects are one in the catalog. One handover is one business object.
+  If the receiver is in 2c8 already, as the pilot is, the sender's draft takes the receiver's
+  name instead: a drawn model is not renamed by a later draft.
 - A register pair without a match is an open question with the model's reason, never a removal.
 - Other candidates are objects that share a catalog entry and receivers named in a cited
   passage. The model answers yes, no or unsure. Processes are never compared pair by pair.
 - Reading or following what another process decided is not a handover.
 - Accepted means the sender makes the object, the receiver takes it in, under a shared name.
 - A handover to a process without a draft, or to a draft without any input or output, is
-  `waiting`.
+  `waiting`. It puts no demand on the process that is drafted: neither its brief nor its finish
+  asks for the register's name.
 - An answer is kept with what it was given for, and asked again only when that changes.
   Without a new answer an accepted link stays listed as `recheck`.
 - A built model that lacks a handover leaves a finding with process, object and model id.

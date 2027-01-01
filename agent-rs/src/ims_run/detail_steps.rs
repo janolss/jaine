@@ -1579,6 +1579,25 @@ impl<P: LlmProvider> Asker<'_, '_, P> {
             };
             settled.insert(n, best);
         }
+        let external: BTreeSet<_> = chain
+            .facts
+            .iter()
+            .filter(|fact| fact["kind"] == "external")
+            .map(|fact| norm(field(fact, "title")))
+            .collect();
+        let mut occupied: BTreeSet<_> = settled.values().map(|(name, _)| norm(name)).collect();
+        for (n, (name, shown)) in &mut settled {
+            if let Some(activity) = makers[*n].first()
+                && external.contains(&norm(name))
+            {
+                let prior = &chain.activities[activity - 1].result;
+                let key = norm(prior);
+                if !key.is_empty() && !external.contains(&key) && occupied.insert(key) {
+                    name.clone_from(prior);
+                    shown.clear();
+                }
+            }
+        }
         for (n, (name, shown)) in settled {
             if makers[n].is_empty() {
                 chain.start.clone_from(&name);
@@ -2675,6 +2694,51 @@ fn describe(language: &str, chain: &Chain, i: usize) -> String {
 }
 
 /// The chain as a graph of ids and types. Nothing is judged here.
+/// Distinguish external deliveries from equally named results and from other suppliers.
+fn external_titles(chain: &Chain, english: bool) -> BTreeMap<(String, String), String> {
+    let internal: BTreeSet<_> = std::iter::once(norm(&chain.start))
+        .chain(
+            chain
+                .activities
+                .iter()
+                .map(|activity| norm(&activity.result)),
+        )
+        .collect();
+    let mut by_title = BTreeMap::<String, BTreeMap<String, (&str, &str)>>::new();
+    for fact in chain.facts.iter().filter(|f| f["kind"] == "external") {
+        let title = field(fact, "title");
+        let origin = field(fact, "origin");
+        by_title
+            .entry(norm(title))
+            .or_default()
+            .entry(norm(origin))
+            .or_insert((title, origin));
+    }
+    let mut occupied = internal.clone();
+    occupied.extend(by_title.keys().cloned());
+    let mut titles = BTreeMap::new();
+    for (name, suppliers) in by_title {
+        let ambiguous = suppliers.len() > 1 || internal.contains(&name);
+        for (supplier, (title, origin)) in suppliers {
+            let display = if ambiguous {
+                let from = if english { "from" } else { "från" };
+                let base = format!("{title} ({from} {origin})");
+                let mut display = base.clone();
+                let mut suffix = 2;
+                while !occupied.insert(norm(&display)) {
+                    display = format!("{base} {suffix}");
+                    suffix += 1;
+                }
+                display
+            } else {
+                title.to_owned()
+            };
+            titles.insert((name.clone(), supplier), display);
+        }
+    }
+    titles
+}
+
 pub(super) fn graph(process: &str, language: &str, chain: &Chain) -> Value {
     let english = language.starts_with("en");
     let say = |sv: &str, en: &str| if english { en } else { sv }.to_owned();
@@ -2737,6 +2801,7 @@ pub(super) fn graph(process: &str, language: &str, chain: &Chain) -> Value {
     let mut gateways = Vec::new();
     let count = chain.activities.len();
     let start = id("o", &chain.start);
+    let external = external_titles(chain, english);
     for (i, a) in chain.activities.iter().enumerate().map(|(i, a)| (i + 1, a)) {
         let me = format!("a{i}");
         let own = passages(i);
@@ -2776,9 +2841,11 @@ pub(super) fn graph(process: &str, language: &str, chain: &Chain) -> Value {
             .iter()
             .filter(|f| f["kind"] == "external" && f["activity"] == json!(i))
         {
-            let from = id("o", field(f, "title"));
+            let key = (norm(field(f, "title")), norm(field(f, "origin")));
+            let title = &external[&key];
+            let from = id("o", title);
             put(
-                json!({"id":from,"type":"businessObject","title":f["title"],"origin":f["origin"],
+                json!({"id":from,"type":"businessObject","title":title,"origin":f["origin"],
                 "evidence":f["evidence"]}),
             );
             outside += usize::from(taken.insert(from.clone()));
@@ -3195,6 +3262,44 @@ mod tests {
         };
         assert_eq!(find("Godkänd change")["origin"], "Change");
         assert_eq!(find("Release")["recipient"], "Förvaltningen");
+    }
+
+    #[test]
+    fn external_deliveries_remain_distinct_from_results_after_naming() {
+        let mut c = chain(vec![
+            act("Scheduled workflow", &[0], "", &[]),
+            act("Returned equipment", &[1], "", &[]),
+            act("Closed case", &[2], "", &[]),
+        ]);
+        for (activity, origin) in [(2, "Employees"), (3, "Employees"), (2, "Contractors")] {
+            c.facts.push(json!({"kind":"external","activity":activity,
+                "title":"Returned equipment","origin":origin,"evidence":["s0"]}));
+        }
+        c.recipients.insert(2, "IT".into());
+        let graph = graph("it-offboarding", "en_GB", &c);
+        let objects = list(&graph, "objects");
+        let external: Vec<_> = objects.iter().filter(|o| o["origin"].is_string()).collect();
+        assert_eq!(external.len(), 2);
+        let produced = objects
+            .iter()
+            .find(|o| o["title"] == "Returned equipment")
+            .unwrap();
+        assert_eq!(produced["recipient"], "IT");
+        assert!(produced["origin"].is_null());
+        for object in external {
+            let arcs = list(&graph, "relations");
+            assert!(arcs.iter().all(|r| r["to"] != object["id"]));
+            let deliveries = arcs.iter().filter(|r| r["from"] == object["id"]).count();
+            assert_eq!(
+                deliveries,
+                if object["origin"] == "Employees" {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(object["evidence"], json!(["s0"]));
+        }
     }
 
     #[test]

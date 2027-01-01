@@ -116,6 +116,12 @@ fn adopted(mut p: Value, object: &str, give: &Value) -> Option<Value> {
     Some(p)
 }
 
+fn titled(p: &Value, object: &str) -> Option<String> {
+    let objects = p["objects"].as_array()?;
+    let found = objects.iter().find(|o| o["id"] == object)?;
+    found["title"].as_str().map(str::to_owned)
+}
+
 /// Each delivery the receiver takes over gets one name and one place in the catalog.
 fn join_matches<F>(job: &Job, decided: &[Decided], save: &F) -> Result<(), String>
 where
@@ -131,6 +137,40 @@ where
         .store
         .handovers(&job.run_id, &ids, decided)
         .map_err(err)?;
+    let drawn = |id: &str| -> Result<bool, String> {
+        job.store
+            .ims_result(&job.run_id, &format!("model/{id}"))
+            .map(|r| r.is_some())
+            .map_err(err)
+    };
+    // A model already in 2c8 keeps its name: the sender not drawn yet takes that one instead.
+    let mut given: BTreeMap<String, Value> = BTreeMap::new();
+    for link in matched_yes(&report) {
+        let (Some(from), Some(to), Some(give), Some(take), Some(from_key)) = (
+            link["from"].as_str(),
+            link["to"].as_str(),
+            link["fromObject"].as_str(),
+            link["toObject"].as_str(),
+            link["fromKey"].as_str(),
+        ) else {
+            continue;
+        };
+        if given.contains_key(from_key) || drawn(from)? || !drawn(to)? {
+            continue;
+        }
+        let Some((_, receiver)) = job.store.active_proposal(&job.run_id, to).map_err(err)? else {
+            continue;
+        };
+        let Some(name) = titled(&receiver, take) else {
+            continue;
+        };
+        if let Some((_, p)) = job.store.active_proposal(&job.run_id, from).map_err(err)?
+            && let Some(renamed) = adopted(p, give, &json!({"object":name}))
+        {
+            save(job, &renamed)?;
+            given.insert(from_key.to_owned(), json!({"object":name}));
+        }
+    }
     let mut taken = BTreeSet::new();
     for link in matched_yes(&report) {
         let (Some(to), Some(object), Some(from_key), Some(to_key)) = (
@@ -143,8 +183,9 @@ where
         };
         // The first delivery matched with an input names it.
         if taken.insert(to_key.to_owned())
+            && !drawn(to)?
             && let Some((_, p)) = job.store.active_proposal(&job.run_id, to).map_err(err)?
-            && let Some(renamed) = adopted(p, object, link)
+            && let Some(renamed) = adopted(p, object, given.get(from_key).unwrap_or(link))
         {
             save(job, &renamed)?;
         }
@@ -239,6 +280,32 @@ pub(super) fn settled(store: &Store, view: &RunView, register: Value) -> Value {
     }
 }
 
+/// The same for the work on one process. What the register alone says about a process that is
+/// not drafted yet is no demand on one that is: its own draft decides what is drawn.
+pub(super) fn settled_for(store: &Store, view: &RunView, register: Value, process: &str) -> Value {
+    if !store.detail_enabled(&view.run_id).unwrap_or(false)
+        || !store
+            .active_proposal(&view.run_id, process)
+            .is_ok_and(|p| p.is_some())
+    {
+        return settled(store, view, register);
+    }
+    let report = store
+        .handover_identities(&view.run_id)
+        .and_then(|ids| store.handovers(&view.run_id, &ids, &decided(Some(&register))));
+    match report {
+        Ok(report) => overlaid(register, &without_waiting(report, process)),
+        Err(_) => register,
+    }
+}
+
+fn without_waiting(mut report: Value, process: &str) -> Value {
+    if let Some(links) = report["links"].as_array_mut() {
+        links.retain(|l| l["status"] != "waiting" || (l["from"] != process && l["to"] != process));
+    }
+    report
+}
+
 fn overlaid(mut register: Value, report: &Value) -> Value {
     let links: Vec<&Value> = report["links"].as_array().into_iter().flatten().collect();
     let parents: BTreeMap<String, Value> = register["processes"]
@@ -300,7 +367,7 @@ pub(super) async fn resolve<P: LlmProvider>(job: &Job, provider: &P) -> Result<V
         provider,
         job,
         agent: &view.agent,
-        role: context::reasoning_role(&job.store, &view),
+        role: "design",
     };
     let (ids, decided) = (identities(job)?, register(job));
     let local = started.elapsed();
@@ -523,6 +590,87 @@ mod tests {
         assert!(adopted(renamed, "a", &link).is_none());
         let taken = json!({"object":"Introducerad medarbetare"});
         assert!(adopted(draft, "a", &taken).is_none());
+    }
+
+    #[test]
+    fn a_process_drafted_later_takes_the_name_of_a_model_already_drawn() {
+        let job = job();
+        let sent = job.store.active_proposal(&job.run_id, "rek").unwrap();
+        let sent = adopted(sent.unwrap().1, "out", &json!({"object":"Signerat avtal"})).unwrap();
+        job.store
+            .save_test_proposal(&job.run_id, job.epoch, &sent)
+            .unwrap();
+        let decided = [Decided {
+            from: "rek".into(),
+            to: "intro".into(),
+            object: "Avtal".into(),
+        }];
+        let title = |process: &str, object: usize| {
+            let (_, p) = job
+                .store
+                .active_proposal(&job.run_id, process)
+                .unwrap()
+                .unwrap();
+            p["objects"][object]["title"].clone()
+        };
+        let ids = identities(&job).unwrap();
+        let asked = job
+            .store
+            .handover_question(&job.run_id, &ids, &decided, &BTreeSet::new())
+            .unwrap()
+            .unwrap();
+        let yes = [(0, 0, "yes".to_owned(), "samma".to_owned())];
+        job.store
+            .judge_pair(&job.run_id, job.epoch, &asked, &yes, "samma")
+            .unwrap();
+        // The receiver is in 2c8 already, as the pilot is.
+        let state = job
+            .store
+            .active_proposal(&job.run_id, "intro")
+            .unwrap()
+            .unwrap()
+            .0;
+        job.store
+            .save_result(
+                &job.run_id,
+                job.epoch,
+                crate::ims_run::store::proposals::Derived {
+                    node: "model/intro",
+                    base: 0,
+                    payload: &json!({"modelId":"m1"}),
+                    inputs: &crate::ims_run::store::proposals::Inputs::from([(
+                        "ims-v1/intro".to_owned(),
+                        state.fingerprint,
+                    )]),
+                },
+            )
+            .unwrap();
+        let save = |job: &Job, p: &Value| {
+            job.store
+                .save_test_proposal(&job.run_id, job.epoch, p)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        join_matches(&job, &decided, &save).unwrap();
+        assert_eq!(title("rek", 1), "Anställningsavtal");
+        assert_eq!(title("intro", 0), "Anställningsavtal");
+        let report = job
+            .store
+            .handovers(&job.run_id, &identities(&job).unwrap(), &decided)
+            .unwrap();
+        assert_eq!(report["links"][0]["status"], "accepted");
+        assert_eq!(report["links"][0]["object"], "Anställningsavtal");
+    }
+
+    #[test]
+    fn a_process_not_drafted_yet_puts_no_demand_on_one_that_is() {
+        let report = json!({"links":[{"from":"a","to":"b","status":"waiting"},
+            {"from":"b","to":"c","status":"waiting"},{"from":"a","to":"c","status":"accepted"}]});
+        let left = without_waiting(report, "a");
+        assert_eq!(
+            left["links"],
+            json!([{"from":"b","to":"c","status":"waiting"},{"from":"a","to":"c","status":"accepted"}])
+        );
     }
 
     #[test]

@@ -464,21 +464,44 @@ impl Store {
         .unwrap()
     }
 
-    /// The titles the latest review of a model found declared as proper names.
+    /// The titles the latest review of a model found declared as proper names, and those the
+    /// draft it is drawn from holds in the same words in every language.
     pub(crate) fn proper_names(&self, run_id: &str, model_id: &str) -> Vec<String> {
-        self.tx(|tx| {
-            let stored: Option<String> = tx
-                .query_row(
-                    "SELECT unchanged FROM translation_reviews WHERE run_id=?1 AND model_id=?2",
-                    params![run_id, model_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(stored
-                .and_then(|names| serde_json::from_str(&names).ok())
-                .unwrap_or_default())
-        })
-        .unwrap_or_default()
+        let process: Option<String> = self
+            .tx(|tx| {
+                Ok(tx
+                    .query_row(
+                        "SELECT substr(node,7) FROM ims_results WHERE run_id=?1 AND node LIKE 'model/%'
+ AND json_extract(payload,'$.modelId')=?2 ORDER BY current DESC, version DESC LIMIT 1",
+                        params![run_id, model_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .unwrap_or_default();
+        let drawn = process
+            .and_then(|id| self.active_proposal(run_id, &id).ok().flatten())
+            .map(|(_, p)| super::descriptions::unchanged(&p))
+            .unwrap_or_default();
+        let declared: Vec<String> = self
+            .tx(|tx| {
+                let stored: Option<String> = tx
+                    .query_row(
+                        "SELECT unchanged FROM translation_reviews WHERE run_id=?1 AND model_id=?2",
+                        params![run_id, model_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(stored
+                    .and_then(|names| serde_json::from_str(&names).ok())
+                    .unwrap_or_default())
+            })
+            .unwrap_or_default();
+        let mut names = declared;
+        names.extend(drawn);
+        let mut seen = std::collections::HashSet::new();
+        names.retain(|name| seen.insert(name.to_lowercase()));
+        names
     }
 
     /// Whether a model has been reviewed since the last write that can have changed it.
@@ -1664,6 +1687,8 @@ impl Store {
             "documents.failed" => "documents.failed",
             "documents.linked" => "documents.linked",
             "step.progress" => "step.progress",
+            "comment.unmet" => "comment.unmet",
+            "translation.kept" => "translation.kept",
             "names.refused" => "names.refused",
             "names.accepted" => "names.accepted",
             "names.released" => "names.released",
@@ -1857,6 +1882,12 @@ impl Store {
             if let Some(standard) = &standard {
                 summary = if summary.trim().is_empty() { standard.lead.clone() } else { format!("{}\n\n{}", standard.lead, summary.trim()) };
             }
+            if let Some(p) = purpose.filter(|p| matches!(*p, "pilot_review" | "delivery_review"))
+                && let Some(comment) = unmet_comment(tx, &row.run_id, p)?
+                && let Some(line) = comment.line()
+            {
+                summary = format!("{line}\n\n{summary}");
+            }
             if purpose == Some("delivery_review") {
                 let notes: Vec<String> = adjustments_of(tx, &row.run_id)?
                     .iter()
@@ -1872,9 +1903,7 @@ impl Store {
                     summary.push_str(&format!("\n\nSläpptes igenom trots namnreglerna (namn, kontrollera): {}", clip(&accepted.join(", "), 900)));
                 }
                 let unchanged = unchanged_titles(tx, row)?;
-                if !unchanged.is_empty() {
-                    summary.push_str(&format!("\n\nLika på alla språk (namn, kontrollera): {}", clip(&unchanged.join(", "), 900)));
-                }
+                summary=with_unchanged_titles(&summary,&unchanged);
             }
             if kind_change.is_none() && purpose.is_none() && request.classes.is_empty() && request.new_repository.is_none()
                 && let Some(refusal) = work::unsent_kind_change(tx, &row.run_id, request)?
@@ -2170,6 +2199,15 @@ impl Store {
         let saved = self.save_artifact(run_id, epoch, name, "evidence", content, &json!([]))?;
         self.record_plan_evidence(run_id, epoch, item_id, &saved.artifact_id)?;
         Ok(true)
+    }
+
+    /// The user's comment on a review, when it is the last answer given to that review.
+    pub(crate) fn unmet_comment(
+        &self,
+        run_id: &str,
+        purpose: &str,
+    ) -> Result<Option<UserComment>, StoreError> {
+        self.tx(|tx| unmet_comment(tx, run_id, purpose))
     }
 
     /// The pilot model and what its last review showed.
@@ -2570,6 +2608,13 @@ impl Store {
             {
                 return Ok(Err(Refusal::Policy(reason)));
             }
+            if intent.tool == "draw_ims_proposal"
+                && let Some(process) = intent.args.get("proposal").and_then(|v|v["processId"].as_str())
+            {
+                // Invalidate before transmission. An interrupted or partial write must not
+                // leave an older successful readback current.
+                proposals::invalidate(tx,run_id,&format!("model/{process}"))?;
+            }
             let seq: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM operations WHERE run_id = ?1",
                 [run_id],
@@ -2768,6 +2813,11 @@ impl Store {
                 } else {
                     tx.execute("UPDATE pilot_scope SET create_op=NULL WHERE run_id=?1", [run_id])?;
                 }
+            }
+            if applied && !pilot && tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items WHERE run_id=?1 AND status='active')",[run_id],|r|r.get::<_,bool>(0))? && tx.query_row("SELECT tool='create_process_model' FROM operations WHERE op_id=?1",[op_id],|r|r.get::<_,bool>(0))? {
+                let model=evidence["modelId"].as_str().and_then(|id|Uuid::parse_str(id).ok()).ok_or_else(||StoreError::Invalid("verified model ID required".into()))?.to_string();
+                tx.execute("INSERT OR IGNORE INTO models(run_id,model_id,title,verified) VALUES (?1,?2,'',0)",params![run_id,model])?;
+                tx.execute("UPDATE work_items SET model_id=?2 WHERE run_id=?1 AND status='active' AND model_id IS NULL",params![run_id,model])?;
             }
             let new_state = if applied { "reconciledApplied" } else { "reconciledNotApplied" };
             tx.execute(
@@ -3226,6 +3276,141 @@ fn references_other_models(value: &Value, allowed: &str) -> bool {
     }
 }
 
+impl Store {
+    pub(crate) fn pilot_binding(&self, run: &str) -> Result<Option<String>, StoreError> {
+        self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT model_id FROM pilot_scope WHERE run_id=?1",
+                    [run],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+}
+
+fn check_detail_target(
+    tx: &Transaction,
+    row: &Row,
+    intent: &OpIntent,
+    build: bool,
+) -> Result<(), StoreError> {
+    let run = &row.run_id;
+    let drawing = intent.tool == "draw_ims_proposal";
+    // A detail cannot be assembled by hand as a fallback for failed preparation.
+    // Once the structured tool has actually drawn it, targeted repairs are allowed.
+    if matches!(
+        intent.tool.as_str(),
+        "add_process_step"
+            | "create_canvas_edge"
+            | "create_symbol"
+            | "reuse_symbol"
+            | "set_step_io"
+            | "set_activity_performer"
+            | "set_activity_controls"
+            | "set_activity_used_by"
+            | "apply_model_proposal"
+            | "create_process_map"
+            | "create_breakdown"
+            | "retarget_vertex_symbol"
+    ) && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ims_detail_runs WHERE run_id=?1 AND version=1)",
+        [run],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let bound: Option<Option<String>> = if build {
+            tx.query_row("SELECT model_id FROM work_items WHERE run_id=?1 AND status='active' AND form='detail'",[run],|r|r.get(0)).optional()?
+        } else {
+            tx.query_row(
+                "SELECT model_id FROM pilot_scope WHERE run_id=?1",
+                [run],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if let Some(model) = bound {
+            let drawn:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE run_id=?1 AND repository_id=?2 AND tool='draw_ims_proposal' AND target=?3 AND state='succeeded')",params![run,intent.repository_id,model],|r|r.get(0))?;
+            if !drawn {
+                return Err(StoreError::Invalid(
+                    "Use ims_draw_detail first. Never assemble a structured detail manually."
+                        .into(),
+                ));
+            }
+        }
+    }
+    let target = intent.args.get("modelId").and_then(Value::as_str);
+    if !drawing && target.is_none() && !references_other_models(&intent.args, "") {
+        return Ok(());
+    }
+    let invalid = || {
+        StoreError::Invalid("wrong or unbound detail model, process or reviewed proposal".into())
+    };
+    let process = if build {
+        let active:Option<(String,Option<String>)>=tx.query_row("SELECT item_id,model_id FROM work_items WHERE run_id=?1 AND status='active' AND form='detail'",[run],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((id, model)) = active else {
+            return if drawing { Err(invalid()) } else { Ok(()) };
+        };
+        if !drawing && proposals::latest(tx, run, &format!("ims-v1/{id}"))?.is_none() {
+            return Ok(());
+        }
+        if model.is_none()
+            || ((drawing || target.is_some()) && model.as_deref() != target)
+            || references_other_models(&intent.args, model.as_deref().unwrap_or_default())
+        {
+            return Err(invalid());
+        }
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items WHERE run_id=?1 AND model_id=?2 AND item_id<>?3)",params![run,model,id],|r|r.get::<_,bool>(0))? {return Err(invalid())}
+        id
+    } else {
+        if !drawing {
+            return Ok(());
+        }
+        let evidence = current_evidence(tx, row, "pilot_scope")?;
+        let text: String = tx.query_row(
+            "SELECT content FROM artifacts WHERE run_id=?1 AND artifact_id=?2",
+            params![run, evidence],
+            |r| r.get(0),
+        )?;
+        serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v["processId"].as_str().map(str::to_owned))
+            .ok_or_else(invalid)?
+    };
+    if drawing {
+        let proposal = intent.args.get("proposal").ok_or_else(invalid)?;
+        if super::descriptions::missing(proposal, &decided_languages(tx, run)?) {
+            return Err(StoreError::Invalid(
+                "complete translations with ims_review_detail before drawing".into(),
+            ));
+        }
+        let key = format!("ims-v1/{process}");
+        let state = proposals::latest(tx, run, &key)?.ok_or_else(invalid)?;
+        let review =
+            proposals::latest(tx, run, &format!("review/detail/{process}"))?.ok_or_else(invalid)?;
+        if proposal["processId"] != process
+            || !state.current
+            || !review.current
+            || review.payload["ok"] != true
+            || review.inputs.get(&key) != Some(&state.fingerprint)
+            || review.payload["revision"] != state.version
+            || state.payload["manifest"] != row.source_manifest_id
+        {
+            return Err(invalid());
+        }
+        let text: String = tx.query_row(
+            "SELECT content FROM artifacts WHERE run_id=?1 AND artifact_id=?2",
+            params![run, state.payload["artifactId"].as_str()],
+            |r| r.get(0),
+        )?;
+        if serde_json::from_str::<Value>(&text).ok().as_ref() != Some(proposal) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn validate_write_scope(
     tx: &Transaction,
     row: &Row,
@@ -3248,6 +3433,13 @@ fn validate_write_scope(
     };
     validate_plan_decision(tx, row, &request, decision.purpose.as_deref())
         .map_err(|e| e.to_string())?;
+    check_detail_target(
+        tx,
+        row,
+        intent,
+        decision.purpose.as_deref() == Some("build_write"),
+    )
+    .map_err(|e| e.to_string())?;
     if decision.purpose.as_deref() == Some("build_write") {
         // A work item has one model. One created for it is built on, also after a change of
         // its kind; a second one would be left behind empty.
@@ -3328,6 +3520,20 @@ fn validate_write_scope(
         "update_titles" => match model_id.as_deref() {
             Some(pilot) => titles_within_pilot(tx, row, &intent.args, pilot),
             None => Err("create the pilot model before changing titles".into()),
+        },
+        // How an activity of the pilot is done is part of what the user comments on.
+        "update_symbol_description" => match model_id.as_deref() {
+            Some(pilot) => {
+                let symbols = symbols_of_pilot(tx, row, pilot)?;
+                let own = intent.args.get("symbolId").and_then(Value::as_str)
+                    .is_some_and(|id| symbols.iter().any(|s| s == id));
+                if own && !references_other_models(&intent.args, pilot) {
+                    Ok(())
+                } else {
+                    Err("update_symbol_description in the pilot may only name symbols placed on the pilot model".into())
+                }
+            }
+            None => Err("create the pilot model before describing its activities".into()),
         },
         "link_document" => Err("in the pilot, link_document only creates the document. Attach it to a symbol of the pilot model with link_documents_to_exclusive_model_symbol (modelId, symbolId, documentIds)".into()),
         _ => Err("the approved pilot scope permits one named process model and its own proposal only".into()),
@@ -3713,7 +3919,7 @@ fn require_translations(tx: &Transaction, row: &Row, model_id: &str) -> Result<(
         return Ok(());
     }
     Err(StoreError::Invalid(format!(
-        "model {model_id} has titles that are missing or identical across languages: write every language with update_titles, then run review_process_model again (only real proper names go in its unchangedTitles)"
+        "model {model_id} has titles or descriptions that are missing or identical across languages: write every title with update_titles; for the descriptions of activities run ims_draw_detail again without arguments if the model was drawn with it, otherwise update_symbol_description. Then run review_process_model again (only real proper names go in its unchangedTitles)"
     )))
 }
 
@@ -3730,6 +3936,39 @@ fn accepted_names(tx: &rusqlite::Transaction<'_>, run_id: &str) -> Result<Vec<St
 }
 
 /// The titles the agent kept identical in every language, for the user to judge.
+fn with_unchanged_titles(summary: &str, unchanged: &[String]) -> String {
+    let mut text = summary
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start_matches([' ', '-', '*']);
+            !line.starts_with("Lika på alla språk (namn, kontrollera):")
+                && !line.starts_with("Lika på alla språk:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_owned();
+    if !unchanged.is_empty() {
+        text.push_str(&format!(
+            "\n\nLika på alla språk (namn, kontrollera): {}",
+            clip(&unchanged.join(", "), 900)
+        ));
+    }
+    text
+}
+
+#[test]
+fn repeated_pilot_review_has_one_canonical_translation_note() {
+    let names = vec!["ABC".to_owned()];
+    let first = with_unchanged_titles("Granska\n- **Lika på alla språk:** Exempel", &names);
+    assert_eq!(
+        first,
+        "Granska\n\nLika på alla språk (namn, kontrollera): ABC"
+    );
+    assert_eq!(with_unchanged_titles(&first, &names), first);
+    assert_eq!(with_unchanged_titles(&first, &[]), "Granska");
+}
+
 fn unchanged_titles(tx: &Transaction, row: &Row) -> Result<Vec<String>, StoreError> {
     let mut query = tx.prepare("SELECT unchanged FROM translation_reviews WHERE run_id=?1")?;
     let rows = query.query_map([&row.run_id], |r| r.get::<_, String>(0))?;
@@ -3743,14 +3982,8 @@ fn unchanged_titles(tx: &Transaction, row: &Row) -> Result<Vec<String>, StoreErr
     Ok(titles.into_iter().collect())
 }
 
-/// `update_titles` within the pilot: the pilot model, its edge labels and the symbols its
-/// latest review found on it.
-fn titles_within_pilot(
-    tx: &Transaction,
-    row: &Row,
-    args: &Value,
-    pilot: &str,
-) -> Result<(), String> {
+/// The symbols the latest review found on the pilot model.
+fn symbols_of_pilot(tx: &Transaction, row: &Row, pilot: &str) -> Result<Vec<String>, String> {
     let stored: Option<String> = tx
         .query_row(
             "SELECT symbol_ids FROM translation_reviews WHERE run_id=?1 AND model_id=?2",
@@ -3759,11 +3992,23 @@ fn titles_within_pilot(
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let symbols: Vec<String> = stored
+    stored
         .and_then(|s| serde_json::from_str(&s).ok())
         .ok_or_else(|| {
-            "run review_process_model on the pilot before changing its titles".to_owned()
-        })?;
+            "run review_process_model on the pilot before changing its titles or descriptions"
+                .to_owned()
+        })
+}
+
+/// `update_titles` within the pilot: the pilot model, its edge labels and the symbols its
+/// latest review found on it.
+fn titles_within_pilot(
+    tx: &Transaction,
+    row: &Row,
+    args: &Value,
+    pilot: &str,
+) -> Result<(), String> {
+    let symbols = symbols_of_pilot(tx, row, pilot)?;
     let items = args.get("items").and_then(Value::as_array);
     let entries = std::iter::once(args).chain(items.into_iter().flatten());
     for entry in entries {
@@ -4886,6 +5131,71 @@ impl PendingDecision {
             && self.new_repository == other.new_repository
             && self.kind_change == other.kind_change
     }
+}
+
+/// A comment the user gave instead of a yes, and what has come of it.
+pub(crate) struct UserComment {
+    pub(crate) note: String,
+    /// Something was changed in 2c8 after it.
+    pub(crate) written: bool,
+    /// The agent has been told that nothing was.
+    pub(crate) told: bool,
+    /// Why it was not carried out, in the agent's words.
+    reason: String,
+}
+
+impl UserComment {
+    /// What the user reads first when the comment was not carried out.
+    fn line(&self) -> Option<String> {
+        let reason = clip(self.reason.trim(), 400);
+        match (self.written, reason.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(format!("**Din kommentar är inte helt genomförd.** {reason}")),
+            (false, true) => Some(
+                "**Din kommentar är inte genomförd.** Inget har ändrats i 2c8 sedan du skrev den, och ingen orsak angavs.".into(),
+            ),
+            (false, false) => Some(format!(
+                "**Din kommentar är inte genomförd.** Inget har ändrats i 2c8 sedan du skrev den. {reason}"
+            )),
+        }
+    }
+}
+
+fn unmet_comment(
+    tx: &Transaction,
+    run_id: &str,
+    purpose: &str,
+) -> Result<Option<UserComment>, StoreError> {
+    let Some((decision, note)) = changes_requested_last(tx, run_id)? else {
+        return Ok(None);
+    };
+    if decision.purpose.as_deref() != Some(purpose) || note.trim().is_empty() {
+        return Ok(None);
+    }
+    let at: i64 = tx.query_row(
+        "SELECT resolved_at FROM decisions WHERE decision_id=?1",
+        [&decision.decision_id],
+        |r| r.get(0),
+    )?;
+    let written = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE run_id=?1 AND intent_at>=?2 AND state IN ('succeeded','reconciledApplied'))",
+        params![run_id, at],
+        |r| r.get(0),
+    )?;
+    let said: Option<String> = tx
+        .query_row(
+            "SELECT COALESCE(json_extract(data,'$.reason'),'') FROM events
+             WHERE run_id=?1 AND kind='comment.unmet' AND at>=?2 ORDER BY seq DESC LIMIT 1",
+            params![run_id, at],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(Some(UserComment {
+        note,
+        written,
+        told: said.is_some(),
+        reason: said.unwrap_or_default(),
+    }))
 }
 
 /// The decision resolved last, with the user's note, when the user asked for changes to it.

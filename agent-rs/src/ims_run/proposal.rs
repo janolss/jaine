@@ -179,6 +179,17 @@ pub(super) fn correct(p: &Value, c: Correction<'_>) -> Result<Value, &'static st
             .ok_or("unknown-reference")?;
         &mut next[group][i]
     };
+    if target[c.field] != c.replacement {
+        let translations = match c.field {
+            "title" => Some("titles"),
+            "description" => Some("descriptions"),
+            "condition" => Some("conditions"),
+            _ => None,
+        };
+        if let Some(key) = translations {
+            target.as_object_mut().ok_or("invalid-schema")?.remove(key);
+        }
+    }
     target[c.field] = c.replacement;
     next["revision"] = (c.revision + 1).into();
     validate(&next)?;
@@ -216,7 +227,8 @@ mod tests {
     }
     #[test]
     fn rename_by_id() {
-        let p = cases()["valid"].clone();
+        let mut p = cases()["valid"].clone();
+        p["activities"][0]["titles"] = serde_json::json!({"en_GB": "Old wording"});
         let change = || Correction {
             revision: 1,
             target: "a1",
@@ -229,6 +241,7 @@ mod tests {
         assert_eq!(copy["relations"], p["relations"]);
         assert_eq!(copy["activities"][1], p["activities"][1]);
         assert_eq!(copy["activities"][0]["title"], "Nytt namn");
+        assert!(copy["activities"][0]["titles"].is_null());
         assert_eq!(copy["relations"][4]["to"], "a1");
         assert_eq!(correct(&copy, change()).unwrap_err(), "stale-revision");
     }

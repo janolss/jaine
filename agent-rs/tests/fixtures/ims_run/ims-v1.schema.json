@@ -88,6 +88,9 @@
           "description": {
             "$ref": "#/$defs/__schema1"
           },
+          "descriptions": {
+            "$ref": "#/$defs/__schema3"
+          },
           "inputMode": {
             "type": "string",
             "enum": [
@@ -221,6 +224,9 @@
           },
           "condition": {
             "$ref": "#/$defs/__schema1"
+          },
+          "conditions": {
+            "$ref": "#/$defs/__schema3"
           },
           "interpretation": {
             "$ref": "#/$defs/__schema1"

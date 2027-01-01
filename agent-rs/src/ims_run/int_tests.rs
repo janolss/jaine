@@ -636,8 +636,31 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
             } else {
                 (said(0), serde_json::from_str(&said(1)).unwrap())
             };
+            let cut = rule.starts_with("Translate from")
+                && !log.lock().unwrap().iter().any(|b| {
+                    b["messages"][0]["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Translate from"))
+                });
             log.lock().unwrap().push(body);
-            let reply = if rule.starts_with("List what is done") {
+            if cut {
+                return Json(
+                    json!({"done":true,"done_reason":"length","message":{"role":"assistant","content":"{"}}),
+                );
+            }
+            let reply = if rule.starts_with("Translate from") {
+                json!({"lines":asked["lines"].as_array().unwrap().iter().map(|l| {
+                    let line = l["line"].as_str().unwrap();
+                    // Left as it is however many times it is asked for.
+                    match line {
+                        "Sell managed services" => "Sälja hanterade tjänster".into(),
+                        "Prepare proposal" if asked["corrections"].as_array().is_some_and(|c| !c.is_empty()) => "Förbereda förslag".into(),
+                        "Prepare proposal" => "Förbered förslag".into(),
+                        _ if line.starts_with("Trög") => line.to_owned(),
+                        _ => format!("Translated {line}"),
+                    }
+                }).collect::<Vec<_>>()})
+            } else if rule.starts_with("List what is done") {
                 json!({"steps":[{"what":"registrera anmälan","who":"Handläggaren","passages":["s0"]}]})
             } else if rule.starts_with("Classify each") {
                 let scope = if yearly.load(std::sync::atomic::Ordering::SeqCst) {
@@ -725,11 +748,9 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     ))
     .unwrap();
     assert!(
-        detail::generate(&job, &client, "p1", 0, &[], &|_, _| Box::pin(async {
-            vec![]
-        }))
-        .await
-        .is_err()
+        detail::generate(&job, &client, "p1", &[], &|_, _| Box::pin(async { vec![] }))
+            .await
+            .is_err()
     );
     assert!(calls.lock().unwrap().is_empty());
     store
@@ -769,32 +790,42 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
         .unwrap();
     // Broken off at the fifth question: nothing is saved as a draft.
     assert!(
-        detail::generate(&job, &client, "p1", 0, &[], &|_, _| Box::pin(async {
-            vec![]
-        }))
-        .await
-        .is_err()
+        detail::generate(&job, &client, "p1", &[], &|_, _| Box::pin(async { vec![] }))
+            .await
+            .is_err()
     );
     assert!(store.active_proposal(&run, "p1").unwrap().is_none());
     let before = calls.lock().unwrap().len();
     assert_eq!(before, 4 + 3);
     broken.store(false, std::sync::atomic::Ordering::SeqCst);
-    let first = detail::generate(&job, &client, "p1", 0, &[], &|_, _| {
-        Box::pin(async { vec![] })
-    })
-    .await
-    .unwrap();
+    let first = detail::generate(&job, &client, "p1", &[], &|_, _| Box::pin(async { vec![] }))
+        .await
+        .unwrap();
     assert_eq!(first["revision"], 1);
     // The start again asks nothing twice: roles, their names, border, support, the requirement
     // copied exactly, the names as the source writes them, placing and the business objects are left.
     assert_eq!(calls.lock().unwrap().len(), before + 8);
     // Stopped here, the run goes on with the draft that is missing when it starts again.
-    let missing = || super::agent::drafts_missing(&store, &store.view(&run).unwrap().unwrap());
+    let missing = || super::agent::draft_missing(&store, &store.view(&run).unwrap().unwrap());
+    // Nothing is drafted for the register alone: the pilot comes first, and only the pilot.
+    assert!(!missing());
+    let choose = |id: &str| {
+        let scope = json!({"pilotTitle":"Piloten","processId":id}).to_string();
+        let a = store
+            .save_artifact(&run, epoch, id, "pilot-scope", &scope, &json!([sid]))
+            .unwrap();
+        store
+            .record_plan_evidence(&run, epoch, "pilot_scope", &a.artifact_id)
+            .unwrap();
+    };
+    choose("p1");
+    assert!(!missing());
+    choose("p2");
     assert!(missing());
     // Work that is only done at set times still gets a flow.
     periodic.store(true, std::sync::atomic::Ordering::SeqCst);
     misquotes.store(true, std::sync::atomic::Ordering::SeqCst);
-    let other = detail::generate(&job, &client, "p2", 0, &[], &|titles, _| {
+    let other = detail::generate(&job, &client, "p2", &[], &|titles, _| {
         // An activity name that modelM8 would refuse is put right before anything builds on it.
         if titles[0]["objectType"] == "activity" {
             return Box::pin(async {
@@ -831,18 +862,9 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
             && asked.contains(r#""settled":[{"after":"(start)","name":"Anmälan"}]"#)
     };
     assert_eq!(calls.lock().unwrap().iter().filter(again).count(), 1);
-    assert!(
-        detail::generate(&job, &client, "p1", 0, &[], &|_, _| Box::pin(async {
-            vec![]
-        }))
+    detail::generate(&job, &client, "p1", &[], &|_, _| Box::pin(async { vec![] }))
         .await
-        .is_err()
-    );
-    detail::generate(&job, &client, "p1", 1, &[], &|_, _| {
-        Box::pin(async { vec![] })
-    })
-    .await
-    .unwrap();
+        .unwrap();
     let (state, p) = store.active_proposal(&run, "p1").unwrap().unwrap();
     assert_eq!(state.version, 2);
     assert_eq!(
@@ -885,19 +907,199 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
     let told = p["activities"][0]["description"].as_str().unwrap();
     assert!(told.contains(sentence), "{told}");
     assert_eq!(p["sources"][0]["quote"], sentence);
-    let calls = calls.lock().unwrap();
-    assert!(
-        calls
+    store
+        .tx(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO run_languages(run_id,languages) VALUES (?1,?2)",
+                rusqlite::params![run, r#"["sv_SE","en_GB"]"#],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let before = calls.lock().unwrap().len();
+    super::descriptions::prepare(&job, &client, "p1")
+        .await
+        .unwrap();
+    let after = calls.lock().unwrap().len();
+    {
+        let log = calls.lock().unwrap();
+        let sizes: Vec<_> = log[before..after]
             .iter()
-            .all(|b| b["tools"] == json!([]) && b["model"] == "test-model" && b["think"] == "low")
+            .map(|b| {
+                assert_eq!(b["options"]["num_predict"], super::budget::REPLY_TOKENS);
+                serde_json::from_str::<Value>(b["messages"][1]["content"].as_str().unwrap())
+                    .unwrap()["lines"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            })
+            .collect();
+        assert!((3..=4).contains(&sizes.len()), "{sizes:?}");
+        assert_eq!(sizes[0], sizes[1] + sizes[2]);
+    }
+    let (_, mut localized) = store.active_proposal(&run, "p1").unwrap().unwrap();
+    assert!(localized["titles"]["en_GB"].is_string());
+    assert!(localized["activities"][0]["descriptions"]["en_GB"].is_string());
+    super::descriptions::prepare(&job, &client, "p1")
+        .await
+        .unwrap();
+    assert_eq!(calls.lock().unwrap().len(), after);
+    localized["revision"] = json!(localized["revision"].as_i64().unwrap() + 1);
+    localized["activities"][0]["description"] = json!("Ny text");
+    store
+        .save_proposal(&job.data, &run, epoch, &localized)
+        .unwrap();
+    super::descriptions::prepare(&job, &client, "p1")
+        .await
+        .unwrap();
+    assert_eq!(calls.lock().unwrap().len(), after + 1);
+    let last = calls.lock().unwrap().last().unwrap().clone();
+    assert_eq!(serde_json::from_str::<Value>(last["messages"][1]["content"].as_str().unwrap()).unwrap()["lines"].as_array().unwrap().len(),1);
+    // The names of documents and systems are the same in every language and never asked about.
+    let (_, mut p) = store.active_proposal(&run, "p1").unwrap().unwrap();
+    let named: Vec<_> = p["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["type"] == "core_document" || o["type"] == "application")
+        .collect();
+    assert_eq!(named.len(), 3);
+    assert!(named.iter().all(|o| o["titles"]["en_GB"] == o["title"]));
+    // One line that cannot be translated is kept, the rest of the text is translated and the
+    // work goes on. It is told once and not asked about again.
+    let asked = calls.lock().unwrap().len();
+    p["revision"] = json!(p["revision"].as_i64().unwrap() + 1);
+    p["activities"][0]["description"] =
+        json!("Så går det till:\n- Rätta felet\n- Trög rad som står");
+    // Translated by mistake in an earlier build.
+    let doc = p["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|o| o["type"] == "core_document")
+        .unwrap();
+    p["objects"][doc]["titles"]["en_GB"] = json!("Translated by mistake");
+    store.save_proposal(&job.data, &run, epoch, &p).unwrap();
+    assert!(super::descriptions::incomplete(&store, &run, "p1"));
+    for _ in 0..2 {
+        super::descriptions::prepare(&job, &client, "p1")
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), asked + 3);
+    }
+    assert!(!super::descriptions::incomplete(&store, &run, "p1"));
+    let (state, p) = store.active_proposal(&run, "p1").unwrap().unwrap();
+    assert_eq!(
+        p["objects"][doc]["titles"]["en_GB"],
+        p["objects"][doc]["title"]
     );
-    assert!(
-        !store
-            .events_after(&run, 0, 500)
-            .unwrap()
-            .events
-            .iter()
-            .any(|e| e.kind.starts_with("write."))
+    assert_eq!(
+        p["activities"][0]["descriptions"]["en_GB"],
+        "How it is done:\n- Translated Rätta felet\n- Trög rad som står"
+    );
+    let told: Vec<_> = store
+        .events_after(&run, 0, 500)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|e| e.kind == "translation.kept")
+        .collect();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].message.contains("engelska"), "{}", told[0].message);
+    // JAIne itself says to the review of the drawn model what is the same on purpose.
+    store
+        .save_result(
+            &run,
+            epoch,
+            super::store::proposals::Derived {
+                node: "model/p1",
+                base: 0,
+                payload: &json!({"modelId":"m1"}),
+                inputs: &[("ims-v1/p1".to_owned(), state.fingerprint)].into(),
+            },
+        )
+        .unwrap();
+    let title = p["objects"][doc]["title"].as_str().unwrap().to_owned();
+    assert!(store.proper_names(&run, "m1").contains(&title));
+    assert!(store.proper_names(&run, "m2").is_empty());
+    // The same name in another flow is worded as it was the first time.
+    let role = p["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["type"] == "role")
+        .unwrap()
+        .clone();
+    let (_, mut other) = store.active_proposal(&run, "p2").unwrap().unwrap();
+    other["revision"] = json!(other["revision"].as_i64().unwrap() + 1);
+    let mut again = role.clone();
+    again.as_object_mut().unwrap().remove("titles");
+    let at = other["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|o| o["id"] == role["id"]);
+    assert!(at.is_some(), "both flows have the role: {other}");
+    other["objects"][at.unwrap()] = again;
+    store.save_proposal(&job.data, &run, epoch, &other).unwrap();
+    let asked = calls.lock().unwrap().len();
+    super::descriptions::prepare(&job, &client, "p2")
+        .await
+        .unwrap();
+    {
+        let calls = calls.lock().unwrap();
+        let handler = role["title"].as_str().unwrap();
+        assert!(calls[asked..].iter().all(|b| {
+            let asked: Value =
+                serde_json::from_str(b["messages"][1]["content"].as_str().unwrap()).unwrap();
+            asked["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| l["line"] != handler)
+        }));
+        assert!(
+            calls.iter().all(|b| b["tools"] == json!([])
+                && b["model"] == "test-model"
+                && b["think"] == "low")
+        );
+        assert!(
+            !store
+                .events_after(&run, 0, 500)
+                .unwrap()
+                .events
+                .iter()
+                .any(|e| e.kind.starts_with("write."))
+        );
+    }
+    let (state, mut proposal) = store.active_proposal(&run, "p1").unwrap().unwrap();
+    proposal["revision"] = json!(state.version + 1);
+    proposal["language"] = json!("en_GB");
+    proposal["title"] = json!("Sell managed services");
+    proposal["titles"]["sv_SE"] = json!("Sälj hanterade tjänster");
+    proposal["activities"][0]["title"] = json!("Prepare proposal");
+    let backend = Mock::new(Mode::Answer(|tool, args| {
+        assert_eq!(tool, "check_titles");
+        let issues:Vec<_> = args["titles"].as_array().unwrap().iter().filter(|t|
+            matches!(t["title"].as_str(), Some("Sälj hanterade tjänster"|"Förbered förslag")))
+            .map(|t|json!({"title":t["title"],"objectType":t["objectType"],"rule":"title-verb-form","hint":"Infinitive"})).collect();
+        json!({"issues":issues})
+    }));
+    store
+        .save_proposal(&job.data, &run, epoch, &proposal)
+        .unwrap();
+    super::descriptions::prepare_checked(&job, &client, &backend, Duration::from_secs(2), "p1")
+        .await
+        .unwrap();
+    let (_, proposal) = store.active_proposal(&run, "p1").unwrap().unwrap();
+    assert_eq!(proposal["titles"]["sv_SE"], "Sälja hanterade tjänster");
+    assert_eq!(
+        proposal["activities"][0]["titles"]["sv_SE"],
+        "Förbereda förslag"
+    );
+    assert_eq!(
+        proposal["objects"][doc]["titles"]["sv_SE"],
+        proposal["objects"][doc]["title"]
     );
     std::fs::remove_dir_all(root).unwrap();
 }

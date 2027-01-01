@@ -366,6 +366,16 @@ fn pilot_scope(store: &Store, view: &RunView) -> Option<String> {
     item_scope(store, view)
 }
 
+/// The chosen pilot as it was recorded.
+pub(super) fn chosen_pilot(store: &Store, view: &RunView) -> Option<Value> {
+    let item = view.plan_items.iter().find(|i| i.id == "pilot_scope")?;
+    let (_, content, _) = store
+        .artifact(&view.run_id, item.artifact_id.as_deref()?)
+        .ok()
+        .flatten()?;
+    serde_json::from_str(&content).ok()
+}
+
 fn pilot_scope_text(store: &Store, view: &RunView) -> Option<String> {
     let evidence = |item: &str| {
         let id = view
@@ -629,9 +639,12 @@ fn with_flow(store: &Store, view: &RunView, entry: &Value) -> String {
     });
     let register = register_value(store, view)
         .map(|register| super::handover_review::settled(store, view, register));
-    let ends = register
-        .as_ref()
-        .and_then(|register| ends_of(register, entry))
+    let ends = register_value(store, view)
+        .map(|register| {
+            let id = entry["id"].as_str().unwrap_or_default();
+            super::handover_review::settled_for(store, view, register, id)
+        })
+        .and_then(|register| ends_of(&register, entry))
         .map(|(taken, given)| {
             let quoted = |objects: &[String]| {
                 objects
@@ -1326,19 +1339,9 @@ pub(super) fn brief(
     }
     if mode != Mode::Reconcile && store.detail_enabled(&view.run_id).unwrap_or(false) {
         match phase {
-            Phase::Prepare => instructions.push_str("\nRecording the register generates and reviews missing detail drafts. Check the returned results and ims_catalog. Use ims_generate_detail only for missing or revised drafts, with the current baseRevision and any referenced appendix IDs. Report failures and open questions at preparation review."),
+            Phase::Prepare => instructions.push_str("\nJAIne drafts and reviews the pilot, and only the pilot, when pilot_scope is recorded. Every other detail flow is drafted when its turn comes after the pilot is approved, so do not wait for or ask for those drafts. Use ims_generate_detail only if the draft of the pilot failed or has to be made again, with any referenced appendix IDs. Report a failure and open questions about the pilot at preparation review."),
             Phase::Write { .. } => {
-                let revisions: Vec<_> = register_entries(store, view)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter(|entry| entry["kind"] == "detail")
-                    .filter_map(|entry| {
-                        let id = entry["id"].as_str()?;
-                        let (state, _) = store.active_proposal(&view.run_id, id).ok()??;
-                        Some(json!({"processId":id,"baseRevision":state.version}))
-                    })
-                    .collect();
-                instructions.push_str(&format!("\nFor the approved pilot and each authorized detail use ims_draw_detail with the existing modelId, processId and reviewed baseRevision. Create an empty process model only if missing. Skip already drawn models. Review stale drafts with ims_review_detail first. Retain the normal document linking, language and review steps. Saved revisions: {}", json!(revisions)));
+                instructions.push_str("\nJAIne drafts and reviews each detail flow when it becomes the active work item. If a draft is missing for it, call ims_generate_detail. For the approved pilot and each authorized detail create an empty process model if there is none, then use ims_draw_detail without arguments. JAIne always draws the latest draft. Skip already drawn models, but run it again when descriptions lack a language: JAIne then writes them. Retain the normal document linking, language and review steps.");
             }
         }
     }

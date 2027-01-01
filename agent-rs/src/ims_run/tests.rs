@@ -760,6 +760,16 @@ fn approving_the_preparation_lets_the_pilot_be_built_in_an_existing_repository()
 }
 
 fn approved_pilot_in(key: &str, languages: &[&str]) -> (Arc<Store>, String, i64) {
+    approved_pilot_at(key, languages, REPO, "Pilot", None)
+}
+
+fn approved_pilot_at(
+    key: &str,
+    languages: &[&str],
+    repository: &str,
+    pilot_title: &str,
+    register: Option<&Value>,
+) -> (Arc<Store>, String, i64) {
     let store = store();
     let (run, _) = store
         .create_run(PROJECT, key, "m1", "ims-plan-v3", &agent())
@@ -774,12 +784,14 @@ fn approved_pilot_in(key: &str, languages: &[&str]) -> (Arc<Store>, String, i64)
         "pilot_scope",
     ] {
         let content = if item == "pilot_scope" {
-            r#"{"pilotTitle":"Pilot"}"#
+            json!({"pilotTitle": pilot_title}).to_string()
+        } else if item == "register" {
+            register.map_or_else(|| "underlag".to_owned(), Value::to_string)
         } else {
-            "underlag"
+            "underlag".to_owned()
         };
         let artifact = store
-            .save_artifact(&run.run_id, epoch, item, "analysis", content, &json!([]))
+            .save_artifact(&run.run_id, epoch, item, "analysis", &content, &json!([]))
             .unwrap();
         store
             .record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id)
@@ -812,7 +824,7 @@ fn approved_pilot_in(key: &str, languages: &[&str]) -> (Arc<Store>, String, i64)
         title: "Pilot".into(),
         summary: "Skapa".into(),
         evidence: ids[3..].to_vec(),
-        repository_id: Some(REPO.into()),
+        repository_id: Some(repository.into()),
         classes: vec![ToolClass::Create, ToolClass::Modify],
         area: None,
         new_repository: None,
@@ -1525,6 +1537,36 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
             .finish_operation(&run.run_id, &removed, store::OpResult::Succeeded, json!({}))
             .unwrap();
     }
+    // The user may ask for another description of an activity on the pilot, and of nothing else.
+    let describe = |symbol: &str| {
+        make(
+            "update_symbol_description",
+            ToolClass::Modify,
+            json!({"symbolId":symbol,"descriptionTypeId":"d","body":{"content":{}}}),
+        )
+    };
+    store
+        .record_translation_review(&run.run_id, epoch, model, false, &["own".into()], &[])
+        .unwrap();
+    assert!(
+        store
+            .begin_operation(&run.run_id, epoch, &describe("other"))
+            .is_err()
+    );
+    let described = store
+        .begin_operation(&run.run_id, epoch, &describe("own"))
+        .unwrap();
+    store
+        .finish_operation(
+            &run.run_id,
+            &described,
+            store::OpResult::Succeeded,
+            json!({}),
+        )
+        .unwrap();
+    store
+        .record_translation_review(&run.run_id, epoch, model, true, &["own".into()], &[])
+        .unwrap();
     let refused = store
         .begin_operation(
             &run.run_id,
@@ -3739,6 +3781,7 @@ pub(crate) mod agent_loop {
         pub(crate) asked: Mutex<Vec<String>>,
         /// Done during the first request, as the user would between two rounds.
         pub(crate) during_first: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        after_script: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Provider {
@@ -3753,6 +3796,7 @@ pub(crate) mod agent_loop {
                 efforts: Mutex::new(vec![]),
                 models: Mutex::new(vec![]),
                 during_first: Mutex::new(None),
+                after_script: Mutex::new(None),
             }
         }
     }
@@ -3825,12 +3869,14 @@ pub(crate) mod agent_loop {
                     .filter(|m| m.role == "tool")
                     .map(|m| m.content.clone()),
             );
-            let round = self
-                .script
-                .lock()
-                .unwrap()
-                .pop_front()
-                .ok_or_else(|| Scripted404("script ended".into()))?;
+            let round = self.script.lock().unwrap().pop_front();
+            let Some(round) = round else {
+                if let Some(done) = self.after_script.lock().unwrap().take() {
+                    done();
+                    return Ok(Message::new("assistant", ""));
+                }
+                return Err(Scripted404("script ended".into()));
+            };
             if let [("__malformed__", why)] = round.as_slice() {
                 return Err(Scripted404(format!(
                     "MALFORMED:{}",
@@ -4106,6 +4152,1021 @@ pub(crate) mod agent_loop {
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn a_flow_is_drafted_when_its_turn_comes_and_not_before() {
+        let (store, run, epoch) = super::build_items("draft-in-turn");
+        let register = json!({"language":"sv_SE","processes":[
+            {"id":"a","name":"Alpha","level":"L1","kind":"detail","flowId":"fa"},
+            {"id":"b","name":"Beta","level":"L1","kind":"detail","flowId":"fb"},
+            {"id":"c","name":"Gamma","level":"L1","kind":"detail","flowId":"fc"}]});
+        let saved = store
+            .save_artifact(
+                &run,
+                epoch,
+                "reg-2",
+                "register",
+                &register.to_string(),
+                &json!([]),
+            )
+            .unwrap();
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO ims_detail_runs (run_id, version) VALUES (?1, 1)",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .record_plan_evidence(&run, epoch, "register", &saved.artifact_id)
+            .unwrap();
+        let provider = Provider::new(vec![
+            vec![(
+                "ims_work_item",
+                json!({"action":"finish","modelId":super::MODEL_A}),
+            )],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        run_drive(
+            &store,
+            &Mock::new(Mode::Ok),
+            &provider,
+            &job(&store, &run, epoch, RunMode::Continue),
+        )
+        .await;
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        let drafts: Vec<_> = events
+            .iter()
+            .filter(|e| e.message.starts_with("Tar fram detaljförslag"))
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(
+            drafts,
+            [
+                "Tar fram detaljförslag: Alpha",
+                "Tar fram detaljförslag: Beta"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a dedicated synthetic 2c8 repository and live modelM8"]
+    async fn live_build_after_pilot_approval() {
+        use crate::ims_run::{
+            agent::RunBackend,
+            gate::{Backend, Outcome, RunHandle},
+        };
+        let directory =
+            std::path::PathBuf::from(std::env::var_os("JAINE_IMS_PILOT_PROBE").unwrap());
+        let seed: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("seed.json")).unwrap()).unwrap();
+        let repo = seed["repositoryId"].as_str().unwrap();
+        let pilot = &seed["pilot"];
+        let pilot_id = pilot["modelId"].as_str().unwrap();
+        let pilot_title = pilot["proposal"]["title"].as_str().unwrap();
+        let drafts = seed["drafts"].as_array().unwrap();
+        let full = std::env::var_os("JAINE_IMS_FULL_PROBE").is_some();
+        let mut entries = std::iter::once(&pilot["proposal"])
+            .chain(drafts)
+            .map(|p| if full {json!({"id":p["processId"],"name":p["title"],"level":"L2","kind":"detail","parent":"services","sourceIds":["s1"]})} else {json!({"id":p["processId"],"name":p["title"],"level":"L1","kind":"detail"})})
+            .collect::<Vec<_>>();
+        if full {
+            entries.extend([
+                json!({"id":"services","name":"Manage services","level":"L1","kind":"grouping","parent":"main","band":"core","sourceIds":["s1"]}),
+                json!({"id":"main","name":"Main process map","level":"L0","kind":"grouping","sourceIds":["s1"]}),
+            ]);
+        }
+        let command = directory.join("modelm8");
+        let start = || crate::mcp::StdioManager::start(&command, 60_000);
+        let manager = Arc::new(start().await.unwrap());
+        let backend = RunBackend {
+            reader: manager.clone(),
+            writer: Some(manager.clone()),
+            deleter: None,
+        };
+        let name = seed["name"].as_str().unwrap();
+        assert!(name.starts_with("IMS prov efter pilot "));
+        super::provision::verify_target(&backend, repo, name, Duration::from_secs(30))
+            .await
+            .unwrap();
+        let call = |tool, args| backend.call(tool, args);
+        let prior = call("check_ims_model",json!({"repositoryId":repo,"modelId":pilot_id,"proposal":pilot["proposal"],"symbols":pilot["symbols"]})).await.unwrap();
+        assert_eq!(prior["data"]["ok"], true, "{prior}");
+        eprintln!("Verified existing pilot");
+        let register = json!({"language":"en_GB","processes":entries});
+        let (store, run, epoch) = super::approved_pilot_at(
+            "live-after-pilot",
+            &["en_GB", "sv_SE"],
+            repo,
+            pilot_title,
+            Some(&register),
+        );
+        store.bind_test_pilot(&run, pilot_id);
+        store
+            .record_model(&run, epoch, pilot_id, pilot_title, true)
+            .unwrap();
+        store
+            .record_model_review(&run, epoch, pilot_id, 0, 0)
+            .unwrap();
+        if full {
+            let review = backend
+                .call(
+                    "review_process_model",
+                    json!({"repositoryId":repo,"modelId":pilot_id}),
+                )
+                .await
+                .unwrap();
+            super::agent::record_review(
+                &store,
+                &store.view(&run).unwrap().unwrap(),
+                RunMode::Continue,
+                epoch,
+                review.get("data").unwrap_or(&review),
+                Some(pilot_id),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let mut evidence = Vec::new();
+        for (item, content) in [
+            (
+                "repository_setup",
+                json!({"pilotModelId":pilot_id}).to_string(),
+            ),
+            ("pilot_build", json!({"pilotModelId":pilot_id}).to_string()),
+        ] {
+            let saved = store
+                .save_artifact(&run, epoch, item, "evidence", &content, &json!([]))
+                .unwrap();
+            store
+                .record_plan_evidence(&run, epoch, item, &saved.artifact_id)
+                .unwrap();
+            evidence.push(saved.artifact_id);
+        }
+        let mut decision = store
+            .request_decision_with_identity(
+                &run,
+                epoch,
+                &DecisionRequest {
+                    title: "Pilotgranskning".into(),
+                    summary: "Granska testpiloten".into(),
+                    evidence: evidence.clone(),
+                    repository_id: Some(repo.into()),
+                    classes: vec![],
+                    area: None,
+                    new_repository: None,
+                    languages: vec![],
+                    options: vec![],
+                },
+                None,
+                Some("pilot_review"),
+            )
+            .unwrap();
+        let languages = backend
+            .call("list_languages", json!({"repositoryId":repo}))
+            .await
+            .unwrap();
+        let sv = crate::simple_web::first_array(&languages)
+            .unwrap()
+            .into_iter()
+            .find(|l| l["name"] == "Svenska")
+            .unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if full {
+            let feedback = decision.decision_id;
+            let mut change = cmd(
+                "pilot-change",
+                store.view(&run).unwrap().unwrap().revision,
+                CommandKind::RequestChanges,
+            );
+            change.decision_id = Some(feedback.clone());
+            change.note =
+                Some("Förtydliga svenska modellrubriken till Förbereda tjänsteförslag.".into());
+            store.command(&run, &change).unwrap();
+            let epoch = store.current_epoch(&run).unwrap();
+            let handle = RunHandle {
+                store: &store,
+                backend: &backend,
+                run_id: &run,
+                epoch,
+                call_timeout: Duration::from_secs(60),
+            };
+            let result=probe_tool(&handle,"update_titles",json!({"repositoryId":repo,"modelId":pilot_id,"languageId":sv,"title":"Förbereda tjänsteförslag"})).await;
+            assert_eq!(
+                result["data"]["okCount"]
+                    .as_u64()
+                    .or_else(|| result["okCount"].as_u64()),
+                Some(1),
+                "{result}"
+            );
+            let review = backend
+                .call(
+                    "review_process_model",
+                    json!({"repositoryId":repo,"modelId":pilot_id}),
+                )
+                .await
+                .unwrap();
+            let view = store.view(&run).unwrap().unwrap();
+            let review = review.get("data").unwrap_or(&review);
+            super::agent::record_review(
+                &store,
+                &view,
+                RunMode::Continue,
+                epoch,
+                review,
+                Some(pilot_id),
+            )
+            .unwrap()
+            .unwrap();
+            let revised = store
+                .save_artifact(
+                    &run,
+                    epoch,
+                    "pilot_build",
+                    "evidence",
+                    &json!({"pilotModelId":pilot_id,"comment":"Förbereda tjänsteförslag"})
+                        .to_string(),
+                    &json!([]),
+                )
+                .unwrap();
+            store
+                .record_plan_evidence(&run, epoch, "pilot_build", &revised.artifact_id)
+                .unwrap();
+            evidence[1] = revised.artifact_id.clone();
+            decision = store
+                .request_decision_with_identity(
+                    &run,
+                    epoch,
+                    &DecisionRequest {
+                        title: "Granska ändrad pilot".into(),
+                        summary: "Det svenska modellnamnet är ändrat.".into(),
+                        evidence,
+                        repository_id: Some(repo.into()),
+                        classes: vec![],
+                        area: None,
+                        new_repository: None,
+                        languages: vec![],
+                        options: vec![],
+                    },
+                    None,
+                    Some("pilot_review"),
+                )
+                .unwrap();
+            super::approve_review(&store, &run, &decision);
+            let epoch = store.current_epoch(&run).unwrap();
+            let approval=store.save_artifact(&run,epoch,"pilot-approval","decision",&json!({
+                "pilotBuildArtifactId":revised.artifact_id,"pilotReviewDecisionId":decision.decision_id,
+                "feedbackDecisionIds":[feedback],"feedbackMessageSeqs":[],"decisions":[{
+                    "id":"pilot-title","description":"Förtydliga den svenska modellrubriken","appliesTo":"pilot",
+                    "feedbackDecisionIds":[feedback],"feedbackMessageSeqs":[]
+                }]
+            }).to_string(),&json!([])).unwrap();
+            store
+                .record_plan_evidence(&run, epoch, "pilot_approval", &approval.artifact_id)
+                .unwrap();
+            eprintln!("Pilot comment applied and revision approved");
+        } else {
+            super::approve_review(&store, &run, &decision);
+        }
+        let epoch = store.current_epoch(&run).unwrap();
+        if full {
+            let view = store.view(&run).unwrap().unwrap();
+            assert!(view.pending_decision.is_none());
+            let mandate = view.mandate.unwrap();
+            assert_eq!(mandate.repository_id, repo);
+            assert!(
+                store
+                    .decision_history(&run)
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["decision"]["decisionId"] == mandate.decision_id
+                        && d["decision"]["purpose"] == "build_write")
+            );
+        } else {
+            super::assert_build_granted(&store, &run, &decision.decision_id);
+        }
+        eprintln!("Pilot approved; build mandate issued");
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO ims_detail_runs(run_id,version) VALUES(?1,1)",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let fixture = super::proposal::cases();
+        let source = &fixture["valid"]["sources"][0];
+        let quote = source["quote"].as_str().unwrap();
+        for draft in drafts {
+            let mut draft = draft.clone();
+            draft["sources"][0]["quote"] = json!(quote);
+            draft["sources"][0]["textVersion"] = json!(super::store::digest(quote));
+            draft["sources"][0]["endChar"] = json!(quote.chars().count());
+            store
+                .save_manifest_proposal(&run, epoch, &draft, "m1")
+                .unwrap();
+        }
+        context::seed_work(&store, &store.view(&run).unwrap().unwrap());
+        let active = store
+            .change_work_item(&run, epoch, super::store::WorkAction::Next(None))
+            .unwrap()
+            .active
+            .unwrap();
+        assert_eq!(active.id, drafts[0]["processId"].as_str().unwrap());
+        let handle = RunHandle {
+            store: &store,
+            backend: &backend,
+            run_id: &run,
+            epoch,
+            call_timeout: Duration::from_secs(60),
+        };
+        let outcome = handle
+            .execute(
+                "create_process_model",
+                json!({"repositoryId":repo,"title":active.name,"languageId":seed["languageId"]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                true,
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+        let model = store
+            .active_work_item(&run)
+            .unwrap()
+            .unwrap()
+            .model_id
+            .unwrap();
+        eprintln!("Created model and bound work item before restart: {model}");
+        manager.close().await.unwrap();
+        store
+            .command(&run, &cmd("live-stop", 0, CommandKind::Stop))
+            .unwrap();
+        let stopped = store.view(&run).unwrap().unwrap();
+        store
+            .command(
+                &run,
+                &cmd("live-resume", stopped.revision, CommandKind::Resume),
+            )
+            .unwrap();
+        let epoch = store.current_epoch(&run).unwrap();
+        let manager = Arc::new(start().await.unwrap());
+        let backend = RunBackend {
+            reader: manager.clone(),
+            writer: Some(manager.clone()),
+            deleter: None,
+        };
+        let catalogue = manager.marked_tools().unwrap();
+        let provider = Provider::new(vec![
+            vec![("ims_draw_detail", json!({}))],
+            vec![(
+                "review_process_model",
+                json!({"modelId":model,"repositoryId":repo}),
+            )],
+            vec![(
+                "ims_work_item",
+                json!({"action":"finish","modelId":model,
+                "warningsExplanation":"Synthetic fixture; intentionally limited to the tested handover and external receipt."}),
+            )],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let job = job(&store, &run, epoch, RunMode::Reconcile);
+        let stop = store.clone();
+        let stop_run = run.clone();
+        let cancel = job.cancel.clone();
+        *provider.after_script.lock().unwrap() = Some(Box::new(move || {
+            if !full {
+                stop.command(&stop_run, &cmd("probe-complete", 0, CommandKind::Stop))
+                    .unwrap();
+            }
+            cancel.cancel();
+        }));
+        let end = drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &job,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(60),
+            inference_policy: Default::default(),
+        })
+        .await;
+        assert_eq!(end, End::Cancelled);
+        if !full {
+            assert_eq!(store.view(&run).unwrap().unwrap().state, RunState::Stopped);
+        }
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        for event in events.iter().filter(|e| {
+            matches!(
+                e.kind.as_str(),
+                "item.changed" | "model.reviewed" | "write.succeeded" | "run.failed"
+            ) || (e.kind == "tool.completed" && e.data["ok"] == false)
+        }) {
+            eprintln!("{} {} {}", event.seq, event.kind, event.message);
+            if event.data["ok"] == false {
+                eprintln!("{}", event.data["error"]);
+            }
+        }
+        let result = store
+            .ims_result(&run, &format!("model/{}", active.id))
+            .unwrap()
+            .expect("missing drawing receipt");
+        assert_eq!(result.payload["ok"], true, "{end:?} {}", result.payload);
+        assert_eq!(result.payload["modelId"], model);
+        assert!(store.model_review_current(&run, &model));
+        let items = store.work_items(&run).unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|i| i.id == active.id && i.status == "done"),
+            "{end:?}"
+        );
+        assert_eq!(
+            store.active_work_item(&run).unwrap().unwrap().id,
+            drafts[1]["processId"].as_str().unwrap()
+        );
+        if full {
+            run_live_delivery(
+                &store, &run, &backend, &catalogue, &sources, epoch, &seed, &model, &sv, &directory,
+            )
+            .await;
+            manager.close().await.unwrap();
+            return;
+        }
+        let pilot_after=backend.call("check_ims_model",json!({"repositoryId":repo,"modelId":pilot_id,"proposal":pilot["proposal"],"symbols":pilot["symbols"]})).await.unwrap();
+        assert_eq!(pilot_after, prior);
+        let models = backend
+            .call(
+                "find_models",
+                json!({"repositoryId":repo,"maxResults":"25"}),
+            )
+            .await
+            .unwrap();
+        let models = crate::simple_web::first_array(&models).unwrap();
+        assert_eq!(models.len(), 2, "one pilot and one detail");
+        let approved = events
+            .iter()
+            .find(|e| e.kind == "decision.approved" && e.data["decisionId"] == decision.decision_id)
+            .unwrap();
+        let receipt = events
+            .iter()
+            .find(|e| {
+                e.kind == "proposal.result" && e.data["node"] == format!("model/{}", active.id)
+            })
+            .unwrap();
+        eprintln!(
+            "Pilot approval to first verified detail: {} ms",
+            receipt.at - approved.at
+        );
+        std::fs::write(
+            directory.join("events.json"),
+            serde_json::to_vec_pretty(&events).unwrap(),
+        )
+        .unwrap();
+        manager.close().await.unwrap();
+    }
+
+    async fn probe_tool<B: super::gate::Backend>(
+        handle: &super::gate::RunHandle<'_, B>,
+        tool: &str,
+        args: Value,
+    ) -> Value {
+        use super::gate::Outcome;
+        let result = handle
+            .execute(tool, args.as_object().unwrap().clone(), true)
+            .await;
+        let Outcome::Done { result, .. } = result else {
+            panic!("{tool}: {result:?}")
+        };
+        super::delivery::parsed(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_live_delivery(
+        store: &Arc<Store>,
+        run: &str,
+        backend: &super::agent::RunBackend,
+        catalogue: &Value,
+        sources: &Arc<dyn Sources>,
+        epoch: i64,
+        seed: &Value,
+        first: &str,
+        sv: &str,
+        directory: &std::path::Path,
+    ) {
+        use super::gate::{Backend, RunHandle};
+        let repo = seed["repositoryId"].as_str().unwrap();
+        let en = seed["languageId"].as_str().unwrap();
+        let pilot = &seed["pilot"];
+        let pilot_id = pilot["modelId"].as_str().unwrap();
+        let handle = RunHandle {
+            store,
+            backend,
+            run_id: run,
+            epoch,
+            call_timeout: Duration::from_secs(60),
+        };
+        let backend_call = async |tool: &str, args: Value| backend.call(tool, args).await.unwrap();
+        let script = async |rounds, epoch| {
+            let provider = Provider::new(rounds);
+            let job = job(store, run, epoch, RunMode::Continue);
+            let cancel = job.cancel.clone();
+            *provider.after_script.lock().unwrap() = Some(Box::new(move || cancel.cancel()));
+            drive(Drive {
+                provider: &provider,
+                backend,
+                store,
+                sources,
+                data: std::path::Path::new(""),
+                job: &job,
+                modelm8_tools: catalogue,
+                method: Default::default(),
+                call_timeout: Duration::from_secs(60),
+                inference_policy: Default::default(),
+            })
+            .await
+        };
+        let report = || {
+            let events = store.events_after(run, 0, 500).unwrap().events;
+            std::fs::write(
+                directory.join("events.json"),
+                serde_json::to_vec_pretty(&events).unwrap(),
+            )
+            .unwrap();
+            for e in events.iter().rev().take(6).rev() {
+                eprintln!(
+                    "{} {} {} {}",
+                    e.seq,
+                    e.kind,
+                    e.message,
+                    e.data.get("error").unwrap_or(&Value::Null)
+                );
+            }
+        };
+        let new_model = async |title: &str, kind: &str| {
+            let r = probe_tool(
+                &handle,
+                "create_process_model",
+                json!({"repositoryId":repo,"languageId":en,"title":title,"modelType":kind}),
+            )
+            .await;
+            r.pointer("/data/uuid")
+                .or_else(|| r.pointer("/data/model/uuid"))
+                .unwrap_or_else(|| panic!("{r}"))
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let review = |model: &str, kind: Option<&str>| {
+            let mut args = json!({"repositoryId":repo,"modelId":model});
+            if let Some(kind) = kind {
+                args["overviewKind"] = json!(kind);
+            }
+            vec![("review_process_model", args)]
+        };
+        let finish = |model: &str| {
+            vec![(
+                "ims_work_item",
+                json!({"action":"finish","modelId":model,
+            "warningsExplanation":"Syntetiskt prov med avgränsade processer, överlämning och språk."}),
+            )]
+        };
+        let second_item = store.active_work_item(run).unwrap().unwrap();
+        let second = new_model(&second_item.name, "process").await;
+        script(
+            vec![
+                vec![("ims_draw_detail", json!({}))],
+                review(&second, None),
+                finish(&second),
+            ],
+            epoch,
+        )
+        .await;
+        report();
+        let first_key = seed["drafts"][0]["processId"].as_str().unwrap();
+        let second_key = seed["drafts"][1]["processId"].as_str().unwrap();
+        let receipt = |id: &str| {
+            store
+                .ims_result(run, &format!("model/{id}"))
+                .unwrap()
+                .unwrap()
+                .payload
+        };
+        let second_receipt = receipt(second_key);
+        assert_eq!(second_receipt["ok"], true);
+        assert_eq!(second_receipt["modelId"], second);
+        assert_eq!(
+            pilot["symbols"]["result"],
+            second_receipt["symbols"]["input"]
+        );
+        let handoff = backend_call(
+            "verify_handoffs",
+            json!({"repositoryId":repo,"handoffs":[{
+                "fromModelId":pilot_id,"toModelId":second,"symbolId":pilot["symbols"]["result"]
+            }]}),
+        )
+        .await;
+        assert_eq!(handoff["data"]["allPass"], true, "{handoff}");
+        eprintln!("Second detail and handoff verified");
+        probe_tool(&handle,"create_document_root",json!({"repositoryId":repo,"languageId":en,
+            "key":"ims-synthetic","title":"Synthetic fixture","value":"https://example.org/ims-synthetic/"})).await;
+        probe_tool(
+            &handle,
+            "link_document",
+            json!({"repositoryId":repo,"languageId":en,
+            "symbolId":second_receipt["symbols"]["a1"],"title":"Synthetic guide",
+            "titles":{(en):"Synthetic guide",(sv):"Syntetisk guide"},
+            "documentRootKey":"ims-synthetic","relativePath":"guide.pdf","type":"URL"}),
+        )
+        .await;
+
+        let overview = store.active_work_item(run).unwrap().unwrap();
+        assert_eq!(overview.id, "services");
+        let l1 = new_model(&overview.name, "general").await;
+        let mut titles = vec![json!({"modelId":l1,"title":"Förvalta tjänster","languageId":sv})];
+        for (index, (model, proposal)) in [
+            (pilot_id, &pilot["proposal"]),
+            (first, &seed["drafts"][0]),
+            (second.as_str(), &seed["drafts"][1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let title = proposal["title"].as_str().unwrap();
+            let symbol = probe_tool(
+                &handle,
+                "create_symbol",
+                json!({"repositoryId":repo,"languageId":en,
+                "title":title,"objectType":"process","forceCreate":true}),
+            )
+            .await;
+            let symbol_id = symbol
+                .pointer("/data/uuid")
+                .or_else(|| symbol.pointer("/data/symbolId"))
+                .unwrap_or_else(|| panic!("{symbol}"));
+            probe_tool(
+                &handle,
+                "reuse_symbol",
+                json!({"repositoryId":repo,"modelId":l1,"symbolId":symbol_id,
+                "languageId":en,"objectType":"process","x":80+200*index,"y":100}),
+            )
+            .await;
+            probe_tool(
+                &handle,
+                "link_breakdown",
+                json!({"repositoryId":repo,"detailModelId":model,"overviewSymbolId":symbol_id}),
+            )
+            .await;
+            titles.push(json!({"symbolId":symbol_id,"currentTitle":title,"title":proposal["titles"]["sv_SE"],"languageId":sv}));
+        }
+        let t = probe_tool(
+            &handle,
+            "update_titles",
+            json!({"repositoryId":repo,"items":titles}),
+        )
+        .await;
+        assert_eq!(
+            t["data"]["okCount"]
+                .as_u64()
+                .or_else(|| t["okCount"].as_u64()),
+            Some(4),
+            "{t}"
+        );
+        script(vec![review(&l1, Some("grouping")), finish(&l1)], epoch).await;
+        report();
+        let items = store.work_items(run).unwrap();
+        let l0 = items
+            .iter()
+            .find(|i| i.id == "main")
+            .unwrap()
+            .model_id
+            .clone()
+            .expect("L0 was not created");
+        // The automatic builder creates the map in the primary language. Fill its secondary
+        // language slots before the normal overview review and finish.
+        let links = backend_call("get_breakdowns", json!({"repositoryId":repo,"modelId":l1})).await;
+        let links = links.get("data").unwrap_or(&links);
+        let chevron = links["breakdowns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|r| r.pointer("/symbol/uuid"))
+            .unwrap();
+        probe_tool(&handle,"update_titles",json!({"repositoryId":repo,"items":[
+            {"modelId":l0,"title":"Main process map","languageId":en,"titles":{(sv):"Huvudprocesskarta"}},
+            {"symbolId":chevron,"currentTitle":"Manage services","title":"Förvalta tjänster","languageId":sv}
+        ]})).await;
+        if store.active_work_item(run).unwrap().is_some() {
+            script(vec![review(&l0, Some("grouping")), finish(&l0)], epoch).await;
+        }
+        report();
+        assert!(
+            store
+                .work_items(run)
+                .unwrap()
+                .iter()
+                .all(|i| i.status == "done"),
+            "{}",
+            store.delivery_check(run).unwrap()
+        );
+
+        let doc = store
+            .save_artifact(
+                run,
+                epoch,
+                "delivery",
+                "text",
+                "Syntetisk leverans med två detaljer efter pilot och verifierad navigering.",
+                &json!([]),
+            )
+            .unwrap();
+        store
+            .record_plan_evidence(run, epoch, "delivery", &doc.artifact_id)
+            .unwrap();
+        // No evidence is named: JAIne reviews stale models and fills it in when asked.
+        script(vec![vec![("ims_request_decision",json!({
+            "purpose":"delivery_review","title":"Granska syntetisk leverans","summary":"Verifierad modellkedja med dokumentlänk och överlämning.",
+            "evidence":[],"languages":["en_GB","sv_SE"]
+        }))]],epoch).await;
+        report();
+        let view = store.view(run).unwrap().unwrap();
+        let decision = view
+            .pending_decision
+            .as_ref()
+            .expect("delivery decision was not requested");
+        assert_eq!(decision.purpose.as_deref(), Some("delivery_review"));
+        super::approve_pending(store, run, "approve-live-delivery");
+        let epoch = store.current_epoch(run).unwrap();
+        script(
+            vec![vec![(
+                "ims_complete",
+                json!({"summary":"Det syntetiska leveransprovet är klart."}),
+            )]],
+            epoch,
+        )
+        .await;
+        report();
+        assert_eq!(store.view(run).unwrap().unwrap().state, RunState::Completed);
+        for (model, proposal, symbols) in [
+            (pilot_id, &pilot["proposal"], pilot["symbols"].clone()),
+            (
+                first,
+                &seed["drafts"][0],
+                receipt(first_key)["symbols"].clone(),
+            ),
+            (
+                second.as_str(),
+                &seed["drafts"][1],
+                second_receipt["symbols"].clone(),
+            ),
+        ] {
+            let read = backend_call(
+                "check_ims_model",
+                json!({"repositoryId":repo,"modelId":model,"proposal":proposal,"symbols":symbols}),
+            )
+            .await;
+            assert_eq!(read["data"]["ok"], true, "{read}");
+            assert!(store.model_review_current(run, model));
+        }
+        let models = backend_call(
+            "find_models",
+            json!({"repositoryId":repo,"maxResults":"25"}),
+        )
+        .await;
+        assert_eq!(crate::simple_web::first_array(&models).unwrap().len(), 5);
+        eprintln!("Complete: approved delivery and five models without duplicates");
+    }
+
+    #[tokio::test]
+    async fn the_latest_draft_is_drawn_and_the_agent_never_gives_its_version() {
+        let (store, run, epoch) = super::build_items("latest-draft");
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO ims_detail_runs (run_id, version) VALUES (?1, 1)",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE work_items SET model_id=?1 WHERE run_id=?2 AND status='active'",
+                    rusqlite::params![super::MODEL_A, run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let manifest = store.view(&run).unwrap().unwrap().source_manifest_id;
+        // The second one is a rename made after the first was written, and nobody reviewed it.
+        for (revision, title) in [(1, "Granska"), (2, "Granska ärendet")] {
+            let p = json!({"schemaVersion":1,"processId":"a","revision":revision,"language":"sv_SE",
+                "title":"Alpha","sources":[],"activities":[{"id":"a1","title":title,"evidence":[]}],
+                "relations":[],"objects":[],"openQuestions":[]});
+            store
+                .save_manifest_proposal(&run, epoch, &p, &manifest)
+                .unwrap();
+        }
+        let backend = Mock::new(Mode::Answer(|tool, args| match tool {
+            "validate_ims_proposal" => json!({"ok":true,"needsReview":false,"findings":[]}),
+            "draw_ims_proposal" => {
+                json!({"data":{"modelId":args["modelId"],"revision":args["proposal"]["revision"],"symbols":{},"ok":true,"findings":[]}})
+            }
+            _ => json!({"data": []}),
+        }));
+        store
+            .record_model(&run, epoch, super::MODEL_B, "Beta", true)
+            .unwrap();
+        let job_for_review = job(&store, &run, epoch, RunMode::Continue);
+        super::proposal_review::review(&job_for_review, &backend, Duration::from_secs(2), "a")
+            .await
+            .unwrap();
+        let (_, draft) = store.active_proposal(&run, "a").unwrap().unwrap();
+        let refused = |model: &str, proposal: Value| {
+            let intent = store::OpIntent {
+                tool: "draw_ims_proposal".into(),
+                class: super::gate::classify("draw_ims_proposal").unwrap(),
+                repository_id: super::REPO.into(),
+                target: None,
+                args_digest: "test".into(),
+                summary: "draw".into(),
+                args: json!({"modelId":model,"proposal":proposal}),
+            };
+            let reason = store
+                .begin_operation(&run, epoch, &intent)
+                .unwrap_err()
+                .to_string();
+            assert!(reason.contains("wrong or unbound"), "{reason}");
+        };
+        for tool in [
+            "add_process_step",
+            "create_symbol",
+            "reuse_symbol",
+            "create_canvas_edge",
+            "set_activity_performer",
+        ] {
+            let intent = store::OpIntent {
+                tool: tool.into(),
+                class: super::gate::classify(tool).unwrap(),
+                repository_id: super::REPO.into(),
+                target: None,
+                args_digest: "test".into(),
+                summary: "manual".into(),
+                args: json!({"modelId":super::MODEL_A}),
+            };
+            assert!(
+                store
+                    .begin_operation(&run, epoch, &intent)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ims_draw_detail")
+            );
+        }
+        refused(super::MODEL_B, draft.clone());
+        let mut wrong = draft.clone();
+        wrong["processId"] = json!("b");
+        refused(super::MODEL_A, wrong);
+        let mut stale = draft.clone();
+        stale["activities"][0]["title"] = json!("Stale");
+        refused(super::MODEL_A, stale);
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE work_items SET model_id=NULL WHERE run_id=?1 AND status='active'",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        refused(super::MODEL_A, draft);
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE ims_results SET current=0 WHERE run_id=?1 AND node='review/detail/a'",
+                    [&run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE work_items SET model_id=?1 WHERE run_id=?2 AND status='active'",
+                    rusqlite::params![super::MODEL_A, run],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mandate = store.view(&run).unwrap().unwrap().mandate.unwrap();
+        let question = store
+            .request_decision(
+                &run,
+                epoch,
+                &DecisionRequest {
+                    title: "How should this detail be built?".into(),
+                    summary: "The active detail already has its model.".into(),
+                    evidence: vec![],
+                    repository_id: None,
+                    classes: vec![],
+                    area: None,
+                    new_repository: None,
+                    languages: vec![],
+                    options: vec![],
+                },
+            )
+            .unwrap();
+        let waiting = store.view(&run).unwrap().unwrap();
+        let mut reply = cmd(
+            "continue-structured",
+            waiting.revision,
+            CommandKind::RequestChanges,
+        );
+        reply.decision_id = Some(question.decision_id);
+        reply.note = Some("Continue using the structured proposal.".into());
+        let next = store.command(&run, &reply).unwrap().run;
+        assert_eq!(next.mandate, Some(mandate));
+        assert_eq!(
+            store
+                .active_work_item(&run)
+                .unwrap()
+                .unwrap()
+                .model_id
+                .as_deref(),
+            Some(super::MODEL_A)
+        );
+        let epoch = store.current_epoch(&run).unwrap();
+        let provider = Provider::new(vec![
+            vec![("ims_draw_detail", json!({}))],
+            vec![("ims_block", json!({"reason":"test complete"}))],
+        ]);
+        run_drive(
+            &store,
+            &backend,
+            &provider,
+            &job(&store, &run, epoch, RunMode::Continue),
+        )
+        .await;
+        let calls = backend.calls.lock().unwrap();
+        let drawn: Vec<_> = calls
+            .iter()
+            .filter(|c| c.0 == "draw_ims_proposal")
+            .collect();
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(
+            drawn[0].1["proposal"]["activities"][0]["title"],
+            "Granska ärendet"
+        );
+        assert!(!calls.iter().any(|c| c.0 == "create_process_model"));
+        let schemas = provider.schemas.lock().unwrap();
+        for tool in [
+            super::detail::tool(),
+            super::proposal_review::tool(),
+            super::proposal_review::draw_tool(),
+        ] {
+            let params = &tool["function"]["parameters"];
+            assert!(params["properties"].get("baseRevision").is_none());
+            assert!(
+                !params["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|k| k == "baseRevision")
+            );
+        }
+        assert!(!schemas[0].to_string().contains("baseRevision"));
+        assert_eq!(drawn[0].1["modelId"], super::MODEL_A);
+        let view = store.view(&run).unwrap().unwrap();
+        let resumed = cmd("resume-after-draw", view.revision, CommandKind::Resume);
+        store.command(&run, &resumed).unwrap();
+        let epoch = store.current_epoch(&run).unwrap();
+        store.finish_reconcile(&run, epoch).unwrap();
+
+        let finish = || super::store::WorkAction::Finish {
+            model: super::MODEL_A,
+            explanation: None,
+            advance: true,
+        };
+        assert!(
+            store.change_work_item(&run, epoch, finish()).is_err(),
+            "drawing alone is not model review"
+        );
+        store
+            .record_model_review(&run, epoch, super::MODEL_A, 0, 0)
+            .unwrap();
+        let change = store.change_work_item(&run, epoch, finish()).unwrap();
+        assert_eq!(change.finished.unwrap().id, "a");
+        assert_eq!(change.active.unwrap().id, "b");
+        assert!(store.change_work_item(&run, epoch, finish()).is_err());
     }
 
     /// A link written after the review of Alpha, and a finish with no review call of its own.
@@ -8071,6 +9132,9 @@ mod delivery_after_build {
             after.contains("ims_complete") && after.contains("Do not review"),
             "{after}"
         );
+        let epoch = store.current_epoch(RUN).unwrap();
+        store.complete(RUN, epoch, "Leveransen är klar").unwrap();
+        assert_eq!(store.view(RUN).unwrap().unwrap().state, RunState::Completed);
     }
 
     #[test]
@@ -8515,6 +9579,47 @@ fn pilot_review_fixture_in(
         .request_decision_with_identity(&run, epoch, &request, None, Some("pilot_review"))
         .unwrap();
     (store, run, request, pending)
+}
+
+#[test]
+fn a_comment_that_was_not_carried_out_stands_first_in_the_next_question() {
+    let (store, run, request, pending) = pilot_review_fixture("unmet-comment");
+    let mut change = cmd(
+        "comment",
+        store.view(&run).unwrap().unwrap().revision,
+        CommandKind::RequestChanges,
+    );
+    change.decision_id = Some(pending.decision_id.clone());
+    change.note = Some("Beskrivningarna ska finnas på båda språken".into());
+    store.command(&run, &change).unwrap();
+    let epoch = store.current_epoch(&run).unwrap();
+    let comment = store.unmet_comment(&run, "pilot_review").unwrap().unwrap();
+    assert!(!comment.written && !comment.told);
+    assert!(
+        store
+            .unmet_comment(&run, "delivery_review")
+            .unwrap()
+            .is_none()
+    );
+    store
+        .activity(
+            &run,
+            epoch,
+            "comment.unmet",
+            "x",
+            json!({"reason":"Verktyget nekade."}),
+        )
+        .unwrap();
+    let again = store
+        .request_decision_with_identity(&run, epoch, &request, None, Some("pilot_review"))
+        .unwrap();
+    assert!(
+        again.summary.starts_with(
+            "**Din kommentar är inte genomförd.** Inget har ändrats i 2c8 sedan du skrev den. Verktyget nekade.\n\nGodkänner du"
+        ),
+        "{}",
+        again.summary
+    );
 }
 
 fn approve_review(store: &Store, run: &str, pending: &PendingDecision) {

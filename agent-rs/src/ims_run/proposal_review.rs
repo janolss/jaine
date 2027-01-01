@@ -3,21 +3,24 @@ use super::{
     engine::Job,
     gate::{Backend, Outcome, RunHandle},
     proposal,
-    store::proposals::{Derived, Inputs},
+    store::{
+        Store,
+        proposals::{Derived, Inputs, ResultVersion},
+    },
 };
 use serde_json::{Value, json};
 use std::time::Duration;
 
 pub(super) fn tool() -> Value {
     json!({"type":"function","function":{
- "name":"ims_review_detail","description":"Run modelM8's local review for the current draft. Optionally correct one named field by id before checking. Re-read the new revision even when validation is unavailable. Never publishes.",
+ "name":"ims_review_detail","description":"Run modelM8's local review for the saved draft of one detail. Optionally correct one named field by id first. JAIne always uses the latest draft. Never publishes.",
  "parameters":{"type":"object","properties":{
- "processId":{"type":"string"},"baseRevision":{"type":"integer","minimum":1},
+ "processId":{"type":"string"},
  "correction":{"type":"object","properties":{"target":{"type":"string"},"field":{"type":"string"},"replacement":{}},"required":["target","field","replacement"]}},
- "required":["processId","baseRevision"]}}})
+ "required":["processId"]}}})
 }
-pub(super) fn correct(job: &Job, process: &str, base: i64, change: &Value) -> Result<(), String> {
-    let (_, p) = job
+pub(super) fn correct(job: &Job, process: &str, change: &Value) -> Result<(), String> {
+    let (state, p) = job
         .store
         .active_proposal(&job.run_id, process)
         .map_err(|e| e.to_string())?
@@ -25,7 +28,7 @@ pub(super) fn correct(job: &Job, process: &str, base: i64, change: &Value) -> Re
     let next = proposal::correct(
         &p,
         proposal::Correction {
-            revision: base.try_into().map_err(|_| "invalid revision")?,
+            revision: state.version.try_into().map_err(|_| "invalid revision")?,
             target: proposal::field(change, "target"),
             field: proposal::field(change, "field"),
             replacement: change
@@ -40,12 +43,12 @@ pub(super) fn correct(job: &Job, process: &str, base: i64, change: &Value) -> Re
     Ok(())
 }
 
+/// Reviews the latest draft. Which version that is, is JAIne's to know and never the agent's.
 pub(super) async fn review<B: Backend>(
     job: &Job,
     backend: &B,
     timeout: Duration,
     process: &str,
-    revision: i64,
 ) -> Result<Value, String> {
     let store = &job.store;
     let run = &job.run_id;
@@ -53,9 +56,6 @@ pub(super) async fn review<B: Backend>(
         .active_proposal(run, process)
         .map_err(|e| e.to_string())?
         .ok_or("missing proposal")?;
-    if state.version != revision {
-        return Err("stale-revision".into());
-    }
     let node = format!("review/detail/{process}");
     let base = store
         .ims_result(run, &node)
@@ -82,7 +82,7 @@ pub(super) async fn review<B: Backend>(
         return Err("invalid validation report".into());
     }
     let mut payload = report.clone();
-    payload["revision"] = json!(revision);
+    payload["revision"] = json!(state.version);
     payload["processId"] = json!(process);
     store
         .save_result(
@@ -101,36 +101,24 @@ pub(super) async fn review<B: Backend>(
 
 pub(super) fn draw_tool() -> Value {
     json!({"type":"function","function":{
- "name":"ims_draw_detail","description":"Draw the saved and reviewed draft of one detail into its process model in the approved repository, then read it back against the draft. JAIne sends the saved draft itself. Create the model first with create_process_model. Run again with the same modelId to complete a broken-off drawing; nothing is moved or removed.",
- "parameters":{"type":"object","properties":{
- "processId":{"type":"string"},"baseRevision":{"type":"integer","minimum":1},"modelId":{"type":"string"}},
- "required":["processId","baseRevision","modelId"]}}})
+ "name":"ims_draw_detail","description":"Draw and verify the current reviewed detail in its bound model. Create an empty process model only if none is bound.",
+ "parameters":{"type":"object","properties":{},"additionalProperties":false,"required":[]}}})
 }
 
-/// Only the saved revision is drawn, and only when its own review passed. The mandate, the
-/// repository and the model are then checked by the same gate as every other write.
-pub(super) async fn draw<B: Backend>(
-    handle: &RunHandle<'_, B>,
+/// The latest draft, when nothing in it holds a drawing back.
+pub(super) fn ready(
+    store: &Store,
+    run: &str,
     process: &str,
-    revision: i64,
-    model: &str,
-) -> Result<Outcome, String> {
-    let (store, run) = (handle.store, handle.run_id);
+) -> Result<(ResultVersion, Value), String> {
     let err = |e: super::StoreError| e.to_string();
     let (state, p) = store
         .active_proposal(run, process)
         .map_err(err)?
         .ok_or("missing proposal")?;
-    if state.version != revision {
-        return Err("stale-revision".into());
-    }
-    let reviewed = store
-        .ims_result(run, &format!("review/detail/{process}"))
-        .map_err(err)?
-        .is_some_and(|r| r.current && r.payload["ok"] == true && r.payload["revision"] == revision);
-    if !reviewed {
+    if !reviewed_state(store, run, process, &state)? {
         return Err(
-            "the draft has not passed ims_review_detail in this revision: correct it and review it first"
+            "the draft has errors: run ims_review_detail, correct what it names and draw again"
                 .into(),
         );
     }
@@ -143,6 +131,47 @@ pub(super) async fn draw<B: Backend>(
             proposal::field(open, "question")
         ));
     }
+    Ok((state, p))
+}
+
+/// Whether the latest draft itself has passed its review.
+pub(super) fn reviewed(store: &Store, run: &str, process: &str) -> Result<bool, String> {
+    let err = |e: super::StoreError| e.to_string();
+    let Some((state, _)) = store.active_proposal(run, process).map_err(err)? else {
+        return Ok(false);
+    };
+    reviewed_state(store, run, process, &state)
+}
+
+fn reviewed_state(
+    store: &Store,
+    run: &str,
+    process: &str,
+    state: &ResultVersion,
+) -> Result<bool, String> {
+    let err = |e: super::StoreError| e.to_string();
+    Ok(store
+        .ims_result(run, &format!("review/detail/{process}"))
+        .map_err(err)?
+        .is_some_and(|r| {
+            r.current
+                && r.inputs.get(&format!("ims-v1/{process}")) == Some(&state.fingerprint)
+                && r.payload["ok"] == true
+                && r.payload["revision"] == state.version
+        }))
+}
+
+/// Only the latest draft is drawn, and only when its own review passed. The mandate, the
+/// repository and the model are then checked by the same gate as every other write.
+pub(super) async fn draw<B: Backend>(
+    handle: &RunHandle<'_, B>,
+    process: &str,
+    model: &str,
+) -> Result<Outcome, String> {
+    let (store, run) = (handle.store, handle.run_id);
+    let err = |e: super::StoreError| e.to_string();
+    let (state, p) = ready(store, run, process)?;
+    let revision = state.version;
     let node = format!("model/{process}");
     let drawn = store.ims_result(run, &node).map_err(err)?;
     let mut args = json!({"proposal":p,"modelId":model});
@@ -163,6 +192,25 @@ pub(super) async fn draw<B: Backend>(
             .collect::<serde_json::Map<_, _>>()
             .into();
     }
+    if let Some(old) = drawn
+        .as_ref()
+        .filter(|d| d.payload["modelId"] == model && d.payload["ok"] == true)
+        && old.payload["descriptions"].is_object()
+    {
+        args["previousDescriptions"] = old.payload["descriptions"].clone();
+    }
+    let mut snapshot = json!({});
+    for a in proposal::list(&p, "activities") {
+        if let Some(text) = a["description"].as_str() {
+            let id = proposal::field(a, "id");
+            snapshot[id] = a["descriptions"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+                .into();
+            snapshot[id][proposal::field(&p, "language")] = json!(text);
+        }
+    }
     let args = args.as_object().cloned().unwrap_or_default();
     let outcome = handle.execute("draw_ims_proposal", args, true).await;
     if let Outcome::Done { result, .. } = &outcome {
@@ -171,6 +219,11 @@ pub(super) async fn draw<B: Backend>(
             other => other.clone(),
         };
         let data = result.get("data").unwrap_or(&result);
+        let verified = data["ok"] == true
+            && data["modelId"] == model
+            && data["revision"] == revision
+            && data["symbols"].is_object()
+            && data["findings"].as_array().is_some_and(|f| f.is_empty());
         store
             .save_result(
                 run,
@@ -179,11 +232,18 @@ pub(super) async fn draw<B: Backend>(
                     node: &node,
                     base: drawn.map_or(0, |d| d.version),
                     payload: &json!({"modelId":model,"revision":revision,"symbols":data["symbols"],
-                        "ok":data["ok"],"findings":data["findings"]}),
+                        "processId":process,"descriptions":snapshot,"ok":verified,"findings":data["findings"]}),
                     inputs: &Inputs::from([(format!("ims-v1/{process}"), state.fingerprint)]),
                 },
             )
             .map_err(err)?;
+        if !verified {
+            return Err(format!(
+                "Återläsningen av {} stämmer inte. Kontrollera modellen före ny ritning. {}",
+                proposal::field(&p, "title"),
+                data["findings"]
+            ));
+        }
     }
     Ok(outcome)
 }
@@ -216,9 +276,8 @@ mod tests {
             .save_test_proposal(&job.run_id, job.epoch, &p)
             .unwrap();
         let timeout = Duration::from_secs(3);
-        let result = review(&job, &Local, timeout, "p1", 1).await.unwrap();
+        let result = review(&job, &Local, timeout, "p1").await.unwrap();
         assert_eq!(result["ok"], false);
-        assert!(review(&job, &Local, timeout, "p1", 2).await.is_err());
         let p = proposal::correct(
             &p,
             proposal::Correction {
@@ -255,7 +314,7 @@ mod tests {
                     json!({"ok":!bad,"needsReview":false,"findings":found})
                 }
                 "draw_ims_proposal" => {
-                    json!({"data":{"modelId":args["modelId"],"symbols":{"a1":REPO,"gone":REPO},"ok":true,"findings":[]}})
+                    json!({"data":{"modelId":args["modelId"],"revision":args["proposal"]["revision"],"symbols":{"a1":REPO,"gone":REPO},"ok":true,"findings":[]}})
                 }
                 other => panic!("{other}"),
             }
@@ -292,13 +351,10 @@ mod tests {
             "sources":[],"activities":[{"id":"a1","title":"Granska","evidence":[]}],"relations":[],"objects":[],"openQuestions":[]});
         let save = |p: &Value| store.save_manifest_proposal(&run, epoch, p, "m1").unwrap();
         save(&p);
+        assert!(draw(&handle, "p1", REPO).await.is_err(), "never reviewed");
+        review(&job, &backend, timeout, "p1").await.unwrap();
         assert!(
-            draw(&handle, "p1", 1, REPO).await.is_err(),
-            "never reviewed"
-        );
-        review(&job, &backend, timeout, "p1", 1).await.unwrap();
-        assert!(
-            draw(&handle, "p1", 1, REPO).await.is_err(),
+            draw(&handle, "p1", REPO).await.is_err(),
             "review has errors"
         );
         p["title"] = "Hel".into();
@@ -307,12 +363,12 @@ mod tests {
             json!([{"id":"q","target":"a1","field":"evidence","question":"Vem beslutar?"}]);
         save(&p);
         assert!(
-            draw(&handle, "p1", 2, REPO).await.is_err(),
+            draw(&handle, "p1", REPO).await.is_err(),
             "the review was of revision 1"
         );
-        review(&job, &backend, timeout, "p1", 2).await.unwrap();
+        review(&job, &backend, timeout, "p1").await.unwrap();
         assert!(
-            draw(&handle, "p1", 2, REPO)
+            draw(&handle, "p1", REPO)
                 .await
                 .unwrap_err()
                 .contains("Vem beslutar?")
@@ -320,11 +376,11 @@ mod tests {
         p["revision"] = json!(3);
         p["openQuestions"][0]["blocking"] = json!(false);
         save(&p);
-        review(&job, &backend, timeout, "p1", 3).await.unwrap();
+        review(&job, &backend, timeout, "p1").await.unwrap();
         assert_eq!(sent(), 0);
         for _ in 0..2 {
             assert!(matches!(
-                draw(&handle, "p1", 3, REPO).await.unwrap(),
+                draw(&handle, "p1", REPO).await.unwrap(),
                 Outcome::Done { .. }
             ));
         }
@@ -346,7 +402,7 @@ mod tests {
         job.store
             .save_test_proposal(&job.run_id, job.epoch, &p)
             .unwrap();
-        review(&job, &backend, timeout, "p1", 1).await.unwrap();
+        review(&job, &backend, timeout, "p1").await.unwrap();
         let handle = RunHandle {
             store: &job.store,
             backend: &backend,
@@ -355,7 +411,7 @@ mod tests {
             call_timeout: timeout,
         };
         assert!(matches!(
-            draw(&handle, "p1", 1, REPO).await.unwrap(),
+            draw(&handle, "p1", REPO).await.unwrap(),
             Outcome::Refused { .. }
         ));
         assert_eq!(sent(), 2);

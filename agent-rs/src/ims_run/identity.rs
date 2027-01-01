@@ -1,7 +1,6 @@
 //! K07. The model judges what the rules leave open. JAIne keeps the answers and
 //! decides what they mean.
 use super::{
-    context,
     engine::Job,
     store::catalog::{Answer, Question},
     structured::{Questions, Request, supported},
@@ -139,7 +138,7 @@ pub(super) async fn resolve<P: LlmProvider>(job: &Job, provider: &P) -> Result<(
         provider,
         job,
         agent: &view.agent,
-        role: context::reasoning_role(&job.store, &view),
+        role: "design",
     })
     .await
 }

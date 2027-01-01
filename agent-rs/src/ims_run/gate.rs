@@ -250,6 +250,9 @@ pub(crate) enum BackendError {
 
 /// The transport to modelM8. The real one is the run's own stdio process; tests script it.
 pub(crate) trait Backend: Send + Sync {
+    fn write_ready(&self) -> bool {
+        true
+    }
     fn call(
         &self,
         tool: &str,

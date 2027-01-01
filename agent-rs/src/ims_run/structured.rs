@@ -34,6 +34,10 @@ pub(super) fn supported<'a>(configured: Option<&'a str>, meta: &'a Value) -> Opt
 
 impl<P: LlmProvider> Questions<'_, P> {
     pub async fn ask(&self, r: Request<'_>) -> Result<Message, String> {
+        #[cfg(test)]
+        if std::env::var_os("JAINE_IMS_CACHED_ONLY").is_some() {
+            panic!("Saved answer missing for stage {}", r.scope["stage"]);
+        }
         let job = self.job;
         if job.cancel.is_cancelled() {
             return Err("cancelled".into());

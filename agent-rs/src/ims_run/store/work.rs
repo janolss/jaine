@@ -478,6 +478,28 @@ fn change_work_item(
                     current.name
                 )));
             }
+            if current.form == "detail"
+                && let Some(draft) =
+                    proposals::latest(tx, run_id, &format!("ims-v1/{}", current.id))?
+            {
+                let key = format!("ims-v1/{}", current.id);
+                if !draft.current
+                    || !proposals::latest(tx, run_id, &format!("model/{}", current.id))?
+                        .is_some_and(|r| {
+                            r.current
+                                && r.payload["processId"] == current.id
+                                && r.payload["modelId"] == model
+                                && r.payload["ok"] == true
+                                && r.payload["revision"] == draft.version
+                                && r.inputs.get(&key) == Some(&draft.fingerprint)
+                        })
+                {
+                    return Err(StoreError::Invalid(
+                        "current detail needs a successful draw and readback in its own model"
+                            .into(),
+                    ));
+                }
+            }
             let warnings = work_model_ready(tx, row, model)?;
             work_review_kind_ok(tx, run_id, current, model)?;
             if warnings > 0 && explanation.is_none_or(|t| t.trim().len() < 20) {

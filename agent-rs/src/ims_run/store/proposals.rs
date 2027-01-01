@@ -318,6 +318,42 @@ impl Store {
         })
     }
 
+    /// Avoid repeating a batch that was already cut off before the worker restarted.
+    pub(crate) fn translation_cutoff(
+        &self,
+        run: &str,
+        process: &str,
+        revision: i64,
+        locale: &str,
+    ) -> Result<Option<usize>, StoreError> {
+        self.tx(|tx| Ok(tx.query_row(
+            "SELECT MIN(json_extract(data,'$.scope.fields')) FROM events
+             WHERE run_id=?1 AND kind='structured.finished' AND json_extract(data,'$.task')='translate'
+             AND json_extract(data,'$.outputTruncated')=1 AND json_extract(data,'$.scope.processId')=?2
+             AND json_extract(data,'$.scope.revision')=?3 AND json_extract(data,'$.scope.language')=?4",
+            params![run,process,revision,locale],|r|r.get::<_,Option<u32>>(0))?.map(|n|n as usize)))
+    }
+
+    pub(crate) fn save_draft_input(
+        &self,
+        run: &str,
+        epoch: i64,
+        process: &str,
+        input: &Value,
+    ) -> Result<(), StoreError> {
+        self.owned(run, epoch, &[RunState::Running], |tx, _| {
+            put(
+                tx,
+                run,
+                &format!("draft-input/{process}"),
+                input,
+                &Inputs::new(),
+            )?;
+            Ok(((), vec![]))
+        })
+        .map(|_| ())
+    }
+
     // Results of later steps. They cite the exact catalog members they used.
     // Decisions here record history, never a write mandate.
     pub(crate) fn save_result(
@@ -376,8 +412,9 @@ impl Store {
         let found: Option<(String, String)> = self.tx(|tx| {
             Ok(tx
                 .query_row(
-                    "SELECT answer,faults FROM ims_detail_answers WHERE run_id=?1 AND process=?2
- AND revision=?3 AND question=?4 AND done=1 ORDER BY at DESC LIMIT 1",
+                    "SELECT answer,faults FROM ims_detail_answers WHERE run_id=?1
+ AND ((process=?2 AND revision=?3) OR (stage='translated' AND ?3=0)) AND question=?4 AND done=1
+ ORDER BY process=?2 DESC, at DESC LIMIT 1",
                     params![run, process, revision, question],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )

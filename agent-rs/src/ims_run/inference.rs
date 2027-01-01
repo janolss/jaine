@@ -278,6 +278,23 @@ fn prompt_overview(
     overview
 }
 
+/// Report what Ollama measured. Missing cache counts do not imply a cache miss.
+fn slow_prefill(report: &Value) -> Option<String> {
+    let prefill = report["prefillNs"].as_u64()?;
+    let input = report["inputTokens"].as_u64()?;
+    let cached = report["cachedInputTokens"].as_u64()?;
+    if prefill < 30_000_000_000 || input < 8_192 || cached > input / 10 {
+        return None;
+    }
+    let seconds = prefill as f64 / 1e9;
+    let decode = report["decodeNs"]
+        .as_u64()
+        .map_or_else(String::new, |ns| format!(", svar {:.0} s", ns as f64 / 1e9));
+    Some(format!(
+        "Ollama läste in {input} tokens på {seconds:.0} s ({cached} återanvända{decode})."
+    ))
+}
+
 impl Attempt<'_> {
     /// The context window as each source describes it. This only observes: a
     /// failure or a slow source leaves values empty.
@@ -538,7 +555,26 @@ impl Attempt<'_> {
         let message = result
             .as_ref()
             .map_or_else(Failure::description, |_| "AI-modellen har svarat.".into());
-        let saved = activity("provider.finished", &message, terminal);
+        let slow_read = (result.is_ok() && self.agent.provider == "ollama")
+            .then(|| slow_prefill(&terminal["providerReported"]))
+            .flatten();
+        if slow_read.is_some() {
+            terminal["slowPrefill"] = json!(true);
+        }
+        let saved = activity(
+            "provider.finished",
+            slow_read.as_deref().unwrap_or(&message),
+            terminal,
+        );
+        if saved.is_ok()
+            && let Some(message) = slow_read.as_deref()
+        {
+            let _ = activity(
+                "step.progress",
+                message,
+                json!({"requestId":trace.request_id,"phase":self.phase}),
+            );
+        }
         if saved.is_err() && result.is_ok() {
             return Err(Failure::Cancelled);
         }
@@ -548,6 +584,19 @@ impl Attempt<'_> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ollama_slow_input_requires_measured_time_and_low_reuse() {
+        let mut report = json!({"prefillNs": 65_000_000_000_u64,"decodeNs": 4_000_000_000_u64,
+            "inputTokens":62_000,"cachedInputTokens":0});
+        let message = slow_prefill(&report).unwrap();
+        assert!(message.contains("65 s") && message.contains("svar 4 s"));
+        report["cachedInputTokens"] = json!(60_000);
+        assert!(slow_prefill(&report).is_none());
+        report["cachedInputTokens"] = Value::Null;
+        assert!(slow_prefill(&report).is_none());
+    }
+
     use std::{future, path::PathBuf, sync::Arc};
 
     use super::*;

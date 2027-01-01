@@ -19,8 +19,8 @@ use uuid::Uuid;
 pub(super) fn tool() -> Value {
     json!({"type":"function","function":{
  "name":"ims_generate_detail",
- "description":"After recording the register, draft one detail at a time from the frozen sources before preparation review. Use baseRevision 0 for a new draft. Supply additionalSourceIds for referenced role tables, requirements and systems. Read ims-v1/<processId> with ims_read_artifact. No publication.",
- "parameters":{"type":"object","properties":{"processId":{"type":"string"},"baseRevision":{"type":"integer","minimum":0},"additionalSourceIds":{"type":"array","items":{"type":"string"},"maxItems":6}},"required":["processId","baseRevision"]}}})
+ "description":"After recording the register, draft one detail at a time from the frozen sources before preparation review. A draft made again replaces the one before. Supply additionalSourceIds for referenced role tables, requirements and systems. Read ims-v1/<processId> with ims_read_artifact. No publication.",
+ "parameters":{"type":"object","properties":{"processId":{"type":"string"},"additionalSourceIds":{"type":"array","items":{"type":"string"},"maxItems":6}},"required":["processId"]}}})
 }
 
 struct Passage {
@@ -182,6 +182,12 @@ struct Draft<'a, 'r> {
     rules: &'a detail_steps::Rules<'r>,
 }
 
+const INVALID_GRAPH: &str = "Ogiltigt detaljförslag för ";
+
+pub(super) fn invalid_graph(error: &str) -> bool {
+    error.starts_with(INVALID_GRAPH)
+}
+
 impl Draft<'_, '_> {
     /// Gives the graph its source ranges, stable relation ids and revision, and refuses
     /// anything that cites a passage the model was not shown.
@@ -290,7 +296,7 @@ impl Draft<'_, '_> {
         .run()
         .await?;
         self.build(&detail_steps::graph(self.id, self.language, &chain))
-            .map_err(str::to_owned)
+            .map_err(|error| format!("{INVALID_GRAPH}{} ({}) – {error}", self.title, self.id))
     }
 }
 
@@ -449,11 +455,23 @@ pub(super) async fn broken_names<B: super::gate::Backend>(
         .collect()
 }
 
+pub(super) fn same_extras(
+    store: &super::store::Store,
+    run: &str,
+    process: &str,
+    extra: &[String],
+) -> bool {
+    store
+        .ims_result(run, &format!("draft-input/{process}"))
+        .ok()
+        .flatten()
+        .is_some_and(|r| r.payload["extra"] == json!(extra))
+}
+
 pub(super) async fn generate<P: LlmProvider>(
     job: &Job,
     provider: &P,
     process: &str,
-    base: i64,
     extra: &[String],
     rules: &detail_steps::Rules<'_>,
 ) -> Result<Value, String> {
@@ -470,17 +488,33 @@ pub(super) async fn generate<P: LlmProvider>(
     if let Some(reason) = inventory::register_error(&register, &inventory) {
         return Err(reason);
     }
+    let split = store
+        .active_work_item(run)
+        .map_err(err)?
+        .filter(|a| a.id == process && a.form == "detail")
+        .and_then(|a| {
+            let parent = a.parent?;
+            let mut entry = list(&register, "processes")
+                .iter()
+                .find(|p| p["id"] == parent && p["kind"] == "detail")?
+                .clone();
+            entry["id"] = json!(process);
+            entry["name"] = json!(a.name);
+            Some(entry)
+        });
     let entry = list(&register, "processes")
         .iter()
         .find(|p| p["id"] == process && p["kind"] == "detail")
+        .or(split.as_ref())
         .ok_or("unknown detail")?;
     let language = register["language"]
         .as_str()
         .ok_or("missing register language")?;
-    let prior = store.active_proposal(run, process).map_err(err)?;
-    if prior.as_ref().map_or(0, |(s, _)| s.version) != base {
-        return Err("stale-revision".into());
-    }
+    // Also after one that no longer holds, such as a draft made before the register changed.
+    let base = store
+        .ims_result(run, &format!("ims-v1/{process}"))
+        .map_err(err)?
+        .map_or(0, |s| s.version);
     let (rows, selected, own, warnings) = gather(job, &view, entry, &inventory, extra)?;
     let flow = inventory
         .iter()
@@ -488,7 +522,7 @@ pub(super) async fn generate<P: LlmProvider>(
         .find(|f| entry["flowId"] == f.id)
         .ok_or("flow not inventoried")?;
     let draft = Draft {
-        scope: json!({"section":flow.section,"name":flow.name,"stepHints":flow.steps,
+        scope: json!({"section":flow.section,"name":field(entry,"name"),"stepHints":flow.steps,
             "startHint":flow.start,"endHint":flow.end}),
         id: process,
         title: field(entry, "name"),
@@ -504,7 +538,8 @@ pub(super) async fn generate<P: LlmProvider>(
         provider,
         job,
         agent: &view.agent,
-        role: context::reasoning_role(store, &view),
+        // The same work whenever it is done: most drafts are made during the build.
+        role: "design",
     };
     let p = if draft.selected.is_empty() {
         draft.build(
@@ -524,6 +559,14 @@ pub(super) async fn generate<P: LlmProvider>(
     }
     let hash = store
         .save_proposal(&job.data, run, job.epoch, &p)
+        .map_err(err)?;
+    store
+        .save_draft_input(
+            run,
+            job.epoch,
+            process,
+            &json!({"extra":extra,"entry":entry,"manifest":view.source_manifest_id}),
+        )
         .map_err(err)?;
     Ok(
         json!({"name":format!("ims-v1/{process}"),"revision":base+1,"fingerprint":hash,"activities":list(&p,"activities").len(),"openQuestions":p["openQuestions"]}),
@@ -767,6 +810,89 @@ async fn live_detail_replay() {
     cfg.ollama_model = agent.model;
     cfg.ollama_timeout_ms = 300000;
     let client = crate::ollama::OllamaClient::new(&cfg).unwrap();
+    if std::env::var_os("JAINE_IMS_TRANSLATE_ONLY").is_some() {
+        assert_eq!(url, "http://127.0.0.1:11434");
+        let run = &job.run_id;
+        let store = &job.store;
+        let process = &processes;
+        let raw:String=store.tx(|tx|{
+            tx.execute("INSERT INTO run_languages(run_id,languages) SELECT ?1,languages FROM sample.run_languages WHERE run_id=?2",params![run,old])?;
+            tx.execute("INSERT INTO ims_detail_answers SELECT ?1,process,revision,stage,question,attempt,asked,answer,faults,done,at FROM sample.ims_detail_answers WHERE run_id=?2 AND process=?3 AND stage='translated'",params![run,old,process])?;
+            Ok(tx.query_row("SELECT content FROM sample.artifacts WHERE run_id=?1 AND name=?2 ORDER BY version DESC LIMIT 1",params![old,format!("ims-v1/{process}")],|r|r.get(0))?)
+        }).unwrap();
+        let mut p: Value = serde_json::from_str(&raw).unwrap();
+        let source_revision = p["revision"].as_i64().unwrap();
+        p["revision"] = json!(1);
+        store.save_proposal(&job.data, run, epoch, &p).unwrap();
+        let cutoff=store.tx(|tx|Ok(tx.query_row("SELECT data FROM sample.events WHERE run_id=?1 AND kind='structured.finished' AND json_extract(data,'$.scope.processId')=?2 AND json_extract(data,'$.task')='translate' AND json_extract(data,'$.outputTruncated')=1 AND json_extract(data,'$.scope.revision')=?3 ORDER BY seq DESC LIMIT 1",params![old,process,source_revision],|r|r.get::<_,String>(0)).ok())).unwrap();
+        let prior = usize::from(cutoff.is_some());
+        if let Some(raw) = cutoff {
+            let mut data: Value = serde_json::from_str(&raw).unwrap();
+            data["scope"]["revision"] = json!(1);
+            store
+                .activity(run, epoch, "structured.finished", "Previous cutoff", data)
+                .unwrap();
+        }
+        super::descriptions::prepare(&job, &client, process)
+            .await
+            .unwrap();
+        assert!(!super::descriptions::incomplete(store, run, process));
+        let (_, p) = store.active_proposal(run, process).unwrap().unwrap();
+        for o in list(&p, "objects") {
+            eprintln!("{} | {} | {}", o["type"], o["title"], o["titles"]);
+        }
+        if let Ok(out) = std::env::var("JAINE_IMS_OUT") {
+            let kept = json!({"proposal":p,"unchanged":super::descriptions::unchanged(&p)});
+            std::fs::write(out, kept.to_string()).unwrap();
+        }
+        for e in store.events_after(run, 0, 500).unwrap().events {
+            if e.kind == "translation.kept" {
+                eprintln!("{}", e.message);
+            }
+        }
+        let count = || {
+            store
+                .events_after(run, 0, 500)
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e.kind == "structured.finished")
+                .count()
+        };
+        let first = count();
+        super::descriptions::prepare(&job, &client, process)
+            .await
+            .unwrap();
+        assert_eq!(first, count());
+        eprintln!("Translation requests: {}, repeated: 0", first - prior);
+        return;
+    }
+    if let Some(output) = std::env::var_os("JAINE_IMS_CACHED_ONLY") {
+        let process = processes.as_str();
+        job.store
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO ims_detail_answers
+                 SELECT ?1,process,revision,stage,question,attempt,asked,answer,faults,done,at
+                 FROM sample.ims_detail_answers WHERE run_id=?2 AND process=?3",
+                    params![job.run_id, old, process],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        generate(&job, &client, process, &[], &|_, _| {
+            Box::pin(async { vec![] })
+        })
+        .await
+        .unwrap();
+        let (_, proposal) = job
+            .store
+            .active_proposal(&job.run_id, process)
+            .unwrap()
+            .unwrap();
+        std::fs::write(output, proposal.to_string()).unwrap();
+        return;
+    }
     let backend = match std::env::var("JAINE_MODEL_M8_TEST_COMMAND") {
         Ok(command) => Some(super::agent::RunBackend {
             reader: std::sync::Arc::new(
@@ -786,18 +912,18 @@ async fn live_detail_replay() {
         let fixes: Value = std::env::var("JAINE_IMS_CORRECT")
             .map_or(Value::Null, |v| serde_json::from_str(&v).unwrap());
         for (target, title) in fixes[process].as_object().into_iter().flatten() {
-            let (state, _) = job
+            let (_, _) = job
                 .store
                 .active_proposal(&job.run_id, process)
                 .unwrap()
                 .unwrap();
             let change = json!({"target":target,"field":"title","replacement":title});
-            super::proposal_review::correct(&job, process, state.version, &change).unwrap();
+            super::proposal_review::correct(&job, process, &change).unwrap();
             keep(&job, backend.as_ref(), process).await;
         }
     }
     if let Ok(name) = std::env::var("JAINE_IMS_DRAW") {
-        return draw_replayed(&mut job, &name, &processes).await;
+        return draw_replayed(&mut job, &client, &name, &processes).await;
     }
     // Identities and handovers are judged apart from the draft itself (K07 and K08).
     if std::env::var("JAINE_IMS_HANDOVERS").is_err() {
@@ -830,7 +956,24 @@ async fn live_detail_replay() {
 /// Draws the replayed drafts in the test repository with this name, through the same gate as a
 /// run. The repository is made the first time and found again in the journal after that.
 #[cfg(test)]
-async fn draw_replayed(job: &mut Job, name: &str, processes: &str) {
+async fn draw_replayed(
+    job: &mut Job,
+    client: &crate::ollama::OllamaClient,
+    name: &str,
+    processes: &str,
+) {
+    // Two languages when both are named: "en_GB,sv_SE", the default first.
+    let locales: Vec<String> = std::env::var("JAINE_IMS_LOCALES")
+        .unwrap_or_else(|_| "sv_SE".into())
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    job.store
+        .tx(|tx| {
+            let sql = "INSERT OR REPLACE INTO run_languages(run_id,languages) VALUES(?1,?2)";
+            Ok(tx.execute(sql, [&job.run_id, &json!(locales).to_string()])?)
+        })
+        .unwrap();
     use super::gate::{Backend, Outcome, RunHandle};
     let command = std::env::var("JAINE_MODEL_M8_WRITE_COMMAND").unwrap();
     let manager = std::sync::Arc::new(
@@ -855,8 +998,14 @@ async fn draw_replayed(job: &mut Job, name: &str, processes: &str) {
     write(&journal);
     if journal["repositoryId"].is_null() {
         let made = backend
-            .call("create_repository", json!({"name":name,"configuration":"standard-4.5",
-                "defaultContent":false,"languages":[{"name":"Svenska","locale":"sv_SE","default":true}]}))
+            .call(
+                "create_repository",
+                json!({"name":name,"configuration":"standard-4.5",
+                "defaultContent":false,"languages":locales.iter().enumerate().map(|(i, l)| {
+                    let name = if l.starts_with("sv") { "Svenska" } else { "English" };
+                    json!({"name":name,"locale":l,"default":i == 0})
+                }).collect::<Vec<_>>()}),
+            )
             .await
             .unwrap();
         let data = made.get("data").unwrap_or(&made);
@@ -901,7 +1050,7 @@ async fn draw_replayed(job: &mut Job, name: &str, processes: &str) {
         }
     };
     for process in processes.split(',') {
-        let (state, p) = job
+        let (_, p) = job
             .store
             .active_proposal(&job.run_id, process)
             .unwrap()
@@ -941,10 +1090,15 @@ async fn draw_replayed(job: &mut Job, name: &str, processes: &str) {
             .as_str()
             .unwrap()
             .to_owned();
-        // The second time nothing may be made again.
-        for round in 1..=2 {
+        super::descriptions::prepare(job, client, process)
+            .await
+            .unwrap();
+        super::proposal_review::review(job, &backend, Duration::from_secs(60), process)
+            .await
+            .unwrap();
+        for round in 1..=3 {
             let drawn = done(
-                super::proposal_review::draw(&handle, process, state.version, &model)
+                super::proposal_review::draw(&handle, process, &model)
                     .await
                     .unwrap(),
             );
@@ -953,8 +1107,20 @@ async fn draw_replayed(job: &mut Job, name: &str, processes: &str) {
                 "{process} round {round}: ok {} created {} findings {}",
                 data["ok"], data["created"], data["findings"]
             );
+            eprintln!("  descriptions written: {}", data["descriptions"]);
             journal["models"][process]["symbols"] = data["symbols"].clone();
             write(&journal);
+            let args = json!({"repositoryId":repo,"modelId":model});
+            let seen = backend.call("review_process_model", args).await.unwrap();
+            let seen = match seen {
+                Value::String(text) => serde_json::from_str(&text).unwrap(),
+                other => other,
+            };
+            let described: Vec<_> = list(&seen["translations"], "untranslated")
+                .iter()
+                .filter(|u| u["kind"] == "description")
+                .collect();
+            eprintln!("  descriptions lacking a language: {}", json!(described));
         }
     }
 }
@@ -965,11 +1131,9 @@ async fn keep(job: &Job, backend: Option<&super::agent::RunBackend>, process: &s
         return;
     };
     let review = match backend {
-        Some(b) => {
-            super::proposal_review::review(job, b, Duration::from_secs(60), process, p.0.version)
-                .await
-                .unwrap()
-        }
+        Some(b) => super::proposal_review::review(job, b, Duration::from_secs(60), process)
+            .await
+            .unwrap(),
         None => Value::Null,
     };
     for f in list(&review, "findings") {
@@ -1042,7 +1206,7 @@ async fn replay_one(
                 .unwrap();
         }
     }
-    let result = generate(job, client, process, 0, &extra, &rules).await;
+    let result = generate(job, client, process, &extra, &rules).await;
     if let Some(f) = kept {
         let answers = job.store.detail_answers(&job.run_id, process).unwrap();
         std::fs::write(f, serde_json::to_string_pretty(&answers).unwrap()).unwrap();
