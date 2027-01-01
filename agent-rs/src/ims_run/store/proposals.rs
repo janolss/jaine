@@ -287,6 +287,29 @@ impl Store {
         }).map(|(hash,_)|hash)
     }
 
+    /// The latest proposal of every other process of the run, in the order the processes came.
+    pub(crate) fn other_proposals(
+        &self,
+        run: &str,
+        process: &str,
+    ) -> Result<Vec<Value>, StoreError> {
+        self.tx(|tx| {
+            let mut query = tx.prepare(
+                "SELECT content FROM artifacts a WHERE run_id=?1 AND name LIKE 'ims-v1/%' AND name<>?2
+                 AND version=(SELECT MAX(version) FROM artifacts b WHERE b.run_id=a.run_id AND b.name=a.name)
+                 ORDER BY (SELECT MIN(rowid) FROM artifacts c WHERE c.run_id=a.run_id AND c.name=a.name)",
+            )?;
+            let rows = query.query_map(params![run, format!("ims-v1/{process}")], |r| {
+                r.get::<_, String>(0)
+            })?;
+            let mut proposals = Vec::new();
+            for row in rows {
+                proposals.extend(serde_json::from_str(&row?).ok());
+            }
+            Ok(proposals)
+        })
+    }
+
     /// Read one consistent restart point, including pending questions.
     pub(crate) fn active_proposal(
         &self,

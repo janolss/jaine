@@ -672,7 +672,14 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
             } else if rule.starts_with("Divide the steps") {
                 json!({"tasks":[{"task":"Registrera anmälan","who":"Handläggaren","because":"first","steps":[1]}]})
             } else if rule.starts_with("Each activity") {
-                json!({"start":"Anmälan","activities":[{"after":"Ärendet finns.","result":"Ärende",
+                // Too long a name every time, for the second process: it is kept, not a reason
+                // to drop the draft.
+                let result = if yearly.load(std::sync::atomic::Ordering::SeqCst) {
+                    "Ärende som är klart att tas vidare"
+                } else {
+                    "Ärende"
+                };
+                json!({"start":"Anmälan","activities":[{"after":"Ärendet finns.","result":result,
                     "named":false,"title":"Registrera anmälan","part_of":0}]})
             } else if rule.starts_with("Each item is a requirement") {
                 // Only the requirement comes back, not the documents and the systems.
@@ -707,7 +714,13 @@ async fn structured_details_are_opt_in_and_regenerate_only_the_requested_process
                     return Json(json!({"done":true,"done_reason":"length",
                         "message":{"role":"assistant","content":""}}));
                 }
-                json!({"activities":[{"activity":1,"owners":["Handläggare"],"basis":"stated",
+                // One activity asked alone is the one answered, whatever its number.
+                let number = if yearly.load(std::sync::atomic::Ordering::SeqCst) {
+                    7
+                } else {
+                    1
+                };
+                json!({"activities":[{"activity":number,"owners":["Handläggare"],"basis":"stated",
                     "others":[],"passages":["s0"],"reason":"Står i källan."}]})
             } else if rule.starts_with("The names below") {
                 json!({"names":[{"name":"Handläggare","role":"Handläggare"}]})

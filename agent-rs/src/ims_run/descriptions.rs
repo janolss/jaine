@@ -7,6 +7,7 @@ use super::{
 };
 use crate::provider::{LlmProvider, Message};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// How many times a text is asked for before the original stands.
@@ -258,6 +259,40 @@ fn fields(p: &Value) -> Vec<Field> {
     all
 }
 
+/// What an object or an activity is to 2c8, which holds one symbol per type and name.
+fn symbol_of(p: &Value, path: &str) -> Option<(String, String)> {
+    let node = path.strip_suffix("/titles")?;
+    let kind = if node.starts_with("/activities/") {
+        "activity"
+    } else if node.starts_with("/objects/") {
+        field(p.pointer(node)?, "type")
+    } else {
+        return None;
+    };
+    let title = field(p.pointer(node)?, "title").trim().to_lowercase();
+    (!title.is_empty()).then(|| (kind.to_owned(), title))
+}
+
+/// The names other processes already carry in a language. The first one wins: its symbol is the
+/// one in 2c8, and a second translation of the same name made the read back of a drawing fail.
+fn settled_names(others: &[Value], locale: &str) -> HashMap<(String, String), String> {
+    let mut names = HashMap::new();
+    for p in others {
+        for f in fields(p) {
+            let said = p
+                .pointer(&f.path)
+                .map(|titles| field(titles, locale).trim())
+                .unwrap_or_default();
+            if let Some(symbol) = symbol_of(p, &f.path)
+                && !said.is_empty()
+            {
+                names.entry(symbol).or_insert_with(|| said.to_owned());
+            }
+        }
+    }
+    names
+}
+
 pub(super) fn incomplete(store: &super::store::Store, run: &str, id: &str) -> bool {
     let Ok(Some((_, p))) = store.active_proposal(run, id) else {
         return true;
@@ -404,6 +439,10 @@ async fn prepare_with_check<P: LlmProvider>(
             })
             .collect();
         let existing_issues = checked(existing).await?;
+        let settled = settled_names(
+            &job.store.other_proposals(run, process).map_err(err)?,
+            locale,
+        );
         let mut pending = Vec::new();
         let mut put = |f: &Field, text: String| {
             let (path, key) = f.path.rsplit_once('/').unwrap();
@@ -412,6 +451,10 @@ async fn prepare_with_check<P: LlmProvider>(
         for f in &all {
             if f.naming == Naming::Kept {
                 put(f, f.text.clone());
+                continue;
+            }
+            if let Some(text) = symbol_of(&p, &f.path).and_then(|s| settled.get(&s)) {
+                put(f, text.clone());
                 continue;
             }
             let verb_kind = f.verb_kind(locale);
@@ -677,6 +720,22 @@ async fn prepare_with_check<P: LlmProvider>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_name_in_two_processes_has_one_translation() {
+        let one = |said: &str| {
+            json!({"title":"P","objects":[{"id":said,"type":"businessObject","title":"Assignment",
+                "titles":{"sv_SE":said}}]})
+        };
+        let names = settled_names(&[one("Uppdrag"), one("Tilldelning")], "sv_SE");
+        let symbol = symbol_of(&one(""), "/objects/0/titles").unwrap();
+        assert_eq!(names[&symbol], "Uppdrag");
+        // Another type is another symbol, and a process title is nobody's.
+        let mut role = one("");
+        role["objects"][0]["type"] = json!("role");
+        assert!(!names.contains_key(&symbol_of(&role, "/objects/0/titles").unwrap()));
+        assert_eq!(symbol_of(&role, "/titles"), None);
+    }
 
     #[test]
     fn the_code_keeps_the_headings_and_the_list() {

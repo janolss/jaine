@@ -8,7 +8,7 @@ use super::{
 };
 use crate::provider::{LlmProvider, Message};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const STEPS: &str = r#"List what is done in this process, step by step, in the order it happens. Return JSON.
 A step is one thing somebody does: a verb and what it is done to. Take every step the passages describe for this process and nothing else. Definitions, aims, rules, conditions and descriptions of tools are not steps, but a rule may describe a step ("must be reviewed before...").
@@ -192,6 +192,9 @@ const NAMINGS: usize = 3;
 const SUPPORT_BLOCK: usize = 4;
 /// The whole of a long process at once made the model think until its limit.
 const ORDER_BLOCK: usize = 5;
+/// A name still too long after the retries is kept: the review of the draft remarks on it, and
+/// dropping the whole proposal for it only made the same questions be asked again.
+const LONG: &str = "longer than five words";
 const PLACE_BLOCK: usize = 16;
 const MAX_OUTPUT: u64 = 9000;
 /// What belongs here, what the main tasks are and what they result in takes weighing. The rest is
@@ -1237,13 +1240,13 @@ impl<P: LlmProvider> Asker<'_, '_, P> {
                         }
                         let long = |s: &str| s.split_whitespace().count() > 5;
                         if long(&start) {
-                            out.push("start is longer than five words".to_owned());
+                            out.push(format!("start is {LONG}"));
                         }
                         for (i, a) in acts.iter().enumerate() {
                             let result = norm(field(a, "result"));
                             if long(&result) || long(field(a, "title")) {
                                 out.push(format!(
-                                    "the result or the title of activity {} is longer than five words",
+                                    "the result or the title of activity {} is {LONG}",
                                     i + 1
                                 ));
                             }
@@ -1278,7 +1281,7 @@ impl<P: LlmProvider> Asker<'_, '_, P> {
                 .await?;
             let left: Vec<_> = left
                 .into_iter()
-                .filter(|f| !f.ends_with(JOINED) && !f.ends_with(WHOLE))
+                .filter(|f| !f.ends_with(JOINED) && !f.ends_with(WHOLE) && !f.ends_with(LONG))
                 .collect();
             if !left.is_empty() {
                 return Err(format!("names: {}", left.join(", ")));
@@ -1632,7 +1635,10 @@ impl<P: LlmProvider> Asker<'_, '_, P> {
             })
             .collect();
         let mut said = Vec::<Value>::new();
-        for block in rows.chunks(ORDER_BLOCK) {
+        let mut blocks: VecDeque<&[Value]> = rows.chunks(ORDER_BLOCK).collect();
+        while let Some(block) = blocks.pop_front() {
+            // One activity asked alone is the one answered, whatever number the answer gives it.
+            let alone = block.len() == 1;
             let schema = object(json!({"activities":exactly(object(json!({
                 "activity":{"type":"integer"},"owners":array(text.clone()),
                 "basis":choice(&["stated","interpreted","none"]),
@@ -1646,7 +1652,11 @@ impl<P: LlmProvider> Asker<'_, '_, P> {
                     schema,
                     |v| {
                         let rows = list(v, "activities");
-                        let mut out = misplaced(rows, block);
+                        let mut out = if alone {
+                            vec![]
+                        } else {
+                            misplaced(rows, block)
+                        };
                         for name in rows.iter().flat_map(|r| strings(r, "owners")) {
                             if !self.passages.iter().any(|p| mentioned(&name, &p.text)) {
                                 out.push(format!("{name}{UNNAMED}"));
@@ -1659,7 +1669,13 @@ impl<P: LlmProvider> Asker<'_, '_, P> {
             // A name that never becomes exact is left out below. Rows out of order cannot be used.
             let left: Vec<_> = left.iter().filter(|f| !f.ends_with(UNNAMED)).collect();
             if !left.is_empty() {
-                return Err(format!("roles: {left:?}"));
+                if alone {
+                    return Err(format!("roles: {left:?}"));
+                }
+                for single in block.chunks(1).rev() {
+                    blocks.push_front(single);
+                }
+                continue;
             }
             said.extend(list(&got, "activities").iter().cloned());
         }

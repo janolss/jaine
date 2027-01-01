@@ -818,6 +818,7 @@ async fn live_detail_replay() {
         let raw:String=store.tx(|tx|{
             tx.execute("INSERT INTO run_languages(run_id,languages) SELECT ?1,languages FROM sample.run_languages WHERE run_id=?2",params![run,old])?;
             tx.execute("INSERT INTO ims_detail_answers SELECT ?1,process,revision,stage,question,attempt,asked,answer,faults,done,at FROM sample.ims_detail_answers WHERE run_id=?2 AND process=?3 AND stage='translated'",params![run,old,process])?;
+            tx.execute("INSERT INTO artifacts(artifact_id,run_id,name,kind,version,content,source_refs,at) SELECT lower(hex(randomblob(16))),?1,name,kind,version,content,source_refs,at FROM sample.artifacts WHERE run_id=?2 AND name LIKE 'ims-v1/%' AND name<>?3",params![run,old,format!("ims-v1/{process}")])?;
             Ok(tx.query_row("SELECT content FROM sample.artifacts WHERE run_id=?1 AND name=?2 ORDER BY version DESC LIMIT 1",params![old,format!("ims-v1/{process}")],|r|r.get(0))?)
         }).unwrap();
         let mut p: Value = serde_json::from_str(&raw).unwrap();
@@ -867,7 +868,13 @@ async fn live_detail_replay() {
         eprintln!("Translation requests: {}, repeated: 0", first - prior);
         return;
     }
-    if let Some(output) = std::env::var_os("JAINE_IMS_CACHED_ONLY") {
+    // Resume goes on from the saved answers and asks the model for the rest, then translates
+    // beside the other processes' drafts. CACHED_ONLY fails on the first unsaved question.
+    let resume = std::env::var_os("JAINE_IMS_RESUME");
+    if let Some(output) = resume
+        .clone()
+        .or_else(|| std::env::var_os("JAINE_IMS_CACHED_ONLY"))
+    {
         let process = processes.as_str();
         job.store
             .tx(|tx| {
@@ -890,7 +897,47 @@ async fn live_detail_replay() {
             .active_proposal(&job.run_id, process)
             .unwrap()
             .unwrap();
-        std::fs::write(output, proposal.to_string()).unwrap();
+        std::fs::write(&output, proposal.to_string()).unwrap();
+        if resume.is_some() {
+            job.store
+                .tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO run_languages(run_id,languages)
+                     SELECT ?1,languages FROM sample.run_languages WHERE run_id=?2",
+                        params![job.run_id, old],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO artifacts(artifact_id,run_id,name,kind,version,content,source_refs,at)
+                     SELECT lower(hex(randomblob(16))),?1,name,kind,version,content,source_refs,at
+                     FROM sample.artifacts WHERE run_id=?2 AND name LIKE 'ims-v1/%' AND name<>?3",
+                        params![job.run_id, old, format!("ims-v1/{process}")],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            super::descriptions::prepare(&job, &client, process)
+                .await
+                .unwrap();
+            let (_, proposal) = job
+                .store
+                .active_proposal(&job.run_id, process)
+                .unwrap()
+                .unwrap();
+            std::fs::write(&output, proposal.to_string()).unwrap();
+            for other in job.store.other_proposals(&job.run_id, process).unwrap() {
+                for o in list(&other, "objects") {
+                    let same = list(&proposal, "objects")
+                        .iter()
+                        .find(|mine| mine["type"] == o["type"] && mine["title"] == o["title"]);
+                    if let Some(mine) = same {
+                        eprintln!(
+                            "shared {} | {} | {}",
+                            o["title"], o["titles"], mine["titles"]
+                        );
+                    }
+                }
+            }
+        }
         return;
     }
     let backend = match std::env::var("JAINE_MODEL_M8_TEST_COMMAND") {
